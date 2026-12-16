@@ -188,6 +188,10 @@ mod tests {
         assert_eq!(err.code, ErrorCode::ConnectTimeout);
     }
 
+    // Windows loopback keeps accepting data into dynamically grown send
+    // buffers (64 MiB went through on the CI runner), so a stalled receiver
+    // cannot be simulated over loopback there.
+    #[cfg(not(windows))]
     #[test]
     fn stalled_printer_is_write_failed() {
         let (listener, port) = local_listener();
