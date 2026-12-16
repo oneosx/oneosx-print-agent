@@ -5,6 +5,8 @@ mod assets;
 mod commands;
 mod i18n;
 mod logging;
+#[cfg(target_os = "macos")]
+mod macos;
 mod tray;
 #[cfg(windows)]
 mod win32;
@@ -72,6 +74,8 @@ fn main() {
             app.manage(agent);
 
             refresh_autostart_path(&handle);
+            #[cfg(target_os = "macos")]
+            macos::set_dock_icon();
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 window.set_title(lang.text(Text::AppName))?;
                 if !autostarted {

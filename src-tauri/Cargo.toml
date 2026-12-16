@@ -38,5 +38,16 @@ windows = { version = "0.62", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Same versions as tauri uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSApplication",
+  "NSImage",
+  "NSResponder",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+
 [lints]
 workspace = true

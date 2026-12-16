@@ -2416,6 +2416,9 @@ name = "oneosx-print-agent-desktop"
 version = "0.1.0"
 dependencies = [
  "dirs 7.0.0",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "oneosx-print-agent",
  "serde",
  "serde_json",
