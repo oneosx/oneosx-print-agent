@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 824 824">
+  <!-- App logo for in-app use: the macOS icon plate (src-tauri/icons/icon-macos.svg)
+       cropped to the plate, without the outer drop shadow. Keep both in sync. -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6d7dff"/>
+      <stop offset="1" stop-color="#3f4fd9"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#eef0ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#plate)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#sheen)"/>
+  <rect x="362" y="262" width="300" height="170" rx="34" fill="#ffffff" fill-opacity="0.85"/>
+  <rect x="242" y="392" width="540" height="290" rx="72" fill="url(#paper)"/>
+  <circle cx="682" cy="482" r="24" fill="#3f4fd9"/>
+  <rect x="347" y="566" width="330" height="26" rx="13" fill="#c7ccf5"/>
+  <rect x="372" y="580" width="280" height="222" rx="28" fill="#ffffff" stroke="#d5d9f7" stroke-width="10"/>
+  <rect x="417" y="648" width="150" height="24" rx="12" fill="#3f4fd9"/>
+  <rect x="417" y="702" width="194" height="24" rx="12" fill="#b9bfe6"/>
+</svg>

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 
+import logoUrl from "../assets/logo.svg";
 import { t, type DesktopMessageKey } from "../i18n/desktop";
 import type { Page } from "./App";
 import { serviceLabel, serviceTone } from "./status";
@@ -150,13 +151,14 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (page: P
           }`}
         >
           <div className="group/brand relative flex h-16 shrink-0 items-center gap-3 px-4">
-            <span
-              className={`flex size-8 shrink-0 items-center justify-center rounded-[9px] bg-linear-to-b from-accent-hover to-accent text-accent-fg elevation-raised transition-opacity duration-150 ${
+            <img
+              src={logoUrl}
+              alt=""
+              draggable={false}
+              className={`size-8 shrink-0 rounded-[9px] elevation-raised transition-opacity duration-150 select-none ${
                 expanded ? "" : "group-hover/brand:opacity-0 group-has-focus-visible/brand:opacity-0"
               }`}
-            >
-              <PrinterIcon className="size-4" strokeWidth={2} aria-hidden />
-            </span>
+            />
             <Fade shown={expanded} className="text-sm font-semibold tracking-[-0.01em] text-fg">
               {t("appName")}
             </Fade>

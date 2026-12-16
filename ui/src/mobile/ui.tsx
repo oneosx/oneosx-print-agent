@@ -1,23 +1,23 @@
 // Small presentational building blocks of the phone page.
 
 import { getThemePreference, setThemePreference, type ThemePreference } from "../theme";
-import { CircleAlert, Monitor, Moon, Printer, Sun, X, type LucideIcon } from "lucide-react";
+import { CircleAlert, Monitor, Moon, Sun, X, type LucideIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
+import logoUrl from "../assets/logo.svg";
 import { t } from "../i18n/mobile";
 import { segment, segmentTrack, toneBanner, type Tone } from "./styles";
 
-/** App mark: the accent tile with a printer glyph. */
+/** App logo, the same artwork as the app icon. */
 export function BrandMark({ size = "md" }: { size?: "md" | "lg" }) {
   const box = size === "lg" ? "size-16 rounded-[20px]" : "size-9 rounded-[11px]";
-  const icon = size === "lg" ? "size-8" : "size-[18px]";
   return (
-    <span
-      aria-hidden
-      className={`inline-flex shrink-0 items-center justify-center bg-linear-to-b from-[#3b82f6] to-[#1d4ed8] text-white shadow-accent ${box}`}
-    >
-      <Printer className={icon} strokeWidth={2} />
-    </span>
+    <img
+      src={logoUrl}
+      alt=""
+      draggable={false}
+      className={`shrink-0 shadow-accent select-none ${box}`}
+    />
   );
 }
 

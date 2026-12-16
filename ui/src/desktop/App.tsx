@@ -35,7 +35,13 @@ function Shell() {
       <main className="flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable]">
         <LiveErrorBanner />
         <OriginRequests />
-        <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col px-6 pt-7 pb-8 md:px-10 md:pt-8">
+        {/* Jobs and Logs fill the window and scroll inside; other pages grow
+            with their content so the main area scrolls. */}
+        <div
+          className={`mx-auto flex w-full max-w-5xl flex-col px-6 pt-7 pb-8 md:px-10 md:pt-8 ${
+            page === "jobs" || page === "logs" ? "min-h-0 flex-1" : "shrink-0 grow"
+          }`}
+        >
           {page === "overview" && <OverviewPage onNavigate={setPage} />}
           {page === "printers" && <PrintersPage />}
           {page === "jobs" && <JobsPage />}
