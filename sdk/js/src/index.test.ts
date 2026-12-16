@@ -21,6 +21,7 @@ describe("connect", () => {
   it("picks the lowest port that answers as the agent", async () => {
     const agent = await connect({
       ports: [1, 2, 3],
+      authorize: false,
       fetch: fakeFetch({ 2: agentAt("0.1.0"), 3: agentAt("0.2.0") }),
     });
     expect(agent).toEqual({ baseUrl: "http://127.0.0.1:2", version: "0.1.0" });
@@ -29,6 +30,7 @@ describe("connect", () => {
   it("skips services that are not the agent", async () => {
     const agent = await connect({
       ports: [1, 2, 3],
+      authorize: false,
       fetch: fakeFetch({
         1: () => Promise.resolve(Response.json({ name: "something-else", version: "1", api: "v1" })),
         2: () => Promise.resolve(new Response("<html></html>")),
@@ -42,6 +44,7 @@ describe("connect", () => {
     await expect(
       connect({
         ports: [1],
+        authorize: false,
         fetch: fakeFetch({
           1: () => Promise.resolve(Response.json({ name: SERVICE_NAME, version: "9.0.0", api: "v2" })),
         }),
@@ -58,13 +61,14 @@ describe("connect", () => {
     const agent = await connect({
       ports: [1, 2],
       timeoutMs: 20,
+      authorize: false,
       fetch: fakeFetch({ 1: hang, 2: agentAt("0.1.0") }),
     });
     expect(agent.baseUrl).toBe("http://127.0.0.1:2");
   });
 
   it("throws agent_not_found when nothing answers", async () => {
-    const error = await connect({ ports: [1, 2], fetch: fakeFetch({}) }).catch((err: unknown) => err);
+    const error = await connect({ ports: [1, 2], authorize: false, fetch: fakeFetch({}) }).catch((err: unknown) => err);
     expect(error).toBeInstanceOf(PrintAgentError);
     expect(error).toMatchObject({ code: "agent_not_found" });
   });
