@@ -7,6 +7,7 @@ mod i18n;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
+mod render;
 mod tray;
 #[cfg(windows)]
 mod win32;
@@ -63,7 +64,7 @@ fn main() {
                 system: system::platform_backend(&data_dir),
                 data_dir,
                 assets: Some(Arc::new(assets::EmbeddedAssets(handle.clone()))),
-                html: None,
+                html: Some(Arc::new(render::HtmlRenderer::new(&handle))),
             }))
             .inspect_err(|err| {
                 tracing::error!(error = %err, "agent failed to start");
@@ -102,6 +103,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_overview,
             commands::list_printers,
+            commands::get_capabilities,
             commands::add_network_printer,
             commands::update_printer,
             commands::remove_printer,

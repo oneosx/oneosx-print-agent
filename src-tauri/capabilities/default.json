@@ -1,7 +1,30 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions of the main window",
+  "description": "Permissions of the main window. App commands are only allowed on the main window; other windows (including the HTML render view) have no IPC access.",
   "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-set-theme"]
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-theme",
+    "allow-get-overview",
+    "allow-list-printers",
+    "allow-get-capabilities",
+    "allow-add-network-printer",
+    "allow-update-printer",
+    "allow-remove-printer",
+    "allow-set-default-printer",
+    "allow-test-print",
+    "allow-list-jobs",
+    "allow-cancel-job",
+    "allow-list-origins",
+    "allow-revoke-origin",
+    "allow-list-origin-requests",
+    "allow-answer-origin-request",
+    "allow-list-devices",
+    "allow-create-pairing",
+    "allow-revoke-device",
+    "allow-get-settings",
+    "allow-update-settings",
+    "allow-get-logs"
+  ]
 }

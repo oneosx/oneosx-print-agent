@@ -2,7 +2,9 @@
 //! Rejections serialize as `{code, message}` (`AgentError`).
 
 use oneosx_print_agent::error::{AgentError, ErrorCode};
-use oneosx_print_agent::model::{Barcode, BarcodeKind, LabelTemplate};
+use oneosx_print_agent::model::{
+    Barcode, BarcodeKind, Capabilities, CommandLanguage, LabelTemplate,
+};
 use oneosx_print_agent::{
     Agent, ApprovedOrigin, Device, JobContent, JobRecord, JobRequest, NewNetworkPrinter,
     OriginRequest, Pairing, Printer, PrinterUpdate, ServiceStatus, SettingsUpdate,
@@ -40,6 +42,17 @@ pub fn list_printers(agent: State<'_, Agent>) -> Vec<Printer> {
     agent.printers()
 }
 
+/// Document capabilities of a printer (papers, trays, duplex, color, dpi).
+#[tauri::command]
+pub async fn get_capabilities(agent: State<'_, Agent>, id: String) -> Result<Capabilities> {
+    // Unlike the cached printer list, the first query can call the OS
+    // spooler: keep it off the IPC/main thread.
+    let agent = agent.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || agent.capabilities(&id))
+        .await
+        .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))?
+}
+
 #[tauri::command]
 pub fn add_network_printer(agent: State<'_, Agent>, printer: NewNetworkPrinter) -> Result<Printer> {
     agent.add_network_printer(printer)
@@ -64,9 +77,9 @@ pub fn set_default_printer(agent: State<'_, Agent>, id: Option<String>) -> Resul
     agent.set_default_printer(id.as_deref())
 }
 
-/// Prints a 60x40 mm label that shows the printer is reachable and its
-/// profile (language, dpi, encoding) is right. Non-TSPL printers get
-/// `unsupported_language` from the encoder.
+/// TSPL printers get a 60x40 mm label that shows the printer is reachable and
+/// its profile (language, dpi, encoding) is right. Other printers get the
+/// document test page (`agent.test_page`), a one-page A4 PDF.
 #[tauri::command]
 pub fn test_print(agent: State<'_, Agent>, lang: State<'_, Lang>, id: String) -> Result<JobRecord> {
     let printer = agent
@@ -75,6 +88,9 @@ pub fn test_print(agent: State<'_, Agent>, lang: State<'_, Lang>, id: String) ->
         .find(|p| p.id == id)
         .ok_or_else(|| AgentError::new(ErrorCode::PrinterNotFound, format!("no printer {id:?}")))?;
     let profile = &printer.profile;
+    if profile.language != CommandLanguage::Tspl {
+        return agent.test_page(&id);
+    }
     let label = LabelTemplate {
         width_mm: 60.0,
         height_mm: 40.0,
@@ -97,6 +113,7 @@ pub fn test_print(agent: State<'_, Agent>, lang: State<'_, Lang>, id: String) ->
             copies: None,
             idempotency_key: None,
             document_name: Some(lang.text(Text::TestLabelTitle).to_owned()),
+            options: None,
         },
         oneosx_print_agent::Source::Local,
     )

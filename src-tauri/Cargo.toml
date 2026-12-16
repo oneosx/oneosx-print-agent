@@ -33,13 +33,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_System_Com",
+  "Win32_System_LibraryLoader",
   "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Same versions as tauri uses.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
@@ -47,7 +51,32 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
   "NSImage",
   "NSResponder",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "CFCGTypes",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSData",
+  "NSDate",
+  "NSGeometry",
+  "NSObject",
+  "NSObjCRuntime",
+  "NSRunLoop",
+  "NSString",
+] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "objc2-app-kit",
+  "objc2-core-foundation",
+  "WKPDFConfiguration",
+  "WKNavigation",
+  "WKNavigationAction",
+  "WKNavigationDelegate",
+  "WKWebView",
+  "WKWebViewConfiguration",
+] }
 
 [lints]
 workspace = true
