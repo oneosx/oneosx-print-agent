@@ -1,0 +1,32 @@
+[package]
+name = "oneosx-print-agent-desktop"
+description = "Desktop shell of the print agent: window, tray and single instance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "oneosx-print-agent"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+oneosx-print-agent = { path = "../crates/agent" }
+serde = { version = "1", features = ["derive"] }
+sys-locale = "0.3"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Same versions as wry uses, so the WebView2 and Win32 types line up.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

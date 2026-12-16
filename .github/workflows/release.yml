@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # sign the build provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches the crate version
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "oneosx-print-agent-desktop") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match crate version $version"
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # No installer: the product is a single portable exe.
+      - name: Build
+        run: pnpm tauri build --no-bundle -- --locked
+
+      - name: Collect artifacts
+        id: artifacts
+        shell: bash
+        run: |
+          mkdir release
+          exe="oneosx-print-agent-${GITHUB_REF_NAME}-windows-x64.exe"
+          cp target/release/oneosx-print-agent.exe "release/$exe"
+          (cd release && sha256sum "$exe" > SHA256SUMS.txt)
+          echo "exe=release/$exe" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.artifacts.outputs.exe }}
+
+      # Releases stay prereleases until code signing is in place (see AGENTS.md).
+      - name: Publish prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --prerelease \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Unsigned prerelease: Windows SmartScreen will warn before the first run. Verify the download against SHA256SUMS.txt or with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
