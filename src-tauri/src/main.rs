@@ -63,6 +63,7 @@ fn main() {
                 system: system::platform_backend(&data_dir),
                 data_dir,
                 assets: Some(Arc::new(assets::EmbeddedAssets(handle.clone()))),
+                html: None,
             }))
             .inspect_err(|err| {
                 tracing::error!(error = %err, "agent failed to start");

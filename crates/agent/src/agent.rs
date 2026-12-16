@@ -31,6 +31,9 @@ pub struct AgentOptions {
     pub system: Box<dyn SystemPrinters>,
     /// Pages served at `/`, `/m/` and `/assets/*`; 404 when absent.
     pub assets: Option<Arc<dyn StaticAssets>>,
+    /// Converts HTML jobs to PDF. Without it, HTML jobs fail with
+    /// `render_failed`.
+    pub html: Option<Arc<dyn crate::render::HtmlRenderer>>,
 }
 
 /// Static files served without authentication: the phone page and its
@@ -223,6 +226,7 @@ impl Agent {
             data_dir,
             system,
             assets,
+            html: _,
         } = opts;
         let (config, portable) = {
             let data_dir = data_dir.clone();

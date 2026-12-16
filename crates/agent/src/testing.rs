@@ -262,6 +262,7 @@ impl TestAgent {
                 data_dir: dir.path().to_path_buf(),
                 system: Box::new(Arc::clone(&fake)),
                 assets: Some(Arc::new(FakeAssets)),
+                html: None,
             },
             vec![0],
         )
