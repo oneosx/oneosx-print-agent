@@ -10,9 +10,11 @@ export type Params = Record<string, string | number>;
 
 /** Builds a typed `t()` over a catalog whose zh-CN entry defines the keys. */
 export function createT<K extends string>(catalogs: Record<Lang, Record<K, string>>) {
-  const catalog = catalogs[lang];
+  const catalog: Record<string, string | undefined> = catalogs[lang];
   return (key: K, params: Params = {}): string =>
-    catalog[key].replace(/\{(\w+)\}/g, (match, name: string) =>
+    // Unknown keys (e.g. an enum value from a newer agent) show as-is
+    // instead of breaking the page.
+    (catalog[key] ?? key).replace(/\{(\w+)\}/g, (match, name: string) =>
       name in params ? String(params[name]) : match,
     );
 }

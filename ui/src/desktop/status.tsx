@@ -1,6 +1,6 @@
 // Status badges and labels for agent enums.
 
-import type { JobState, PrinterProfile, PrinterState, ServiceStatus, Source } from "../api";
+import type { JobState, PrinterProfile, PrinterState, ServiceStatus, Source, SpoolerJobStatus } from "../api";
 import { t } from "../i18n/desktop";
 import { Badge, type Tone } from "./ui";
 
@@ -37,6 +37,10 @@ export function JobStateBadge({ state }: { state: JobState }) {
       {t(`jobState.${state}`)}
     </Badge>
   );
+}
+
+export function spoolerStatusLabel(status: SpoolerJobStatus): string {
+  return t(`spooler.${status}`);
 }
 
 export function serviceTone(service: ServiceStatus | null): Tone {

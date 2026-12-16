@@ -5,7 +5,7 @@ import { t, type DesktopMessageKey } from "../i18n/desktop";
 import { errorText } from "../i18n/errors";
 import { formatDateTime, formatTimestamp } from "./format";
 import { useAction, useNow } from "./hooks";
-import { JobStateBadge, sourceLabel } from "./status";
+import { JobStateBadge, sourceLabel, spoolerStatusLabel } from "./status";
 import { useStore } from "./store";
 import { Button, EmptyState, ErrorMessage, LoadError, LoadingRegion, PageHeader, Skeleton } from "./ui";
 
@@ -82,7 +82,15 @@ function JobRow({ job, now }: { job: JobRecord; now: Date }) {
   const source = sourceLabel(job.source);
   const reason = job.error ? errorText(job.error.code, job.error.message) : "";
   const kind = t(`contentType.${job.contentType}`);
-  const meta = job.copies > 1 ? `${kind} · ×${String(job.copies)}` : kind;
+  const pages = job.pages === undefined ? null : t("pagesValue", { pages: job.pages });
+  const count = job.copies > 1 ? `×${String(job.copies)}` : null;
+  const usage = pages && count ? `${pages} ${count}` : (pages ?? count);
+  const meta = usage ? `${kind} · ${usage}` : kind;
+  const tracking = job.tracking
+    ? job.spooler
+      ? spoolerStatusLabel(job.spooler)
+      : t("jobTracking")
+    : "";
 
   return (
     <tr className="transition-colors duration-150 hover:bg-surface-2/60 [&:last-child>td]:border-0 [&>td]:border-b [&>td]:border-line">
@@ -111,6 +119,11 @@ function JobRow({ job, now }: { job: JobRecord; now: Date }) {
       </td>
       <td className={CELL_CLASS}>
         <JobStateBadge state={job.state} />
+        {tracking && (
+          <span className="mt-1 block truncate text-xs leading-4 text-fg-muted" title={tracking}>
+            {tracking}
+          </span>
+        )}
         {reason && (
           <span className="mt-1 block truncate text-xs leading-4 text-danger" title={reason}>
             {reason}

@@ -1,8 +1,27 @@
-import { FileOutput, Network, Pencil, Plus, Printer as PrinterIcon, Star, StarOff, Trash2 } from "lucide-react";
-import { useId, useState, type SubmitEvent } from "react";
+import {
+  ChevronDown,
+  FileOutput,
+  Network,
+  Pencil,
+  Plus,
+  Printer as PrinterIcon,
+  Star,
+  StarOff,
+  Trash2,
+} from "lucide-react";
+import { useEffect, useId, useState, type SubmitEvent } from "react";
 
-import type { CommandLanguage, Printer, PrinterProfile } from "../api";
+import {
+  getCapabilities,
+  toIpcError,
+  type Capabilities,
+  type CommandLanguage,
+  type IpcError,
+  type Printer,
+  type PrinterProfile,
+} from "../api";
 import { t } from "../i18n/desktop";
+import { errorText } from "../i18n/errors";
 import { useAction } from "./hooks";
 import { PrinterStateBadge, profileSummary } from "./status";
 import { useStore } from "./store";
@@ -182,6 +201,7 @@ function PrinterCard({
                 )}
               </div>
             )}
+            <PrinterCapabilities printerId={printer.id} />
           </div>
           <PrinterStateBadge state={printer.status.state} />
         </div>
@@ -250,6 +270,112 @@ function PrinterCard({
         </div>
       </Card>
     </li>
+  );
+}
+
+type CapabilitiesLoad =
+  | { status: "loading" }
+  | { status: "ready"; capabilities: Capabilities }
+  | { status: "error"; error: IpcError };
+
+function useCapabilities(printerId: string): CapabilitiesLoad {
+  const [state, setState] = useState<CapabilitiesLoad>({ status: "loading" });
+
+  useEffect(() => {
+    let active = true;
+    void getCapabilities(printerId).then(
+      (capabilities) => {
+        if (active) setState({ status: "ready", capabilities });
+      },
+      (reason: unknown) => {
+        if (active) setState({ status: "error", error: toIpcError(reason) });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [printerId]);
+
+  return state;
+}
+
+function PrinterCapabilities({ printerId }: { printerId: string }) {
+  const load = useCapabilities(printerId);
+  const [expanded, setExpanded] = useState(false);
+
+  if (load.status === "loading") {
+    return (
+      <div className="mt-2 flex items-center gap-1.5">
+        <Skeleton className="h-5.5 w-16 rounded-full" />
+        <Skeleton className="h-5.5 w-12 rounded-full" />
+      </div>
+    );
+  }
+  if (load.status === "error") {
+    return (
+      <div className="mt-2">
+        <span title={errorText(load.error.code, load.error.message)}>
+          <Badge tone="neutral">{t("capabilitiesUnavailable")}</Badge>
+        </span>
+      </div>
+    );
+  }
+
+  const { capabilities } = load;
+  const { papers } = capabilities;
+  const canExpand = capabilities.documents && papers.length > 0;
+
+  return (
+    <div className="mt-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {capabilities.documents ? (
+          <>
+            <Badge tone="info">{t("capDocuments")}</Badge>
+            {capabilities.duplex && <Badge tone="neutral">{t("capDuplex")}</Badge>}
+            {capabilities.color && <Badge tone="neutral">{t("capColor")}</Badge>}
+            {capabilities.customPaper && <Badge tone="neutral">{t("capCustomPaper")}</Badge>}
+          </>
+        ) : (
+          <Badge tone="neutral">{t("noDocuments")}</Badge>
+        )}
+        {canExpand && (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            title={t("papersTitle")}
+            onClick={() => {
+              setExpanded((open) => !open);
+            }}
+            className="focus-ring inline-flex h-5.5 cursor-default items-center gap-1 rounded-full bg-surface-2 px-2 text-xs leading-none font-medium text-fg-muted ring-1 ring-line-strong ring-inset transition-colors duration-150 hover:text-fg"
+          >
+            {t("papersCount", { count: papers.length })}
+            <ChevronDown
+              className={`size-3.5 transition-transform duration-150 ${expanded ? "rotate-180" : ""}`}
+              strokeWidth={1.9}
+              aria-hidden
+            />
+          </button>
+        )}
+      </div>
+      {canExpand && expanded && (
+        <ul
+          aria-label={t("papersTitle")}
+          className="mt-2 flex flex-wrap gap-x-4 gap-y-1.5 rounded-lg border border-line bg-well px-3 py-2"
+        >
+          {papers.map((paper) => (
+            <li key={paper.id} className="flex min-w-0 items-center gap-1.5 text-xs leading-5">
+              <span className="truncate text-fg" title={paper.name}>
+                {paper.name}
+              </span>
+              <span className="whitespace-nowrap text-fg-subtle tabular-nums">
+                {t("paperSizeValue", { width: paper.widthMm, height: paper.heightMm })}
+              </span>
+              {paper.id === capabilities.defaultPaper && <Badge tone="accent">{t("defaultPaper")}</Badge>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 

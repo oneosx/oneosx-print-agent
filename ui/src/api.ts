@@ -104,6 +104,73 @@ export interface PrinterProfile {
   encoding: string;
 }
 
+/** Mirrors `Paper` in `crates/agent/src/model.rs`. */
+export interface Paper {
+  /** Stable per printer (Windows: the driver's paper number). */
+  id: string;
+  /** Display name from the driver. */
+  name: string;
+  widthMm: number;
+  heightMm: number;
+}
+
+/** Mirrors `Tray` in `crates/agent/src/model.rs`. */
+export interface Tray {
+  id: string;
+  name: string;
+}
+
+/** Mirrors `Capabilities` in `crates/agent/src/model.rs`. */
+export interface Capabilities {
+  /** Whether pdf, image and html jobs are accepted. */
+  documents: boolean;
+  papers: Paper[];
+  /** Omitted when the driver names no default. */
+  defaultPaper?: string;
+  /** Custom paper sizes (`paperSize` without a matching paper). */
+  customPaper: boolean;
+  trays: Tray[];
+  duplex: boolean;
+  color: boolean;
+  /** Default resolution in dots per inch, when known. */
+  dpi?: number;
+}
+
+/** Mirrors `PaperSize` in `crates/agent/src/model.rs`. */
+export interface PaperSize {
+  widthMm: number;
+  heightMm: number;
+}
+
+/** Mirrors `Orientation` in `crates/agent/src/model.rs`. */
+export type Orientation = "portrait" | "landscape";
+
+/** Mirrors `Duplex` in `crates/agent/src/model.rs`. */
+export type Duplex = "simplex" | "long_edge" | "short_edge";
+
+/** Mirrors `ColorMode` in `crates/agent/src/model.rs`. */
+export type ColorMode = "color" | "monochrome";
+
+/** Mirrors `Scale` in `crates/agent/src/model.rs`. */
+export type Scale = "actual" | "fit" | "fill";
+
+/** Mirrors `PrintOptions` in `crates/agent/src/model.rs`. Absent means the driver default. */
+export interface PrintOptions {
+  /** A paper id from the printer's capabilities. Exclusive with `paperSize`. */
+  paper?: string;
+  /** A physical size; the agent picks a matching driver paper or a custom size. */
+  paperSize?: PaperSize;
+  orientation?: Orientation;
+  duplex?: Duplex;
+  color?: ColorMode;
+  /** Default `actual`: 1:1, page origin at the paper's top-left corner. */
+  scale?: Scale;
+  /** 1-based page ranges, e.g. `1-3,5`. Absent: all pages. */
+  pages?: string;
+  /** A tray id from the printer's capabilities. */
+  tray?: string;
+}
+
 /** Mirrors `PrinterState` in `crates/agent/src/model.rs`. */
 export type PrinterState = "ready" | "busy" | "paused" | "offline" | "error" | "unknown";
 
@@ -125,6 +192,18 @@ export interface PrinterStatus {
   /** Queued jobs in the OS spooler, omitted when unknown. */
   spoolerJobs?: number;
 }
+
+/** Mirrors `SpoolerJobStatus` in `crates/agent/src/model.rs`. */
+export type SpoolerJobStatus =
+  | "spooling"
+  | "queued"
+  | "printing"
+  | "paused"
+  | "error"
+  | "offline"
+  | "paper_out"
+  | "user_intervention"
+  | "blocked";
 
 /** Mirrors `PrinterKind` in `crates/agent` (`Printer::kind`). */
 export type PrinterKind = "system" | "network";
@@ -172,7 +251,7 @@ export type JobState =
   | "expired";
 
 /** Mirrors `ContentType` in `crates/agent` (`JobRecord::content_type`). */
-export type ContentType = "raw" | "text" | "label";
+export type ContentType = "raw" | "text" | "label" | "pdf" | "image" | "html";
 
 /** Mirrors `Source` in `crates/agent` (internally tagged `kind`). */
 export type Source =
@@ -188,11 +267,17 @@ export interface JobRecord {
   contentType: ContentType;
   documentName: string;
   copies: number;
+  /** Pages per copy, when known (document jobs). */
+  pages?: number;
   state: JobState;
   /** Present only when failed, canceled or expired. */
   error?: AgentError;
   /** Spooler job id, when known. */
   systemJobId?: number;
+  /** Whether the agent is following this job in the OS spooler. */
+  tracking: boolean;
+  /** Live spooler state while tracked. */
+  spooler?: SpoolerJobStatus;
   source: Source;
   /** RFC 3339 UTC timestamp. */
   createdAt: string;
@@ -305,6 +390,11 @@ export function getOverview(): Promise<Overview> {
 
 export function listPrinters(): Promise<Printer[]> {
   return call("list_printers");
+}
+
+/** What a printer supports for document jobs. */
+export function getCapabilities(id: string): Promise<Capabilities> {
+  return call("get_capabilities", { id });
 }
 
 export function addNetworkPrinter(printer: NewNetworkPrinter): Promise<Printer> {
