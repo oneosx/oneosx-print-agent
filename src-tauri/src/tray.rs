@@ -13,12 +13,14 @@ const MENU_SHOW: &str = "show";
 const MENU_QUIT: &str = "quit";
 
 /// The tray shows a monochrome printer glyph without a background, like the
-/// system's own status icons (source: `icons/tray.svg`).
-/// macOS tints the black template image for the menu bar itself.
+/// system's own status icons (source: `icons/tray.svg`, rendered with
+/// padding so it matches the visual size of neighbouring icons).
+/// macOS tints the black template image for the menu bar itself; 36 px is
+/// 18 pt at 2x, the menu bar icon height.
 #[cfg(target_os = "macos")]
 fn glyph() -> Result<(Image<'static>, bool)> {
     Ok((
-        Image::from_bytes(include_bytes!("../icons/tray-black.png"))?,
+        Image::from_bytes(include_bytes!("../icons/tray-macos.png"))?,
         true,
     ))
 }
