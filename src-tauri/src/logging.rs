@@ -83,13 +83,20 @@ pub fn init(log_dir: &Path) -> (LogTail, LogGuard) {
     let tail = LogTail::new();
     let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let (file_layer, file_guard, file_error) = match RollingBuilder::new()
-        .rotation(Rotation::DAILY)
-        .filename_prefix("agent")
-        .filename_suffix("log")
-        .max_log_files(KEPT_LOG_FILES)
-        .build(log_dir)
-    {
+    // The appender prunes old files while it is built and prints an error to
+    // stderr when the directory does not exist yet (first launch).
+    let appender = std::fs::create_dir_all(log_dir)
+        .map_err(|err| err.to_string())
+        .and_then(|()| {
+            RollingBuilder::new()
+                .rotation(Rotation::DAILY)
+                .filename_prefix("agent")
+                .filename_suffix("log")
+                .max_log_files(KEPT_LOG_FILES)
+                .build(log_dir)
+                .map_err(|err| err.to_string())
+        });
+    let (file_layer, file_guard, file_error) = match appender {
         Ok(appender) => {
             let (writer, guard) = tracing_appender::non_blocking(appender);
             let layer = tracing_subscriber::fmt::layer()
