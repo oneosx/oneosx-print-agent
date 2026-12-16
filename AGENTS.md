@@ -4,8 +4,8 @@
 
 ## 当前状态
 
-- M1 的功能已实现，剩下在真实 Windows 和 GP-1134T 上验收、以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
-- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务和队列）、`printers`/`net`（打印机注册表、RAW TCP）、`encode`（文本编码、TSPL 标签）、`system`（winspool 和开发用的模拟打印机）、`http`、`config`、`events`。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、托盘、日志、开机启动、内嵌资源。
+- M1、M2 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、打印机能力查询、系统打印队列跟踪）。剩下在真实 Windows、GP-1134T 和 A4 打印机上验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
+- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`encode`（文本编码、TSPL 标签）、`system`（winspool、Windows.Data.Pdf 渲染、开发用的模拟打印机）、`render`（HTML 转 PDF 的接口）、`http`、`config`、`events`。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
 - 下面的目录结构是目标形态，表里的模块按里程碑逐个建，没建的模块不要先建空壳。代码和本文件有出入时以代码为准，并在同一个 PR 里更新本文件。
 - 技术选型已确定：桌面外壳用 Tauri 2，界面用 React。要换选型，先改 README 和本文件，再动代码。
 - 项目没有历史包袱。不需要兼容雏形的端口、接口路径或任何旧客户端。
@@ -48,7 +48,7 @@ relay/            云端中转的参考实现（M4 才建）
 | `job` | 任务、内容类型、打印参数、状态机、最近记录 |
 | `queue` | 每台打印机一条串行队列，超时、取消、幂等 |
 | `printer` | 打印机注册表（系统打印机加用户配置的网络和蓝牙打印机）、档案（指令集、分辨率、纸张）、能力查询、状态 |
-| `render` | PDF 和图片到设备或位图；二值化 |
+| `render` | HTML 转 PDF 的接口（实现在 `src-tauri/src/render.rs`，用系统 WebView）；PDF 和图片到设备或位图在 `system` 的后端里 |
 | `encode` | 标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL 字节 |
 | `transport` | 输出通道：系统打印队列、RAW TCP、IPP、`mock`（M1 里是 `system` 和 `net` 两个模块） |
 | `http` | 网络接入：axum 路由、来源授权、令牌、跨域、事件推送 |
@@ -60,7 +60,7 @@ relay/            云端中转的参考实现（M4 才建）
 | 内容 | 目标打印机 | 路径 |
 | --- | --- | --- |
 | 原始指令 | 任意 | 直接进 `transport` |
-| 文档（PDF、图片、HTML） | 有驱动的系统打印机 | `render` 输出到驱动 |
+| 文档（PDF、图片、HTML） | 有驱动的系统打印机 | HTML 经 `render` 转成 PDF，后端渲染并输出到驱动，随后跟踪系统打印队列到 `printed` |
 | 文档、标签模板 | RAW TCP 网络打印机，或以原始方式使用的系统打印机 | `render` 出位图（模板跳过），`encode` 成指令，进 `transport` |
 | 文档 | IPP 网络打印机 | 打印机支持该格式时直接进 `transport`，否则先 `render` 成它支持的格式 |
 
