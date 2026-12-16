@@ -15,7 +15,7 @@ use crate::model::PrinterState;
 use crate::testing::{FakeSystem, TestAgent, eventually, within};
 
 const PRINTER: &str = "Gprinter GP-1134T";
-const APPROVED: &str = "https://domain.com";
+const APPROVED: &str = "https://oneosx.com";
 
 async fn agent() -> TestAgent {
     TestAgent::start(FakeSystem::new(&[(PRINTER, PrinterState::Ready)])).await

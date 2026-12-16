@@ -648,8 +648,8 @@ mod tests {
     #[test]
     fn origins_normalize_to_scheme_host_port() {
         let cases = [
-            ("https://Domain.COM", "https://domain.com"),
-            ("https://domain.com:443", "https://domain.com"),
+            ("https://Oneosx.COM", "https://oneosx.com"),
+            ("https://oneosx.com:443", "https://oneosx.com"),
             ("http://localhost:80", "http://localhost"),
             ("http://localhost:5173", "http://localhost:5173"),
             ("http://[::1]:8080", "http://[::1]:8080"),
@@ -664,13 +664,13 @@ mod tests {
         );
         for bad in [
             "",
-            "domain.com",
+            "oneosx.com",
             "https://",
-            "https://domain.com/",
-            "https://user@domain.com",
-            "https://domain.com:x",
-            "https://domain.com:99999",
-            "1http://domain.com",
+            "https://oneosx.com/",
+            "https://user@oneosx.com",
+            "https://oneosx.com:x",
+            "https://oneosx.com:99999",
+            "1http://oneosx.com",
         ] {
             assert_eq!(
                 normalize_origin(bad).unwrap_err().code,
@@ -757,7 +757,7 @@ mod flow_tests {
     #[tokio::test]
     async fn authentication_decision_table() {
         let t = agent().await;
-        approve(&t, "https://domain.com");
+        approve(&t, "https://oneosx.com");
         let (token, device) = paired_token(&t, "iPhone");
         let inner = t.agent.inner();
         let bearer = format!("Bearer {token}");
@@ -774,7 +774,7 @@ mod flow_tests {
             Err(ErrorCode::ForbiddenHost)
         );
         assert_eq!(
-            code(&[("origin", "https://domain.com")], LOOPBACK),
+            code(&[("origin", "https://oneosx.com")], LOOPBACK),
             Err(ErrorCode::ForbiddenHost)
         );
         // 2. Bearer token → device, from anywhere.
@@ -793,7 +793,7 @@ mod flow_tests {
                 &[
                     ("host", "127.0.0.1"),
                     ("authorization", "Bearer wrong"),
-                    ("origin", "https://domain.com")
+                    ("origin", "https://oneosx.com")
                 ],
                 LOOPBACK
             ),
@@ -812,21 +812,21 @@ mod flow_tests {
             code(
                 &[
                     ("host", "localhost:19100"),
-                    ("origin", "https://DOMAIN.com:443")
+                    ("origin", "https://ONEOSX.com:443")
                 ],
                 LOOPBACK
             ),
             Ok(Source::Origin {
-                origin: "https://domain.com".to_owned()
+                origin: "https://oneosx.com".to_owned()
             })
         );
         assert_eq!(
             code(
-                &[("host", "[::1]:19100"), ("origin", "https://domain.com")],
+                &[("host", "[::1]:19100"), ("origin", "https://oneosx.com")],
                 Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
             ),
             Ok(Source::Origin {
-                origin: "https://domain.com".to_owned()
+                origin: "https://oneosx.com".to_owned()
             })
         );
         assert_eq!(
@@ -843,14 +843,14 @@ mod flow_tests {
         // An approved origin over the LAN does not count.
         assert_eq!(
             code(
-                &[("host", "192.168.1.23"), ("origin", "https://domain.com")],
+                &[("host", "192.168.1.23"), ("origin", "https://oneosx.com")],
                 LAN_PEER
             ),
             Err(ErrorCode::Unauthorized)
         );
         assert_eq!(
             code(
-                &[("host", "127.0.0.1"), ("origin", "https://domain.com")],
+                &[("host", "127.0.0.1"), ("origin", "https://oneosx.com")],
                 None
             ),
             Err(ErrorCode::Unauthorized)
@@ -884,7 +884,7 @@ mod flow_tests {
             let inner = Arc::clone(&inner);
             async move {
                 inner
-                    .authorize_origin("https://domain.com".to_owned())
+                    .authorize_origin("https://oneosx.com".to_owned())
                     .await
             }
         });
@@ -892,7 +892,7 @@ mod flow_tests {
             let inner = Arc::clone(&inner);
             async move {
                 inner
-                    .authorize_origin("https://domain.com".to_owned())
+                    .authorize_origin("https://oneosx.com".to_owned())
                     .await
             }
         });
@@ -905,7 +905,7 @@ mod flow_tests {
         })
         .await;
         let request = t.agent.origin_requests().remove(0);
-        assert_eq!(request.origin, "https://domain.com");
+        assert_eq!(request.origin, "https://oneosx.com");
         let Ok(Event::OriginRequested { request: announced }) = events.recv().await else {
             panic!("expected originRequested")
         };
@@ -915,10 +915,10 @@ mod flow_tests {
         assert_eq!(within(first).await.unwrap(), Ok(()));
         assert_eq!(within(second).await.unwrap(), Ok(()));
         assert!(t.agent.origin_requests().is_empty());
-        assert_eq!(t.agent.origins()[0].origin, "https://domain.com");
+        assert_eq!(t.agent.origins()[0].origin, "https://oneosx.com");
         // Approved origins answer at once.
         assert_eq!(
-            within(inner.authorize_origin("https://domain.com".to_owned())).await,
+            within(inner.authorize_origin("https://oneosx.com".to_owned())).await,
             Ok(())
         );
         assert_eq!(
@@ -929,13 +929,13 @@ mod flow_tests {
             ErrorCode::NotFound
         );
         let saved = std::fs::read_to_string(t.dir.path().join("config.json")).unwrap();
-        assert!(saved.contains("https://domain.com"));
+        assert!(saved.contains("https://oneosx.com"));
 
-        t.agent.revoke_origin("https://DOMAIN.com").unwrap();
+        t.agent.revoke_origin("https://ONEOSX.com").unwrap();
         assert!(t.agent.origins().is_empty());
         assert_eq!(
             t.agent
-                .revoke_origin("https://domain.com")
+                .revoke_origin("https://oneosx.com")
                 .unwrap_err()
                 .code,
             ErrorCode::NotFound
@@ -979,7 +979,7 @@ mod flow_tests {
         let mut events = t.agent.subscribe();
         let started = tokio::time::Instant::now();
         let err = inner
-            .authorize_origin("https://domain.com".to_owned())
+            .authorize_origin("https://oneosx.com".to_owned())
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::AuthorizationTimeout);
@@ -995,7 +995,7 @@ mod flow_tests {
             let inner = Arc::clone(&inner);
             async move {
                 inner
-                    .authorize_origin("https://domain.com".to_owned())
+                    .authorize_origin("https://oneosx.com".to_owned())
                     .await
             }
         });

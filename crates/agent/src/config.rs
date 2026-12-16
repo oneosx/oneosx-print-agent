@@ -241,7 +241,7 @@ mod tests {
             ..Config::default()
         };
         config.origins.push(ApprovedOrigin {
-            origin: "https://domain.com".to_owned(),
+            origin: "https://oneosx.com".to_owned(),
             approved_at: "2026-12-16T08:00:00.000Z".to_owned(),
         });
         config.devices.push(StoredDevice {
