@@ -9,8 +9,10 @@ use tokio::sync::watch;
 
 use crate::agent::{Agent, AgentOptions, StaticAssets, lock};
 use crate::error::{AgentError, ErrorCode};
-use crate::model::{PrinterState, PrinterStatus};
-use crate::system::{SystemPrinter, SystemPrinters};
+use crate::model::{Capabilities, Paper, PrinterState, PrinterStatus};
+use crate::system::{
+    Document, DocumentOutcome, DocumentSettings, SpoolerJob, SystemPrinter, SystemPrinters,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sent {
@@ -26,6 +28,12 @@ struct FakeState {
     blocked: HashSet<String>,
     /// Printers with a `send_raw` call in progress.
     sending: Vec<String>,
+    documents: Vec<(String, String, Document, DocumentSettings)>,
+    /// Scripted spooler states per job id; used once each, then `Gone`.
+    job_states: std::collections::HashMap<u32, std::collections::VecDeque<SpoolerJob>>,
+    /// Whether capabilities report document support (default true).
+    documents_supported: bool,
+    next_job: u32,
 }
 
 /// Scriptable system printers. `send_raw` for a blocked printer waits until
@@ -55,6 +63,7 @@ impl FakeSystem {
                 port: None,
             })
             .collect();
+        lock(&fake.state).documents_supported = true;
         Arc::new(fake)
     }
 
@@ -80,6 +89,55 @@ impl FakeSystem {
 
     pub(crate) fn is_sending(&self, name: &str) -> bool {
         lock(&self.state).sending.iter().any(|n| n == name)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn without_documents(&self) {
+        lock(&self.state).documents_supported = false;
+    }
+
+    /// Documents handed to `print_document`, in order.
+    #[allow(dead_code)]
+    pub(crate) fn documents(&self) -> Vec<(String, String, Document, DocumentSettings)> {
+        lock(&self.state).documents.clone()
+    }
+
+    /// Scripts the answers of `job_state` for the next job id. After the
+    /// script runs out the job is `Gone`.
+    #[allow(dead_code)]
+    pub(crate) fn script_job_states(
+        &self,
+        job_id: u32,
+        states: impl IntoIterator<Item = SpoolerJob>,
+    ) {
+        lock(&self.state)
+            .job_states
+            .insert(job_id, states.into_iter().collect());
+    }
+}
+
+fn default_capabilities() -> Capabilities {
+    let paper = |id: &str, name: &str, w: f32, h: f32| Paper {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        width_mm: w,
+        height_mm: h,
+    };
+    Capabilities {
+        documents: true,
+        papers: vec![
+            paper("a4", "A4", 210.0, 297.0),
+            paper("letter", "Letter", 215.9, 279.4),
+        ],
+        default_paper: Some("a4".to_owned()),
+        custom_paper: true,
+        trays: vec![crate::model::Tray {
+            id: "auto".to_owned(),
+            name: "Automatic".to_owned(),
+        }],
+        duplex: true,
+        color: true,
+        dpi: Some(300),
     }
 }
 
@@ -112,6 +170,54 @@ impl SystemPrinters for Arc<FakeSystem> {
             data: data.to_vec(),
         });
         Ok(Some(u32::try_from(fake.sent.len()).unwrap_or(u32::MAX)))
+    }
+
+    fn capabilities(&self, printer_name: &str) -> Result<Capabilities, AgentError> {
+        let fake = lock(&self.state);
+        if !fake.printers.iter().any(|p| p.name == printer_name) {
+            return Err(AgentError::new(ErrorCode::PrinterNotFound, printer_name));
+        }
+        Ok(Capabilities {
+            documents: fake.documents_supported,
+            ..default_capabilities()
+        })
+    }
+
+    fn print_document(
+        &self,
+        printer_name: &str,
+        document_name: &str,
+        document: &Document,
+        settings: &DocumentSettings,
+    ) -> Result<DocumentOutcome, AgentError> {
+        let mut fake = lock(&self.state);
+        if !fake.printers.iter().any(|p| p.name == printer_name) {
+            return Err(AgentError::new(ErrorCode::PrinterNotFound, printer_name));
+        }
+        fake.next_job += 1;
+        let job_id = fake.next_job;
+        fake.documents.push((
+            printer_name.to_owned(),
+            document_name.to_owned(),
+            document.clone(),
+            settings.clone(),
+        ));
+        Ok(DocumentOutcome {
+            job_id: Some(job_id),
+            pages: 1,
+        })
+    }
+
+    fn job_state(&self, printer_name: &str, job_id: u32) -> Result<SpoolerJob, AgentError> {
+        let mut fake = lock(&self.state);
+        if !fake.printers.iter().any(|p| p.name == printer_name) {
+            return Err(AgentError::new(ErrorCode::PrinterNotFound, printer_name));
+        }
+        let next = fake
+            .job_states
+            .get_mut(&job_id)
+            .and_then(std::collections::VecDeque::pop_front);
+        Ok(next.unwrap_or(SpoolerJob::Gone))
     }
 }
 

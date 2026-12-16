@@ -102,7 +102,12 @@ fn status_for(code: ErrorCode) -> StatusCode {
         | C::LabelOverflow
         | C::InvalidBarcode
         | C::UnsupportedLanguage
-        | C::InvalidPrinterConfig => StatusCode::BAD_REQUEST,
+        | C::InvalidPrinterConfig
+        | C::InvalidDocument
+        | C::InvalidPageRange
+        | C::TooManyPages
+        | C::UnsupportedOption
+        | C::DocumentsNotSupported => StatusCode::BAD_REQUEST,
         C::Unauthorized => StatusCode::UNAUTHORIZED,
         C::OriginNotAuthorized
         | C::OriginDenied
@@ -112,7 +117,9 @@ fn status_for(code: ErrorCode) -> StatusCode {
         | C::SystemPrinterReadOnly => StatusCode::FORBIDDEN,
         C::NotFound | C::PrinterNotFound | C::JobNotFound => StatusCode::NOT_FOUND,
         C::AuthorizationTimeout | C::WaitTimeout => StatusCode::REQUEST_TIMEOUT,
-        C::JobNotCancelable | C::JobCanceled | C::ClientDisconnected => StatusCode::CONFLICT,
+        C::JobNotCancelable | C::JobCanceled | C::ClientDisconnected | C::JobDeleted => {
+            StatusCode::CONFLICT
+        }
         C::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         C::QueueFull => StatusCode::TOO_MANY_REQUESTS,
         C::PrinterOffline
@@ -122,7 +129,9 @@ fn status_for(code: ErrorCode) -> StatusCode {
         | C::ConnectTimeout
         | C::WriteFailed
         | C::SpoolerError => StatusCode::SERVICE_UNAVAILABLE,
-        C::Internal | C::PortsExhausted | C::ListenFailed => StatusCode::INTERNAL_SERVER_ERROR,
+        C::Internal | C::PortsExhausted | C::ListenFailed | C::RenderFailed => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
 }
 

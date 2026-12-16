@@ -19,6 +19,7 @@ pub mod model;
 mod net;
 mod printers;
 mod queue;
+pub mod render;
 mod server;
 pub mod system;
 #[cfg(test)]

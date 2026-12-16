@@ -126,3 +126,133 @@ pub enum BarcodeKind {
     Code128,
     Qrcode,
 }
+
+// ---------------------------------------------------------------------------
+// Documents (M2)
+// ---------------------------------------------------------------------------
+
+/// Print settings for document content (pdf, image, html). Every field is
+/// optional; absent means the printer driver's default. Refused with
+/// `bad_request` on raw, text and label jobs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PrintOptions {
+    /// A paper id from the printer's capabilities. Exclusive with `paperSize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<String>,
+    /// A physical size; the agent picks the driver paper within 1 mm, else a
+    /// custom size when the driver allows it, else `unsupported_option`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_size: Option<PaperSize>,
+    /// Absent: follows each page's aspect ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<Orientation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplex: Option<Duplex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorMode>,
+    /// Default `actual`: 1:1, page origin at the paper's top-left corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Scale>,
+    /// 1-based page ranges, e.g. `1-3,5`. Absent: all pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<String>,
+    /// A tray id from the printer's capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tray: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PaperSize {
+    pub width_mm: f32,
+    pub height_mm: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    Portrait,
+    Landscape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Duplex {
+    Simplex,
+    LongEdge,
+    ShortEdge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMode {
+    Color,
+    Monochrome,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scale {
+    /// 1:1. Content outside the printable area is cut by the printer.
+    #[default]
+    Actual,
+    /// Shrink or enlarge to fit the printable area, keeping the aspect ratio.
+    Fit,
+    /// Cover the whole paper, keeping the aspect ratio; edges may be cut.
+    Fill,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Paper {
+    /// Stable per printer (Windows: the driver's paper number).
+    pub id: String,
+    /// Display name from the driver.
+    pub name: String,
+    pub width_mm: f32,
+    pub height_mm: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tray {
+    pub id: String,
+    pub name: String,
+}
+
+/// What a printer supports for document jobs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    /// Whether pdf, image and html jobs are accepted. False for RAW TCP
+    /// network printers until M3.
+    pub documents: bool,
+    pub papers: Vec<Paper>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_paper: Option<String>,
+    /// Custom paper sizes (`paperSize` without a matching paper).
+    pub custom_paper: bool,
+    pub trays: Vec<Tray>,
+    pub duplex: bool,
+    pub color: bool,
+    /// Default resolution in dots per inch, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u16>,
+}
+
+/// Live state of a document in the OS spooler, shown while a job is
+/// `submitted` and still tracked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpoolerJobStatus {
+    Spooling,
+    Queued,
+    Printing,
+    Paused,
+    Error,
+    Offline,
+    PaperOut,
+    UserIntervention,
+    Blocked,
+}

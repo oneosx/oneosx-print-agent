@@ -53,12 +53,21 @@ pub enum ErrorCode {
     InvalidLabel,
     LabelOverflow,
     InvalidBarcode,
+    InvalidDocument,
+    InvalidPageRange,
+    TooManyPages,
+    UnsupportedOption,
+    DocumentsNotSupported,
+    RenderFailed,
 
     // Transport
     ConnectFailed,
     ConnectTimeout,
     WriteFailed,
     SpoolerError,
+    /// The job left the spooler without printing (deleted by a user or the
+    /// driver).
+    JobDeleted,
 }
 
 /// An error with a stable code and an English message for logs and API
