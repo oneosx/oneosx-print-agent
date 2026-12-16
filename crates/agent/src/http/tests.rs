@@ -319,10 +319,8 @@ async fn job_lifecycle_over_http_with_idempotent_replay() {
     assert_eq!(replay["id"], id.as_str());
 
     let inner = t.agent.inner();
-    eventually("submitted", || {
-        inner
-            .job(&id)
-            .is_some_and(|r| r.state == JobState::Submitted)
+    eventually("printed", || {
+        inner.job(&id).is_some_and(|r| r.state == JobState::Printed)
     })
     .await;
     assert_eq!(t.fake.sent().len(), 1);
@@ -331,7 +329,7 @@ async fn job_lifecycle_over_http_with_idempotent_replay() {
         local(Method::GET, &format!("/api/v1/jobs/{id}")).header(header::AUTHORIZATION, &auth);
     let (status, _, record) = send(&router, empty(get)).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(record["state"], "submitted");
+    assert_eq!(record["state"], "printed");
 
     let delete =
         local(Method::DELETE, &format!("/api/v1/jobs/{id}")).header(header::AUTHORIZATION, &auth);
@@ -401,7 +399,7 @@ async fn request_validation_errors() {
 
     let huge = post()
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(vec![b' '; MAX_BODY_BYTES + 1]))
+        .body(Body::from(vec![b' '; MAX_JOB_BODY_BYTES + 1]))
         .unwrap();
     let (status, _, body) = send(&router, huge).await;
     assert_eq!(
@@ -429,7 +427,7 @@ async fn wait_returns_the_outcome() {
     let post = || local(Method::POST, "/api/v1/jobs").header(header::ORIGIN, APPROVED);
     let (status, _, record) = send(&router, json_body(post(), &body)).await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(record["state"], "submitted");
+    assert_eq!(record["state"], "printed");
     assert_eq!(
         record["source"],
         json!({"kind": "origin", "origin": APPROVED})
@@ -620,7 +618,7 @@ async fn event_stream_delivers_only_the_callers_jobs() {
         )
         .unwrap();
     let mut seen = Vec::new();
-    while seen.last().is_none_or(|state: &Value| state != "submitted") {
+    while seen.last().is_none_or(|state: &Value| state != "printed") {
         let job = sse_json(&next_sse(&mut body, &mut buffer).await, "job");
         assert_eq!(
             job["id"],
@@ -630,7 +628,7 @@ async fn event_stream_delivers_only_the_callers_jobs() {
         );
         seen.push(job["state"].clone());
     }
-    assert_eq!(seen, ["queued", "sending", "submitted"]);
+    assert_eq!(seen, ["queued", "sending", "submitted", "printed"]);
 
     // Revoking the device ends its stream.
     t.agent.revoke_device(&me.id).unwrap();
@@ -789,4 +787,196 @@ async fn closing_the_socket_cancels_the_waiting_job() {
         t.agent.jobs()[0].error.as_ref().unwrap().code,
         ErrorCode::ClientDisconnected
     );
+}
+
+#[tokio::test]
+async fn capabilities_endpoint_returns_printer_capabilities() {
+    let t = agent().await;
+    let (token, _) = pair(&t, "Phone");
+    let router = t.router();
+    let id = ids::system_printer_id(PRINTER);
+    let get = |path: &str| {
+        local(Method::GET, path).header(header::AUTHORIZATION, format!("Bearer {token}"))
+    };
+    let (status, _, body) = send(
+        &router,
+        empty(get(&format!("/api/v1/printers/{id}/capabilities"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["documents"], true);
+    assert_eq!(body["defaultPaper"], "a4");
+    assert_eq!(body["customPaper"], true);
+    assert_eq!(body["papers"][0]["id"], "a4");
+    assert_eq!(body["papers"][0]["widthMm"], 210.0);
+    assert_eq!(body["trays"][0]["id"], "auto");
+    assert_eq!(body["duplex"], true);
+    assert_eq!(body["color"], true);
+    assert_eq!(body["dpi"], 300);
+
+    let (status, _, body) = send(
+        &router,
+        empty(get("/api/v1/printers/sys-missing/capabilities")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "printer_not_found");
+
+    let network = t
+        .agent
+        .add_network_printer(crate::NewNetworkPrinter {
+            name: "Net".to_owned(),
+            host: "192.0.2.10".to_owned(),
+            port: None,
+            profile: None,
+        })
+        .unwrap();
+    let (status, _, body) = send(
+        &router,
+        empty(get(&format!(
+            "/api/v1/printers/{}/capabilities",
+            network.id
+        ))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["documents"], false);
+    assert_eq!(body["papers"], json!([]));
+
+    // Protected like the printer list, including CORS.
+    let unapproved = local(Method::GET, &format!("/api/v1/printers/{id}/capabilities"))
+        .header(header::ORIGIN, "https://evil.com");
+    let (status, headers, body) = send(&router, empty(unapproved)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "origin_not_authorized");
+    assert!(!headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+}
+
+#[tokio::test]
+async fn document_jobs_over_http_resolve_options_and_wait_for_printing() {
+    use base64::Engine as _;
+    let t = agent().await;
+    approve(&t, APPROVED);
+    let router = t.router();
+    let post = || local(Method::POST, "/api/v1/jobs").header(header::ORIGIN, APPROVED);
+    let pdf = crate::document::test_page_pdf();
+    let body = json!({
+        "content": {
+            "type": "pdf",
+            "data": base64::engine::general_purpose::STANDARD.encode(&pdf),
+        },
+        "copies": 2,
+        "documentName": "Manual",
+        "options": {
+            "paper": "a4",
+            "orientation": "landscape",
+            "duplex": "long_edge",
+            "color": "color",
+            "scale": "fit",
+            "pages": "1",
+            "tray": "auto"
+        },
+        "wait": true
+    });
+    let (status, _, record) = send(&router, json_body(post(), &body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(record["state"], "printed");
+    assert_eq!(record["contentType"], "pdf");
+    assert_eq!(record["documentName"], "Manual");
+    assert_eq!(record["pages"], 1);
+    assert_eq!(record["tracking"], false);
+    let documents = t.fake.documents();
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0].1, "Manual");
+    assert!(matches!(documents[0].2, crate::system::Document::Pdf(_)));
+    assert_eq!(documents[0].3.copies, 2);
+    assert_eq!(
+        documents[0].3.paper,
+        crate::system::PaperChoice::Id("a4".to_owned())
+    );
+    assert_eq!(documents[0].3.pages, Some(std::iter::once(1..=1).collect()));
+
+    let mut unsupported = body.clone();
+    unsupported["options"]["paper"] = json!("a3");
+    let (status, _, error) = send(&router, json_body(post(), &unsupported)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "unsupported_option");
+
+    let mut bad_option = body.clone();
+    bad_option["content"] = json!({"type": "raw", "data": "QQ=="});
+    let (status, _, error) = send(&router, json_body(post(), &bad_option)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "bad_request");
+
+    let mut bad_range = body.clone();
+    bad_range["options"]["pages"] = json!("3-2");
+    let (status, _, error) = send(&router, json_body(post(), &bad_range)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "invalid_page_range");
+
+    let mut invalid_pdf = body.clone();
+    invalid_pdf["content"] = json!({
+        "type": "pdf",
+        "data": base64::engine::general_purpose::STANDARD.encode(b"not a pdf"),
+    });
+    let (status, _, error) = send(&router, json_body(post(), &invalid_pdf)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "invalid_document");
+    assert_eq!(t.agent.jobs().len(), 1);
+}
+
+#[tokio::test]
+async fn wait_waits_for_the_tracked_spooler_job() {
+    let t = agent().await;
+    approve(&t, APPROVED);
+    t.fake.script_job_states(
+        1,
+        [
+            crate::system::SpoolerJob::Present {
+                status: vec![crate::model::SpoolerJobStatus::Printing],
+                printed: false,
+                deleting: false,
+            },
+            crate::system::SpoolerJob::Present {
+                status: Vec::new(),
+                printed: true,
+                deleting: false,
+            },
+        ],
+    );
+    let mut body = raw_job(b"x");
+    body["wait"] = json!(true);
+    let post = local(Method::POST, "/api/v1/jobs").header(header::ORIGIN, APPROVED);
+    let (status, _, record) = send(&t.router(), json_body(post, &body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(record["state"], "printed");
+    assert_eq!(record["tracking"], false);
+}
+
+#[tokio::test]
+async fn jobs_accept_bodies_larger_than_16_mib() {
+    let t = agent().await;
+    approve(&t, APPROVED);
+    let json = raw_job(b"x").to_string();
+    let mut body = vec![b' '; MAX_BODY_BYTES + 1];
+    body.extend_from_slice(json.as_bytes());
+    let request = local(Method::POST, "/api/v1/jobs")
+        .header(header::ORIGIN, APPROVED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let (status, _, record) = send(&t.router(), request).await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    eventually("the job to be sent", || t.fake.sent().len() == 1).await;
+
+    let mut huge = vec![b' '; MAX_JOB_BODY_BYTES + 1];
+    huge.extend_from_slice(json.as_bytes());
+    let request = local(Method::POST, "/api/v1/jobs")
+        .header(header::ORIGIN, APPROVED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(huge))
+        .unwrap();
+    let (status, _, error) = send(&t.router(), request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error["error"]["code"], "payload_too_large");
 }

@@ -143,6 +143,40 @@ impl SystemPrinters for MockPrinters {
             Document::Image(data) if data.starts_with(b"\x89PNG") => ("png", data, 1),
             Document::Image(data) => ("jpg", data, 1),
         };
+        if pages > crate::document::MAX_PAGES {
+            return Err(AgentError::new(
+                ErrorCode::TooManyPages,
+                format!(
+                    "the document has {pages} pages; at most {} are supported",
+                    crate::document::MAX_PAGES
+                ),
+            ));
+        }
+        if let Some(ranges) = &settings.pages {
+            let mut selected: u64 = 0;
+            for range in ranges {
+                let (start, end) = (*range.start(), (*range.end()).min(pages));
+                if start == 0 || start > pages || end < start {
+                    return Err(AgentError::new(
+                        ErrorCode::InvalidPageRange,
+                        format!(
+                            "page range {start}-{} is outside the {pages}-page document",
+                            range.end()
+                        ),
+                    ));
+                }
+                selected += u64::from(end - start + 1);
+            }
+            if selected > u64::from(crate::document::MAX_PAGES) {
+                return Err(AgentError::new(
+                    ErrorCode::TooManyPages,
+                    format!(
+                        "at most {} pages can be selected",
+                        crate::document::MAX_PAGES
+                    ),
+                ));
+            }
+        }
         let stem = self.write(ext, data)?;
         write_settings(&stem, document_name, settings)?;
         Ok(DocumentOutcome {

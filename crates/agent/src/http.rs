@@ -31,10 +31,13 @@ use crate::agent::Inner;
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
 use crate::job::{JobContent, JobRecord, JobRequest, JobState, Source};
+use crate::model::{Capabilities, PrintOptions};
 use crate::printers::{self, Printer};
 
 /// Request bodies above this size are refused with 413.
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// `POST /jobs` accepts base64 document payloads up to 48 MiB.
+pub(crate) const MAX_JOB_BODY_BYTES: usize = 48 * 1024 * 1024;
 const DEFAULT_WAIT: Duration = Duration::from_millis(30_000);
 const WAIT_RANGE_MS: std::ops::RangeInclusive<u64> = 1_000..=120_000;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
@@ -55,7 +58,16 @@ pub(crate) fn router(inner: Arc<Inner>, shutdown: watch::Receiver<bool>) -> Rout
         .route("/api/v1/authorize", post(authorize))
         .route("/api/v1/pair", post(pair))
         .route("/api/v1/printers", get(list_printers))
-        .route("/api/v1/jobs", get(list_jobs).post(create_job))
+        .route(
+            "/api/v1/printers/{id}/capabilities",
+            get(printer_capabilities),
+        )
+        .route(
+            "/api/v1/jobs",
+            get(list_jobs)
+                .post(create_job)
+                .layer(DefaultBodyLimit::max(MAX_JOB_BODY_BYTES)),
+        )
         .route("/api/v1/jobs/{id}", get(get_job).delete(cancel_job))
         .route("/api/v1/events", get(events))
         .route("/", get(root))
@@ -176,6 +188,11 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        let limit = if request.uri().path() == "/api/v1/jobs" {
+            MAX_JOB_BODY_BYTES
+        } else {
+            MAX_BODY_BYTES
+        };
         let is_json = request
             .headers()
             .get(CONTENT_TYPE)
@@ -194,7 +211,7 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
                 if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     ApiError(AgentError::new(
                         ErrorCode::PayloadTooLarge,
-                        format!("the request body exceeds {MAX_BODY_BYTES} bytes"),
+                        format!("the request body exceeds {limit} bytes"),
                     ))
                 } else {
                     ApiError(AgentError::new(
@@ -289,6 +306,20 @@ async fn list_printers(State(state): State<AppState>, _: Caller) -> Json<Printer
     })
 }
 
+async fn printer_capabilities(
+    State(state): State<AppState>,
+    _: Caller,
+    id: Result<Path<String>, PathRejection>,
+) -> Result<Json<Capabilities>, ApiError> {
+    let Path(id) = id.map_err(|_| {
+        ApiError(AgentError::new(
+            ErrorCode::PrinterNotFound,
+            "no such printer",
+        ))
+    })?;
+    Ok(Json(state.inner.capabilities(&id)?))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateJob {
@@ -301,6 +332,8 @@ struct CreateJob {
     idempotency_key: Option<String>,
     #[serde(default)]
     document_name: Option<String>,
+    #[serde(default, alias = "printOptions")]
+    options: Option<PrintOptions>,
     #[serde(default)]
     wait: bool,
     #[serde(default)]
@@ -332,6 +365,7 @@ async fn create_job(
         copies: body.copies,
         idempotency_key: body.idempotency_key,
         document_name: body.document_name,
+        options: body.options,
     };
     let submitted = state.inner.submit_job(request, source)?;
     let status = if submitted.created {
@@ -384,7 +418,7 @@ async fn wait_for_outcome(
         job: id,
         armed: true,
     };
-    let finished = tokio::time::timeout(timeout, watch.wait_for(|r| r.state.is_terminal()))
+    let finished = tokio::time::timeout(timeout, watch.wait_for(|r| r.is_settled()))
         .await
         .is_ok();
     guard.armed = false;
@@ -599,10 +633,16 @@ fn route_access(path: &str) -> Option<RouteAccess> {
     match rest {
         "health" | "authorize" | "pair" => Some(RouteAccess::Public),
         "printers" | "jobs" | "events" => Some(RouteAccess::Protected),
-        _ => rest
-            .strip_prefix("jobs/")
-            .filter(|id| !id.is_empty() && !id.contains('/'))
-            .map(|_| RouteAccess::Protected),
+        _ => {
+            let job = rest
+                .strip_prefix("jobs/")
+                .filter(|id| !id.is_empty() && !id.contains('/'));
+            let capabilities = rest
+                .strip_prefix("printers/")
+                .and_then(|tail| tail.strip_suffix("/capabilities"))
+                .filter(|id| !id.is_empty() && !id.contains('/'));
+            (job.is_some() || capabilities.is_some()).then_some(RouteAccess::Protected)
+        }
     }
 }
 

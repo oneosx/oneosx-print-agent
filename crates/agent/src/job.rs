@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encode;
 use crate::error::{AgentError, ErrorCode};
-use crate::model::{LabelTemplate, PrinterProfile};
+use crate::model::{LabelTemplate, PrintOptions, PrinterProfile, SpoolerJobStatus};
 
 pub(crate) const MAX_COPIES: u16 = 100;
 pub(crate) const DEFAULT_DOCUMENT_NAME: &str = "oneosx print job";
@@ -31,8 +31,13 @@ pub enum JobState {
 }
 
 impl JobState {
+    /// A state the job cannot leave. `submitted` can still become `printed`
+    /// (or `failed`) while the spooler job is tracked.
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::Queued | Self::Sending)
+        matches!(
+            self,
+            Self::Printed | Self::Failed | Self::Canceled | Self::Expired
+        )
     }
 }
 
@@ -84,6 +89,9 @@ pub enum ContentType {
     Raw,
     Text,
     Label,
+    Pdf,
+    Image,
+    Html,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,6 +107,15 @@ pub enum JobContent {
     },
     /// Rendered into the printer's command language.
     Label { label: LabelTemplate },
+    /// Standard base64 PDF file.
+    Pdf { data: String },
+    /// Standard base64 PNG or JPEG image.
+    Image { data: String },
+    /// Self-contained HTML, rendered to PDF by the configured renderer.
+    Html {
+        #[serde(alias = "data")]
+        html: String,
+    },
 }
 
 impl JobContent {
@@ -107,7 +124,17 @@ impl JobContent {
             Self::Raw { .. } => ContentType::Raw,
             Self::Text { .. } => ContentType::Text,
             Self::Label { .. } => ContentType::Label,
+            Self::Pdf { .. } => ContentType::Pdf,
+            Self::Image { .. } => ContentType::Image,
+            Self::Html { .. } => ContentType::Html,
         }
+    }
+
+    pub fn is_document(&self) -> bool {
+        matches!(
+            self,
+            Self::Pdf { .. } | Self::Image { .. } | Self::Html { .. }
+        )
     }
 }
 
@@ -126,6 +153,14 @@ pub struct JobRequest {
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_name: Option<String>,
+    /// Print settings for document content, refused on raw, text and label
+    /// jobs.
+    #[serde(
+        default,
+        alias = "printOptions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub options: Option<PrintOptions>,
 }
 
 /// A job as reported to clients. Never holds the content.
@@ -143,9 +178,30 @@ pub struct JobRecord {
     pub error: Option<AgentError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_job_id: Option<u32>,
+    /// Pages sent per copy, for document jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
+    /// Whether the spooler job is being polled for its real outcome.
+    #[serde(default)]
+    pub tracking: bool,
+    /// Live spooler status, while `submitted` and still tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spooler: Option<Vec<SpoolerJobStatus>>,
     pub source: Source,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl JobRecord {
+    /// The job will not change again: a terminal state, or `submitted` for
+    /// a transport that cannot report the real outcome.
+    pub fn is_settled(&self) -> bool {
+        if self.state == JobState::Submitted {
+            !self.tracking
+        } else {
+            self.state.is_terminal()
+        }
+    }
 }
 
 /// A request whose scalar fields passed validation.
@@ -156,6 +212,7 @@ pub(crate) struct ValidRequest {
     pub copies: u16,
     pub idempotency_key: Option<String>,
     pub document_name: String,
+    pub options: Option<PrintOptions>,
 }
 
 pub(crate) fn validate(request: JobRequest) -> Result<ValidRequest, AgentError> {
@@ -192,12 +249,18 @@ pub(crate) fn validate(request: JobRequest) -> Result<ValidRequest, AgentError> 
     if request.printer.as_deref() == Some("") {
         return Err(bad_request("printer must not be empty"));
     }
+    if request.options.is_some() && !request.content.is_document() {
+        return Err(bad_request(
+            "options are only supported for pdf, image and html jobs",
+        ));
+    }
     Ok(ValidRequest {
         printer: request.printer,
         content: request.content,
         copies,
         idempotency_key: request.idempotency_key,
         document_name,
+        options: request.options,
     })
 }
 
@@ -228,6 +291,9 @@ pub(crate) fn encode_content(
             check_size(bytes.len())?;
             Ok(bytes)
         }
+        JobContent::Pdf { .. } | JobContent::Image { .. } | JobContent::Html { .. } => Err(
+            AgentError::new(ErrorCode::Internal, "document content has no byte encoding"),
+        ),
     }
 }
 
@@ -243,7 +309,7 @@ fn repeat(bytes: Vec<u8>, copies: u16) -> Result<Vec<u8>, AgentError> {
     })
 }
 
-fn check_size(len: usize) -> Result<(), AgentError> {
+pub(crate) fn check_size(len: usize) -> Result<(), AgentError> {
     if len > MAX_DOCUMENT_BYTES {
         return Err(AgentError::new(
             ErrorCode::PayloadTooLarge,
@@ -253,7 +319,7 @@ fn check_size(len: usize) -> Result<(), AgentError> {
     Ok(())
 }
 
-fn empty_content() -> AgentError {
+pub(crate) fn empty_content() -> AgentError {
     AgentError::new(ErrorCode::EmptyContent, "the job content is empty")
 }
 
@@ -280,6 +346,7 @@ mod tests {
             copies: None,
             idempotency_key: None,
             document_name: None,
+            options: None,
         }
     }
 
@@ -354,6 +421,38 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(ok.copies, Some(2));
+        let document: JobRequest = serde_json::from_value(json!({
+            "content": {"type": "pdf", "data": "QQ=="},
+            "options": {"paper": "a4", "duplex": "long_edge"}
+        }))
+        .unwrap();
+        assert_eq!(document.content.content_type(), ContentType::Pdf);
+        assert_eq!(
+            document
+                .options
+                .as_ref()
+                .and_then(|options| options.paper.as_deref()),
+            Some("a4")
+        );
+        let image: JobRequest = serde_json::from_value(json!({
+            "content": {"type": "image", "data": "QQ=="}
+        }))
+        .unwrap();
+        assert_eq!(image.content.content_type(), ContentType::Image);
+        let html: JobRequest = serde_json::from_value(json!({
+            "content": {"type": "html", "html": "<p>hi</p>"}
+        }))
+        .unwrap();
+        assert_eq!(html.content.content_type(), ContentType::Html);
+        let mut raw_with_options = request(raw("QQ=="));
+        raw_with_options.options = Some(PrintOptions {
+            paper: Some("a4".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(
+            validate(raw_with_options).unwrap_err().code,
+            ErrorCode::BadRequest
+        );
         assert!(
             serde_json::from_value::<JobRequest>(json!({
                 "content": {"type": "raw", "data": "QQ=="}, "extra": 1
@@ -381,6 +480,9 @@ mod tests {
             state: JobState::Failed,
             error: Some(AgentError::new(ErrorCode::PrinterOffline, "offline")),
             system_job_id: None,
+            pages: None,
+            tracking: false,
+            spooler: None,
             source: Source::Device {
                 device_id: "dev_1".to_owned(),
                 device_name: "iPhone".to_owned(),
@@ -399,6 +501,7 @@ mod tests {
                 "copies": 1,
                 "state": "failed",
                 "error": {"code": "printer_offline", "message": "offline"},
+                "tracking": false,
                 "source": {"kind": "device", "deviceId": "dev_1", "deviceName": "iPhone"},
                 "createdAt": "2026-12-16T08:00:00.123Z",
                 "updatedAt": "2026-12-16T08:00:00.456Z"

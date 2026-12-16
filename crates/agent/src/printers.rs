@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
 use crate::ids;
-use crate::model::{PrinterProfile, PrinterState, PrinterStatus};
+use crate::model::{Capabilities, PrinterProfile, PrinterState, PrinterStatus};
 use crate::net;
 use crate::system::SystemPrinter;
 
@@ -226,9 +226,25 @@ struct SystemEntry {
 #[derive(Debug, Default)]
 pub(crate) struct PrinterCache {
     system: Vec<SystemEntry>,
+    /// Capabilities per system printer id, refreshed with the printer list.
+    capabilities: HashMap<String, Capabilities>,
     network_status: HashMap<String, PrinterStatus>,
     published: Option<Vec<Printer>>,
     listing_failed: bool,
+}
+
+/// RAW TCP printers do not accept document jobs until M3.
+fn network_capabilities(profile: &PrinterProfile) -> Capabilities {
+    Capabilities {
+        documents: false,
+        papers: Vec::new(),
+        default_paper: None,
+        custom_paper: false,
+        trays: Vec::new(),
+        duplex: false,
+        color: false,
+        dpi: Some(profile.dpi),
+    }
 }
 
 /// Where a job's bytes go.
@@ -362,7 +378,11 @@ impl Inner {
         }
     }
 
-    fn set_system_printers(&self, listed: Vec<SystemPrinter>) {
+    fn set_system_printers(
+        &self,
+        listed: Vec<SystemPrinter>,
+        capabilities: HashMap<String, Capabilities>,
+    ) {
         let mut seen = HashSet::new();
         let entries = listed
             .into_iter()
@@ -378,14 +398,31 @@ impl Inner {
             .collect();
         let mut cache = lock(&self.printers);
         cache.system = entries;
+        cache.capabilities = capabilities;
         cache.listing_failed = false;
     }
 
-    /// Re-reads the system printers on a blocking thread.
+    /// Re-reads the system printers and their capabilities on a blocking
+    /// thread.
     pub(crate) async fn refresh_system(&self) {
         let system = Arc::clone(&self.system);
-        match tokio::task::spawn_blocking(move || system.list()).await {
-            Ok(Ok(listed)) => self.set_system_printers(listed),
+        let result = tokio::task::spawn_blocking(move || {
+            let listed = system.list()?;
+            let capabilities = listed
+                .iter()
+                .filter_map(|printer| {
+                    let id = ids::system_printer_id(&printer.name);
+                    system
+                        .capabilities(&printer.name)
+                        .ok()
+                        .map(|capabilities| (id, capabilities))
+                })
+                .collect();
+            Ok::<_, AgentError>((listed, capabilities))
+        })
+        .await;
+        match result {
+            Ok(Ok((listed, capabilities))) => self.set_system_printers(listed, capabilities),
             Ok(Err(err)) => {
                 let mut cache = lock(&self.printers);
                 if !cache.listing_failed {
@@ -396,6 +433,32 @@ impl Inner {
             Err(err) => tracing::error!(error = %err, "system printer listing panicked"),
         }
         self.publish_printers();
+    }
+
+    /// Document capabilities of a printer. System printer capabilities come
+    /// from the cache maintained with the printer list; a cache miss asks the
+    /// backend once.
+    ///
+    /// Errors: `printer_not_found`, or whatever the backend reports.
+    pub(crate) fn capabilities(&self, id: &str) -> Result<Capabilities, AgentError> {
+        let printer = self
+            .printer_list()
+            .into_iter()
+            .find(|printer| printer.id == id)
+            .ok_or_else(|| not_found(id))?;
+        match printer.kind {
+            PrinterKind::Network => Ok(network_capabilities(&printer.profile)),
+            PrinterKind::System => {
+                if let Some(capabilities) = lock(&self.printers).capabilities.get(id).cloned() {
+                    return Ok(capabilities);
+                }
+                let capabilities = self.system.capabilities(&printer.name)?;
+                lock(&self.printers)
+                    .capabilities
+                    .insert(id.to_owned(), capabilities.clone());
+                Ok(capabilities)
+            }
+        }
     }
 
     /// Probes every network printer concurrently on blocking threads.

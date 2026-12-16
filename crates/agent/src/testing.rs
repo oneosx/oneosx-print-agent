@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use crate::agent::{Agent, AgentOptions, StaticAssets, lock};
 use crate::error::{AgentError, ErrorCode};
 use crate::model::{Capabilities, Paper, PrinterState, PrinterStatus};
+use crate::render::{HtmlPage, HtmlRenderer};
 use crate::system::{
     Document, DocumentOutcome, DocumentSettings, SpoolerJob, SystemPrinter, SystemPrinters,
 };
@@ -29,8 +30,9 @@ struct FakeState {
     /// Printers with a `send_raw` call in progress.
     sending: Vec<String>,
     documents: Vec<(String, String, Document, DocumentSettings)>,
-    /// Scripted spooler states per job id; used once each, then `Gone`.
-    job_states: std::collections::HashMap<u32, std::collections::VecDeque<SpoolerJob>>,
+    /// Scripted spooler results per job id; used once each, then `Gone`.
+    job_states:
+        std::collections::HashMap<u32, std::collections::VecDeque<Result<SpoolerJob, AgentError>>>,
     /// Whether capabilities report document support (default true).
     documents_supported: bool,
     next_job: u32,
@@ -109,6 +111,16 @@ impl FakeSystem {
         &self,
         job_id: u32,
         states: impl IntoIterator<Item = SpoolerJob>,
+    ) {
+        self.script_job_results(job_id, states.into_iter().map(Ok));
+    }
+
+    /// Scripts the results of `job_state`, including errors to retry.
+    #[allow(dead_code)]
+    pub(crate) fn script_job_results(
+        &self,
+        job_id: u32,
+        states: impl IntoIterator<Item = Result<SpoolerJob, AgentError>>,
     ) {
         lock(&self.state)
             .job_states
@@ -217,7 +229,52 @@ impl SystemPrinters for Arc<FakeSystem> {
             .job_states
             .get_mut(&job_id)
             .and_then(std::collections::VecDeque::pop_front);
-        Ok(next.unwrap_or(SpoolerJob::Gone))
+        next.unwrap_or(Ok(SpoolerJob::Gone))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HtmlCall {
+    pub html: String,
+    pub page: HtmlPage,
+    pub timeout: Duration,
+}
+
+/// Records every HTML render request and returns a scripted result.
+pub(crate) struct FakeHtmlRenderer {
+    result: Mutex<Result<Vec<u8>, AgentError>>,
+    calls: Mutex<Vec<HtmlCall>>,
+}
+
+impl FakeHtmlRenderer {
+    pub(crate) fn new(result: Result<Vec<u8>, AgentError>) -> Arc<Self> {
+        Arc::new(Self {
+            result: Mutex::new(result),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn ok(pdf: Vec<u8>) -> Arc<Self> {
+        Self::new(Ok(pdf))
+    }
+
+    pub(crate) fn failing(error: AgentError) -> Arc<Self> {
+        Self::new(Err(error))
+    }
+
+    pub(crate) fn calls(&self) -> Vec<HtmlCall> {
+        lock(&self.calls).clone()
+    }
+}
+
+impl HtmlRenderer for FakeHtmlRenderer {
+    fn render(&self, html: &str, page: HtmlPage, timeout: Duration) -> Result<Vec<u8>, AgentError> {
+        lock(&self.calls).push(HtmlCall {
+            html: html.to_owned(),
+            page,
+            timeout,
+        });
+        lock(&self.result).clone()
     }
 }
 
@@ -257,12 +314,28 @@ impl TestAgent {
     }
 
     pub(crate) async fn start_in(fake: Arc<FakeSystem>, dir: tempfile::TempDir) -> Self {
+        Self::start_in_with(fake, dir, None).await
+    }
+
+    pub(crate) async fn start_with_html(
+        fake: Arc<FakeSystem>,
+        html: Arc<dyn HtmlRenderer>,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::start_in_with(fake, dir, Some(html)).await
+    }
+
+    async fn start_in_with(
+        fake: Arc<FakeSystem>,
+        dir: tempfile::TempDir,
+        html: Option<Arc<dyn HtmlRenderer>>,
+    ) -> Self {
         let agent = Agent::start_on(
             AgentOptions {
                 data_dir: dir.path().to_path_buf(),
                 system: Box::new(Arc::clone(&fake)),
                 assets: Some(Arc::new(FakeAssets)),
-                html: None,
+                html,
             },
             vec![0],
         )

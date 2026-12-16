@@ -9,6 +9,7 @@ mod access;
 mod agent;
 mod clock;
 mod config;
+mod document;
 pub mod encode;
 pub mod error;
 mod events;

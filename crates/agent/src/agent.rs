@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
@@ -14,9 +16,11 @@ use crate::access::{AccessState, ApprovedOrigin, Device, OriginRequest, Pairing}
 use crate::config::{Config, ConfigStore};
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
-use crate::job::{JobRecord, JobRequest, Source};
+use crate::job::{JobContent, JobRecord, JobRequest, Source};
+use crate::model::Capabilities;
 use crate::printers::{NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate};
 use crate::queue::JobStore;
+use crate::render::HtmlRenderer;
 use crate::server::{self, DEFAULT_PORTS, ServerHandle};
 use crate::system::SystemPrinters;
 
@@ -105,6 +109,7 @@ pub(crate) struct Inner {
     pub(crate) runtime: Handle,
     pub(crate) system: Arc<dyn SystemPrinters>,
     pub(crate) assets: Option<Arc<dyn StaticAssets>>,
+    pub(crate) html: Option<Arc<dyn HtmlRenderer>>,
     events: broadcast::Sender<Event>,
     store: ConfigStore,
     pub(crate) config: Mutex<Config>,
@@ -226,7 +231,7 @@ impl Agent {
             data_dir,
             system,
             assets,
-            html: _,
+            html,
         } = opts;
         let (config, portable) = {
             let data_dir = data_dir.clone();
@@ -251,6 +256,7 @@ impl Agent {
             runtime: Handle::current(),
             system: Arc::from(system),
             assets,
+            html,
             events: broadcast::channel(EVENT_CAPACITY).0,
             config: Mutex::new(config),
             printers: Mutex::new(PrinterCache::default()),
@@ -300,6 +306,30 @@ impl Agent {
     /// `printer_not_found`.
     pub fn remove_printer(&self, id: &str) -> Result<(), AgentError> {
         self.inner.remove_printer(id)
+    }
+
+    /// Document capabilities of a printer. Network printers report
+    /// `documents: false` until M3. Errors: `printer_not_found`.
+    pub fn capabilities(&self, id: &str) -> Result<Capabilities, AgentError> {
+        self.inner.capabilities(id)
+    }
+
+    /// Queues a one-page A4 test PDF on a system printer.
+    /// Errors: `printer_not_found`, `documents_not_supported`.
+    pub fn test_page(&self, id: &str) -> Result<JobRecord, AgentError> {
+        let request = JobRequest {
+            printer: Some(id.to_owned()),
+            content: JobContent::Pdf {
+                data: STANDARD.encode(crate::document::test_page_pdf()),
+            },
+            copies: None,
+            idempotency_key: None,
+            document_name: Some("Test page".to_owned()),
+            options: None,
+        };
+        self.inner
+            .submit_job(request, Source::Local)
+            .map(|submitted| submitted.record)
     }
 
     pub fn set_default_printer(&self, id: Option<&str>) -> Result<(), AgentError> {

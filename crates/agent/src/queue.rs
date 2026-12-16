@@ -15,18 +15,39 @@ use tokio::time::Instant;
 
 use crate::agent::{Inner, lock};
 use crate::clock;
+use crate::document::{self, PreparedDocument};
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
 use crate::ids;
 use crate::job::{self, JobRecord, JobRequest, JobState, Source};
 use crate::net;
 use crate::printers::{self, Target};
-use crate::system::SystemPrinters;
+use crate::render::{HtmlPage, HtmlRenderer};
+use crate::system::{Document, DocumentSettings, SpoolerJob, SystemPrinters};
 
 pub(crate) const MAX_QUEUED_PER_PRINTER: usize = 100;
 pub(crate) const MAX_RECORDS: usize = 500;
 pub(crate) const IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const MAX_IDEMPOTENCY_KEYS: usize = 10_000;
+/// How often a tracked spooler job is polled after its first check.
+const TRACK_INTERVAL: Duration = Duration::from_millis(500);
+/// HTML rendering limit handed to the platform renderer.
+const HTML_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Content waiting in the queue.
+#[derive(Debug, Clone)]
+enum Payload {
+    Bytes(Vec<u8>),
+    Document {
+        document: Document,
+        settings: DocumentSettings,
+    },
+    Html {
+        html: String,
+        page: HtmlPage,
+        settings: DocumentSettings,
+    },
+}
 
 /// (source principal, idempotency key)
 type IdempotencyKey = (String, String);
@@ -34,8 +55,9 @@ type IdempotencyKey = (String, String);
 struct JobEntry {
     /// The record; waiters subscribe to it.
     record: watch::Sender<JobRecord>,
-    /// Document bytes; `None` once sending started or the job ended.
-    payload: Option<Vec<u8>>,
+    /// Content waiting to be sent; `None` once sending started or the job
+    /// ended.
+    payload: Option<Payload>,
 }
 
 struct Remembered {
@@ -93,7 +115,7 @@ impl JobStore {
             let terminal = self
                 .entries
                 .get(&self.order[index])
-                .is_none_or(|e| e.record.borrow().state.is_terminal());
+                .is_none_or(|e| e.record.borrow().is_settled());
             if terminal {
                 if let Some(id) = self.order.remove(index) {
                     self.entries.remove(&id);
@@ -126,7 +148,13 @@ struct Dispatch {
     id: String,
     printer_name: String,
     document_name: String,
-    payload: Vec<u8>,
+    payload: Payload,
+}
+
+/// What sending a job produced.
+struct DeliveryOutcome {
+    system_job_id: Option<u32>,
+    pages: Option<u32>,
 }
 
 fn update(record: &mut JobRecord, state: JobState, error: Option<AgentError>) {
@@ -168,19 +196,58 @@ impl Inner {
         }
 
         let printer = self.resolve_printer(request.printer.as_deref())?;
-        // Encoding errors surface synchronously; no job is created.
-        let payload = job::encode_content(&request.content, request.copies, &printer.profile)?;
+        let content_type = request.content.content_type();
+        let is_document = request.content.is_document();
+        // Encoding and document validation errors surface synchronously; no
+        // job is created.
+        let payload = if is_document {
+            let capabilities = self.capabilities(&printer.id)?;
+            if !capabilities.documents {
+                return Err(AgentError::new(
+                    ErrorCode::DocumentsNotSupported,
+                    format!("{} does not accept document jobs", printer.name),
+                ));
+            }
+            match document::prepare(
+                request.content,
+                request.options,
+                &capabilities,
+                request.copies,
+            )? {
+                PreparedDocument::Document { document, settings } => {
+                    Payload::Document { document, settings }
+                }
+                PreparedDocument::Html {
+                    html,
+                    page,
+                    settings,
+                } => Payload::Html {
+                    html,
+                    page,
+                    settings,
+                },
+            }
+        } else {
+            Payload::Bytes(job::encode_content(
+                &request.content,
+                request.copies,
+                &printer.profile,
+            )?)
+        };
         let now = clock::now();
         let record = JobRecord {
             id: ids::job_id()?,
             printer: printer.id.clone(),
             printer_name: printer.name.clone(),
-            content_type: request.content.content_type(),
+            content_type,
             document_name: request.document_name,
             copies: request.copies,
             state: JobState::Queued,
             error: None,
             system_job_id: None,
+            pages: None,
+            tracking: false,
+            spooler: None,
             source,
             created_at: now.clone(),
             updated_at: now,
@@ -242,7 +309,7 @@ impl Inner {
         })
     }
 
-    async fn run_worker(&self, printer_id: String) {
+    async fn run_worker(self: &Arc<Self>, printer_id: String) {
         while let Some(dispatch) = self.next_job(&printer_id) {
             let Dispatch {
                 id,
@@ -252,10 +319,11 @@ impl Inner {
             } = dispatch;
             let result = self.deliver(&printer_id, document_name, payload).await;
             match &result {
-                Ok(system_job_id) => tracing::info!(
+                Ok(outcome) => tracing::info!(
                     job = %id,
                     printer = %printer_name,
-                    system_job_id,
+                    system_job_id = ?outcome.system_job_id,
+                    pages = ?outcome.pages,
                     "job submitted"
                 ),
                 Err(err) => tracing::warn!(
@@ -266,7 +334,7 @@ impl Inner {
                     "job failed"
                 ),
             }
-            self.finish_job(&id, result);
+            self.finish_job(&id, printer_name, result);
         }
     }
 
@@ -305,14 +373,13 @@ impl Inner {
         }
     }
 
-    /// Hands the bytes to the transport on a blocking thread. Returns the
-    /// spooler job id when known.
+    /// Hands the content to the transport on a blocking thread.
     async fn deliver(
         &self,
         printer_id: &str,
         document_name: String,
-        payload: Vec<u8>,
-    ) -> Result<Option<u32>, AgentError> {
+        payload: Payload,
+    ) -> Result<DeliveryOutcome, AgentError> {
         let target = self.printer_target(printer_id).ok_or_else(|| {
             AgentError::new(
                 ErrorCode::PrinterNotFound,
@@ -320,30 +387,169 @@ impl Inner {
             )
         })?;
         let system = Arc::clone(&self.system);
+        let html = self.html.clone();
         // The payload moves to the blocking thread and is freed after sending.
         tokio::task::spawn_blocking(move || match target {
-            Target::System { name } => send_to_system(&*system, &name, &document_name, &payload),
-            Target::Network { host, port } => net::send(&host, port, &payload).map(|()| None),
+            Target::System { name } => {
+                send_to_system(&*system, html.as_deref(), &name, &document_name, payload)
+            }
+            Target::Network { host, port } => {
+                let Payload::Bytes(bytes) = payload else {
+                    return Err(AgentError::new(
+                        ErrorCode::DocumentsNotSupported,
+                        "network printers do not accept document jobs yet",
+                    ));
+                };
+                net::send(&host, port, &bytes).map(|()| DeliveryOutcome {
+                    system_job_id: None,
+                    pages: None,
+                })
+            }
         })
         .await
         .map_err(|err| AgentError::new(ErrorCode::Internal, format!("print task failed: {err}")))?
     }
 
-    fn finish_job(&self, id: &str, result: Result<Option<u32>, AgentError>) {
+    fn finish_job(
+        self: &Arc<Self>,
+        id: &str,
+        printer_name: String,
+        result: Result<DeliveryOutcome, AgentError>,
+    ) {
         let store = lock(&self.jobs);
         let Some(entry) = store.entries.get(id) else {
             return;
         };
+        let mut track_id = None;
         entry.record.send_modify(|r| match result {
-            Ok(system_job_id) => {
-                r.system_job_id = system_job_id;
+            Ok(outcome) => {
+                r.system_job_id = outcome.system_job_id;
+                if let Some(pages) = outcome.pages {
+                    r.pages = Some(pages);
+                }
+                r.tracking = outcome.system_job_id.is_some();
+                r.spooler = None;
                 update(r, JobState::Submitted, None);
+                track_id = outcome.system_job_id;
             }
-            Err(err) => update(r, JobState::Failed, Some(err)),
+            Err(err) => {
+                r.tracking = false;
+                r.spooler = None;
+                update(r, JobState::Failed, Some(err));
+            }
         });
         self.emit(Event::Job {
             job: entry.record.borrow().clone(),
         });
+        drop(store);
+        if let Some(system_job_id) = track_id {
+            let inner = Arc::clone(self);
+            let id = id.to_owned();
+            self.runtime.spawn(async move {
+                inner.track_job(id, printer_name, system_job_id).await;
+            });
+        }
+    }
+
+    /// Polls the OS spooler until the job printed, failed or disappeared.
+    async fn track_job(self: Arc<Self>, id: String, printer_name: String, system_job_id: u32) {
+        let mut deleting = false;
+        let mut first = true;
+        loop {
+            if !first {
+                tokio::time::sleep(TRACK_INTERVAL).await;
+            }
+            first = false;
+            let Some(record) = self.job(&id) else {
+                return;
+            };
+            if record.state != JobState::Submitted || !record.tracking {
+                return;
+            }
+            let system = Arc::clone(&self.system);
+            let name = printer_name.clone();
+            let result =
+                tokio::task::spawn_blocking(move || system.job_state(&name, system_job_id)).await;
+            let spooler = match result {
+                Ok(Ok(spooler)) => spooler,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        job = %id,
+                        printer = %printer_name,
+                        code = ?err.code,
+                        error = %err.message,
+                        "cannot read spooler job state; retrying"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    tracing::error!(job = %id, error = %err, "spooler job state task failed");
+                    continue;
+                }
+            };
+            match spooler {
+                SpoolerJob::Present {
+                    status,
+                    printed,
+                    deleting: is_deleting,
+                } => {
+                    if printed {
+                        self.update_tracked(&id, |record| {
+                            record.tracking = false;
+                            record.spooler = None;
+                            update(record, JobState::Printed, None);
+                        });
+                        return;
+                    }
+                    deleting |= is_deleting;
+                    self.update_tracked(&id, |record| {
+                        record.spooler = Some(status);
+                    });
+                }
+                SpoolerJob::Gone => {
+                    if deleting {
+                        let error = AgentError::new(
+                            ErrorCode::JobDeleted,
+                            "the job left the spooler without printing",
+                        );
+                        self.update_tracked(&id, |record| {
+                            record.tracking = false;
+                            record.spooler = None;
+                            update(record, JobState::Failed, Some(error));
+                        });
+                    } else {
+                        self.update_tracked(&id, |record| {
+                            record.tracking = false;
+                            record.spooler = None;
+                            update(record, JobState::Printed, None);
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Applies `change` to a tracked job and emits an event when it differs.
+    fn update_tracked(&self, id: &str, change: impl FnOnce(&mut JobRecord)) {
+        let event = {
+            let store = lock(&self.jobs);
+            let Some(entry) = store.entries.get(id) else {
+                return;
+            };
+            if entry.record.borrow().state != JobState::Submitted || !entry.record.borrow().tracking
+            {
+                return;
+            }
+            let before = entry.record.borrow().clone();
+            entry.record.send_modify(change);
+            let after = entry.record.borrow().clone();
+            if after == before {
+                return;
+            }
+            after
+        };
+        self.emit(Event::Job { job: event });
     }
 
     /// Ends a job that is still queued with `state` (canceled or expired).
@@ -403,10 +609,11 @@ impl Inner {
 /// offline printer and print it later, after the client was told it failed.
 fn send_to_system(
     system: &dyn SystemPrinters,
+    html: Option<&dyn HtmlRenderer>,
     name: &str,
     document_name: &str,
-    payload: &[u8],
-) -> Result<Option<u32>, AgentError> {
+    payload: Payload,
+) -> Result<DeliveryOutcome, AgentError> {
     let listed = system.list()?;
     let printer = listed.iter().find(|p| p.name == name).ok_or_else(|| {
         AgentError::new(
@@ -417,7 +624,52 @@ fn send_to_system(
     if let Some(err) = printers::readiness_error(&printer.status) {
         return Err(err);
     }
-    system.send_raw(name, document_name, payload)
+    match payload {
+        Payload::Bytes(bytes) => {
+            let system_job_id = system.send_raw(name, document_name, &bytes)?;
+            Ok(DeliveryOutcome {
+                system_job_id,
+                pages: None,
+            })
+        }
+        Payload::Document { document, settings } => {
+            let outcome = system.print_document(name, document_name, &document, &settings)?;
+            Ok(DeliveryOutcome {
+                system_job_id: outcome.job_id,
+                pages: Some(outcome.pages),
+            })
+        }
+        Payload::Html {
+            html: source,
+            page,
+            settings,
+        } => {
+            let renderer = html.ok_or_else(|| {
+                AgentError::new(ErrorCode::RenderFailed, "HTML rendering is not available")
+            })?;
+            let pdf = renderer
+                .render(&source, page, HTML_RENDER_TIMEOUT)
+                .map_err(|err| {
+                    if err.code == ErrorCode::RenderFailed {
+                        err
+                    } else {
+                        AgentError::new(ErrorCode::RenderFailed, err.message)
+                    }
+                })?;
+            if !pdf.starts_with(b"%PDF-") {
+                return Err(AgentError::new(
+                    ErrorCode::RenderFailed,
+                    "the HTML renderer did not return a PDF document",
+                ));
+            }
+            let document = Document::Pdf(pdf);
+            let outcome = system.print_document(name, document_name, &document, &settings)?;
+            Ok(DeliveryOutcome {
+                system_job_id: outcome.job_id,
+                pages: Some(outcome.pages),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -430,8 +682,11 @@ mod tests {
 
     use super::*;
     use crate::job::JobContent;
-    use crate::model::PrinterState;
+    use crate::model::{
+        ColorMode, Duplex, Orientation, PrintOptions, PrinterState, Scale, SpoolerJobStatus,
+    };
     use crate::printers::NewNetworkPrinter;
+    use crate::system::PaperChoice;
     use crate::testing::{FakeSystem, TestAgent, eventually};
 
     const A: &str = "Printer A";
@@ -446,6 +701,7 @@ mod tests {
             copies: None,
             idempotency_key: None,
             document_name: None,
+            options: None,
         }
     }
 
@@ -481,8 +737,9 @@ mod tests {
         let record = t.agent.submit(request, Source::Local).unwrap();
         assert_eq!(record.state, JobState::Queued);
         assert_eq!(record.printer, ids::system_printer_id(A));
-        let done = wait_state(&t, &record.id, JobState::Submitted).await;
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
         assert_eq!(done.system_job_id, Some(1));
+        assert!(!done.tracking);
         let sent = t.fake.sent();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].printer, A);
@@ -501,7 +758,7 @@ mod tests {
             ..raw(b"")
         };
         let record = t.agent.submit(request, Source::Local).unwrap();
-        wait_state(&t, &record.id, JobState::Submitted).await;
+        wait_state(&t, &record.id, JobState::Printed).await;
         // GBK, not UTF-8.
         assert_eq!(t.fake.sent()[0].data, [0xd6, 0xd0, 0xce, 0xc4]);
     }
@@ -554,10 +811,10 @@ mod tests {
         );
 
         t.fake.unblock_all();
-        wait_state(&t, &first.id, JobState::Submitted).await;
+        wait_state(&t, &first.id, JobState::Printed).await;
         // Let a (buggy) worker pick up the canceled job if it would.
         let third = t.agent.submit(raw(b"third"), Source::Local).unwrap();
-        wait_state(&t, &third.id, JobState::Submitted).await;
+        wait_state(&t, &third.id, JobState::Printed).await;
         let sent: Vec<_> = t.fake.sent().into_iter().map(|s| s.data).collect();
         assert_eq!(sent, [b"first".to_vec(), b"third".to_vec()]);
     }
@@ -596,7 +853,7 @@ mod tests {
         t.agent.submit(to(A, b"a2"), Source::Local).unwrap();
         eventually("A to be busy", || t.fake.is_sending(A)).await;
         let other = t.agent.submit(to(B, b"b1"), Source::Local).unwrap();
-        wait_state(&t, &other.id, JobState::Submitted).await;
+        wait_state(&t, &other.id, JobState::Printed).await;
         assert_eq!(
             t.agent.inner().job(&stuck.id).unwrap().state,
             JobState::Sending
@@ -642,11 +899,11 @@ mod tests {
         assert!(other.created);
         assert_ne!(other.record.id, first.record.id);
 
-        wait_state(&t, &first.record.id, JobState::Submitted).await;
-        wait_state(&t, &other.record.id, JobState::Submitted).await;
+        wait_state(&t, &first.record.id, JobState::Printed).await;
+        wait_state(&t, &other.record.id, JobState::Printed).await;
         // A replay after completion still prints nothing new.
         let late = inner.submit_job(keyed("order-1"), device("dev_a")).unwrap();
-        assert_eq!(late.record.state, JobState::Submitted);
+        assert_eq!(late.record.state, JobState::Printed);
         assert_eq!(t.fake.sent().len(), 2);
     }
 
@@ -671,10 +928,10 @@ mod tests {
         let first = t.agent.submit(raw(b"x"), Source::Local).unwrap();
         let mut last = first.clone();
         for _ in 0..MAX_RECORDS + 4 {
-            wait_state(&t, &last.id, JobState::Submitted).await;
+            wait_state(&t, &last.id, JobState::Printed).await;
             last = t.agent.submit(raw(b"x"), Source::Local).unwrap();
         }
-        wait_state(&t, &last.id, JobState::Submitted).await;
+        wait_state(&t, &last.id, JobState::Printed).await;
         let jobs = t.agent.jobs();
         assert_eq!(jobs.len(), MAX_RECORDS);
         assert_eq!(jobs[0].id, last.id, "newest first");
@@ -743,5 +1000,366 @@ mod tests {
         let record = t.agent.submit(request, Source::Local).unwrap();
         let failed = wait_state(&t, &record.id, JobState::Failed).await;
         assert_eq!(failed.error.unwrap().code, ErrorCode::ConnectFailed);
+    }
+
+    fn document(content: JobContent, options: Option<PrintOptions>) -> JobRequest {
+        JobRequest {
+            printer: Some(ids::system_printer_id(A)),
+            content,
+            copies: None,
+            idempotency_key: None,
+            document_name: None,
+            options,
+        }
+    }
+
+    fn pdf() -> JobContent {
+        JobContent::Pdf {
+            data: STANDARD.encode(crate::document::test_page_pdf()),
+        }
+    }
+
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[tokio::test]
+    async fn document_jobs_are_validated_and_resolved_at_submit() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let options = PrintOptions {
+            paper: Some("a4".to_owned()),
+            orientation: Some(Orientation::Landscape),
+            duplex: Some(Duplex::LongEdge),
+            color: Some(ColorMode::Monochrome),
+            scale: Some(Scale::Fit),
+            pages: Some("1".to_owned()),
+            tray: Some("auto".to_owned()),
+            ..Default::default()
+        };
+        let mut request = document(pdf(), Some(options));
+        request.document_name = Some("Manual".to_owned());
+        request.copies = Some(2);
+        let record = t.agent.submit(request, Source::Local).unwrap();
+        assert_eq!(record.content_type, crate::job::ContentType::Pdf);
+        let finished = wait_state(&t, &record.id, JobState::Printed).await;
+        assert_eq!(finished.pages, Some(1));
+        assert_eq!(finished.system_job_id, Some(1));
+        let documents = t.fake.documents();
+        assert_eq!(documents.len(), 1);
+        let (printer, name, doc, settings) = &documents[0];
+        assert_eq!(printer, A);
+        assert_eq!(name, "Manual");
+        let Document::Pdf(bytes) = doc else {
+            panic!("expected a PDF");
+        };
+        assert_eq!(bytes, &crate::document::test_page_pdf());
+        assert_eq!(settings.paper, PaperChoice::Id("a4".to_owned()));
+        assert_eq!(settings.orientation, Some(Orientation::Landscape));
+        assert_eq!(settings.duplex, Some(Duplex::LongEdge));
+        assert_eq!(settings.color, Some(ColorMode::Monochrome));
+        assert_eq!(settings.scale, Scale::Fit);
+        assert_eq!(settings.pages, Some(std::iter::once(1..=1).collect()));
+        assert_eq!(settings.tray.as_deref(), Some("auto"));
+        assert_eq!(settings.copies, 2);
+
+        let image = document(
+            JobContent::Image {
+                data: PNG_1X1.to_owned(),
+            },
+            None,
+        );
+        let record = t.agent.submit(image, Source::Local).unwrap();
+        wait_state(&t, &record.id, JobState::Printed).await;
+        assert!(matches!(
+            &t.fake.documents()[1].2,
+            Document::Image(bytes) if bytes.starts_with(b"\x89PNG")
+        ));
+
+        let bad_base64 = document(
+            JobContent::Pdf {
+                data: "%%%".to_owned(),
+            },
+            None,
+        );
+        assert_eq!(
+            t.agent.submit(bad_base64, Source::Local).unwrap_err().code,
+            ErrorCode::InvalidBase64
+        );
+        let not_pdf = document(
+            JobContent::Pdf {
+                data: STANDARD.encode(b"hello"),
+            },
+            None,
+        );
+        assert_eq!(
+            t.agent.submit(not_pdf, Source::Local).unwrap_err().code,
+            ErrorCode::InvalidDocument
+        );
+        let not_image = document(
+            JobContent::Image {
+                data: STANDARD.encode(b"hello"),
+            },
+            None,
+        );
+        assert_eq!(
+            t.agent.submit(not_image, Source::Local).unwrap_err().code,
+            ErrorCode::InvalidDocument
+        );
+        let empty_html = document(
+            JobContent::Html {
+                html: "  ".to_owned(),
+            },
+            None,
+        );
+        assert_eq!(
+            t.agent.submit(empty_html, Source::Local).unwrap_err().code,
+            ErrorCode::EmptyContent
+        );
+
+        let bad_option = document(
+            pdf(),
+            Some(PrintOptions {
+                paper: Some("a3".to_owned()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            t.agent.submit(bad_option, Source::Local).unwrap_err().code,
+            ErrorCode::UnsupportedOption
+        );
+        let options_on_raw = JobRequest {
+            options: Some(PrintOptions::default()),
+            ..raw(b"x")
+        };
+        assert_eq!(
+            t.agent
+                .submit(options_on_raw, Source::Local)
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(t.agent.jobs().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn document_jobs_need_a_printer_that_supports_them() {
+        let fake = FakeSystem::new(&[(A, PrinterState::Ready)]);
+        fake.without_documents();
+        let t = TestAgent::start(fake).await;
+        assert_eq!(
+            t.agent
+                .submit(document(pdf(), None), Source::Local)
+                .unwrap_err()
+                .code,
+            ErrorCode::DocumentsNotSupported
+        );
+        assert!(t.agent.jobs().is_empty());
+
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        let network = t
+            .agent
+            .add_network_printer(NewNetworkPrinter {
+                name: "Warehouse".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: Some(9100),
+                profile: None,
+            })
+            .unwrap();
+        let capabilities = t.agent.capabilities(&network.id).unwrap();
+        assert!(!capabilities.documents);
+        let request = document(pdf(), None);
+        let request = JobRequest {
+            printer: Some(network.id.clone()),
+            ..request
+        };
+        assert_eq!(
+            t.agent.submit(request, Source::Local).unwrap_err().code,
+            ErrorCode::DocumentsNotSupported
+        );
+        assert_eq!(
+            t.agent.capabilities("sys-missing").unwrap_err().code,
+            ErrorCode::PrinterNotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn html_jobs_are_rendered_by_the_configured_renderer() {
+        let renderer = crate::testing::FakeHtmlRenderer::ok(crate::document::test_page_pdf());
+        let t = TestAgent::start_with_html(
+            FakeSystem::new(&[(A, PrinterState::Ready)]),
+            renderer.clone(),
+        )
+        .await;
+        let request = document(
+            JobContent::Html {
+                html: "<h1>Hi</h1>".to_owned(),
+            },
+            Some(PrintOptions {
+                paper: Some("a4".to_owned()),
+                orientation: Some(Orientation::Landscape),
+                ..Default::default()
+            }),
+        );
+        let record = t.agent.submit(request, Source::Local).unwrap();
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
+        assert_eq!(done.pages, Some(1));
+        let calls = renderer.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].html, "<h1>Hi</h1>");
+        assert_eq!(calls[0].page.width_mm, 297.0);
+        assert_eq!(calls[0].page.height_mm, 210.0);
+        assert!(calls[0].timeout > Duration::ZERO);
+        let Document::Pdf(bytes) = &t.fake.documents()[0].2 else {
+            panic!("expected a PDF");
+        };
+        assert!(bytes.starts_with(b"%PDF-"));
+
+        // No renderer configured: the job fails in the worker.
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let request = document(
+            JobContent::Html {
+                html: "<p>x</p>".to_owned(),
+            },
+            None,
+        );
+        let record = t.agent.submit(request, Source::Local).unwrap();
+        let failed = wait_state(&t, &record.id, JobState::Failed).await;
+        assert_eq!(failed.error.unwrap().code, ErrorCode::RenderFailed);
+
+        let renderer = crate::testing::FakeHtmlRenderer::failing(AgentError::new(
+            ErrorCode::RenderFailed,
+            "boom",
+        ));
+        let t = TestAgent::start_with_html(FakeSystem::new(&[(A, PrinterState::Ready)]), renderer)
+            .await;
+        let request = document(
+            JobContent::Html {
+                html: "<p>x</p>".to_owned(),
+            },
+            None,
+        );
+        let record = t.agent.submit(request, Source::Local).unwrap();
+        let failed = wait_state(&t, &record.id, JobState::Failed).await;
+        assert_eq!(failed.error.unwrap().code, ErrorCode::RenderFailed);
+    }
+
+    #[tokio::test]
+    async fn tracking_reports_spooler_status_until_printed() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        t.fake.script_job_states(
+            1,
+            [
+                SpoolerJob::Present {
+                    status: vec![SpoolerJobStatus::Queued],
+                    printed: false,
+                    deleting: false,
+                },
+                SpoolerJob::Present {
+                    status: vec![SpoolerJobStatus::Printing],
+                    printed: false,
+                    deleting: false,
+                },
+                SpoolerJob::Present {
+                    status: Vec::new(),
+                    printed: true,
+                    deleting: false,
+                },
+            ],
+        );
+        let record = t
+            .agent
+            .submit(document(pdf(), None), Source::Local)
+            .unwrap();
+        let inner = t.agent.inner();
+        eventually("queued in spooler", || {
+            inner.job(&record.id).is_some_and(|r| {
+                r.state == JobState::Submitted
+                    && r.tracking
+                    && r.spooler == Some(vec![SpoolerJobStatus::Queued])
+            })
+        })
+        .await;
+        eventually("printing in spooler", || {
+            inner
+                .job(&record.id)
+                .is_some_and(|r| r.spooler == Some(vec![SpoolerJobStatus::Printing]))
+        })
+        .await;
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
+        assert!(!done.tracking);
+        assert_eq!(done.spooler, None);
+    }
+
+    #[tokio::test]
+    async fn deleted_spooler_jobs_fail_with_job_deleted() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        t.fake.script_job_states(
+            1,
+            [
+                SpoolerJob::Present {
+                    status: vec![SpoolerJobStatus::Paused],
+                    printed: false,
+                    deleting: true,
+                },
+                SpoolerJob::Gone,
+            ],
+        );
+        let record = t
+            .agent
+            .submit(document(pdf(), None), Source::Local)
+            .unwrap();
+        let failed = wait_state(&t, &record.id, JobState::Failed).await;
+        assert_eq!(failed.error.unwrap().code, ErrorCode::JobDeleted);
+        assert!(!failed.tracking);
+        assert_eq!(failed.spooler, None);
+    }
+
+    #[tokio::test]
+    async fn spooler_errors_are_retried() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        t.fake.script_job_results(
+            1,
+            [
+                Err(AgentError::new(ErrorCode::SpoolerError, "busy")),
+                Ok(SpoolerJob::Present {
+                    status: vec![SpoolerJobStatus::Printing],
+                    printed: false,
+                    deleting: false,
+                }),
+                Ok(SpoolerJob::Present {
+                    status: Vec::new(),
+                    printed: true,
+                    deleting: false,
+                }),
+            ],
+        );
+        let record = t
+            .agent
+            .submit(document(pdf(), None), Source::Local)
+            .unwrap();
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
+        assert_eq!(done.pages, Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_page_queues_a_minimal_pdf() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let id = ids::system_printer_id(A);
+        let capabilities = t.agent.capabilities(&id).unwrap();
+        assert!(capabilities.documents);
+        assert!(capabilities.papers.iter().any(|p| p.id == "a4"));
+
+        let record = t.agent.test_page(&id).unwrap();
+        assert_eq!(record.content_type, crate::job::ContentType::Pdf);
+        assert_eq!(record.document_name, "Test page");
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
+        assert_eq!(done.pages, Some(1));
+        let Document::Pdf(bytes) = &t.fake.documents()[0].2 else {
+            panic!("expected a PDF");
+        };
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(bytes.windows(5).any(|w| w == b"%%EOF"));
+        assert_eq!(
+            t.agent.test_page("sys-missing").unwrap_err().code,
+            ErrorCode::PrinterNotFound
+        );
     }
 }
