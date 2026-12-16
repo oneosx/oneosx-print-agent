@@ -1,33 +1,47 @@
 // Release builds run without a console window on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
+mod commands;
 mod i18n;
-mod service;
+mod logging;
 mod tray;
 #[cfg(windows)]
-mod webview2;
+mod win32;
 
-use tauri::{AppHandle, Manager, WindowEvent};
-use tracing_subscriber::EnvFilter;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use oneosx_print_agent::{Agent, AgentOptions, Event, resolve_data_dir, system};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::i18n::{Lang, Text};
 
 const MAIN_WINDOW: &str = "main";
+/// Passed by the OS autostart entry; the agent then starts in the tray.
+const AUTOSTART_ARG: &str = "--autostart";
+/// Matches `identifier` in tauri.conf.json, so the data lives where Tauri
+/// itself would put it.
+const APP_IDENTIFIER: &str = "com.oneosx.printagent";
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let lang = Lang::detect();
 
     #[cfg(windows)]
-    if !webview2::runtime_installed() {
-        webview2::show_missing_dialog(lang);
+    if !win32::runtime_installed() {
+        win32::show_error(
+            lang.text(Text::WebView2MissingTitle),
+            lang.text(Text::WebView2MissingBody),
+        );
         std::process::exit(1);
     }
+
+    let (data_dir, _portable) = data_dir();
+    let (log_tail, _log_guard) = logging::init(&data_dir.join("logs"));
+    let autostarted = std::env::args().any(|arg| arg == AUTOSTART_ARG);
+    tracing::info!(version = oneosx_print_agent::VERSION, data_dir = %data_dir.display(), autostarted, "starting");
 
     let result = tauri::Builder::default()
         // Must be the first plugin: a second launch only brings the running
@@ -35,31 +49,147 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec![AUTOSTART_ARG]),
+        ))
+        .manage(lang)
+        .manage(log_tail.clone())
         .setup(move |app| {
-            app.manage(service::start());
+            let handle = app.handle().clone();
+            let agent = tauri::async_runtime::block_on(Agent::start(AgentOptions {
+                system: system::platform_backend(&data_dir),
+                data_dir,
+                assets: Some(Arc::new(assets::EmbeddedAssets(handle.clone()))),
+            }))
+            .inspect_err(|err| {
+                tracing::error!(error = %err, "agent failed to start");
+                #[cfg(windows)]
+                win32::show_error(lang.text(Text::StartFailedTitle), &err.message);
+            })?;
+            forward_agent_events(&handle, &agent);
+            forward_logs(&handle, &log_tail);
+            app.manage(agent);
+
+            refresh_autostart_path(&handle);
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 window.set_title(lang.text(Text::AppName))?;
+                if !autostarted {
+                    window.show()?;
+                }
             }
-            tray::create(app.handle(), lang)?;
+            tray::create(&handle, lang)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // Closing the window keeps the agent running in the tray; quitting
             // is only offered in the tray menu.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 if let Err(err) = window.hide() {
                     tracing::warn!(error = %err, "cannot hide window");
                 }
             }
+            // The taskbar may have switched between light and dark.
+            WindowEvent::ThemeChanged(_) => tray::refresh_glyph(window.app_handle()),
+            _ => {}
         })
-        .invoke_handler(tauri::generate_handler![service::service_status])
+        .invoke_handler(tauri::generate_handler![
+            commands::get_overview,
+            commands::list_printers,
+            commands::add_network_printer,
+            commands::update_printer,
+            commands::remove_printer,
+            commands::set_default_printer,
+            commands::test_print,
+            commands::list_jobs,
+            commands::cancel_job,
+            commands::list_origins,
+            commands::revoke_origin,
+            commands::list_origin_requests,
+            commands::answer_origin_request,
+            commands::list_devices,
+            commands::create_pairing,
+            commands::revoke_device,
+            commands::get_settings,
+            commands::update_settings,
+            commands::get_logs,
+        ])
         .run(tauri::generate_context!());
 
     if let Err(err) = result {
         tracing::error!(error = %err, "desktop shell failed");
         std::process::exit(1);
     }
+}
+
+/// `<exe dir>/data` in portable mode, else the per-user config directory.
+fn data_dir() -> (PathBuf, bool) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let default_dir = dirs::config_dir()
+        .map(|dir| dir.join(APP_IDENTIFIER))
+        // No per-user config directory (rare, e.g. a stripped service
+        // account): keep everything next to the executable.
+        .unwrap_or_else(|| exe.with_file_name("data"));
+    resolve_data_dir(&exe, default_dir)
+}
+
+/// Re-registers autostart on every launch so the entry follows the
+/// executable after the user moves it.
+fn refresh_autostart_path(app: &AppHandle) {
+    let autolaunch = app.autolaunch();
+    match autolaunch.is_enabled() {
+        Ok(true) => {
+            if let Err(err) = autolaunch.enable() {
+                tracing::warn!(error = %err, "cannot refresh autostart entry");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => tracing::warn!(error = %err, "cannot read autostart state"),
+    }
+}
+
+fn forward_agent_events(app: &AppHandle, agent: &Agent) {
+    let mut events = agent.subscribe();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    if matches!(event, Event::OriginRequested { .. }) {
+                        show_main_window(&app);
+                    }
+                    if let Err(err) = app.emit("agent-event", &event) {
+                        tracing::warn!(error = %err, "cannot forward agent event");
+                    }
+                }
+                // The UI reloads full lists on the next event of each kind;
+                // a lagging receiver only drops intermediate states.
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "agent event forwarder lagged");
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn forward_logs(app: &AppHandle, tail: &logging::LogTail) {
+    let mut lines = tail.subscribe();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match lines.recv().await {
+                // Emitting must not log on failure: that would feed back
+                // into this loop.
+                Ok(line) => {
+                    let _ = app.emit("log", &line);
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 pub(crate) fn show_main_window(app: &AppHandle) {

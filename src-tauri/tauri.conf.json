@@ -4,9 +4,9 @@
   "mainBinaryName": "oneosx-print-agent",
   "identifier": "com.oneosx.printagent",
   "build": {
-    "beforeDevCommand": "pnpm --dir ui dev",
+    "beforeDevCommand": "pnpm --dir sdk/js build && pnpm --dir ui dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "pnpm --dir ui build",
+    "beforeBuildCommand": "pnpm --filter \"ui...\" run build",
     "frontendDist": "../ui/dist"
   },
   "app": {
@@ -18,7 +18,8 @@
         "height": 640,
         "minWidth": 720,
         "minHeight": 480,
-        "center": true
+        "center": true,
+        "visible": false
       }
     ],
     "security": {

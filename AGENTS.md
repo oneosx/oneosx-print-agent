@@ -4,7 +4,8 @@
 
 ## 当前状态
 
-- M0 的工程骨架已建好：`crates/agent` 有端口选择和 `/api/v1/health`；`src-tauri` 有窗口、托盘、关闭到托盘、单实例和 WebView2 检测；`ui` 显示服务状态；`sdk/js` 有 `connect()`。CI 和发布流水线已写好，还没在 GitHub 上跑过。
+- M1 的功能已实现，剩下在真实 Windows 和 GP-1134T 上验收、以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
+- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务和队列）、`printers`/`net`（打印机注册表、RAW TCP）、`encode`（文本编码、TSPL 标签）、`system`（winspool 和开发用的模拟打印机）、`http`、`config`、`events`。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、托盘、日志、开机启动、内嵌资源。
 - 下面的目录结构是目标形态，表里的模块按里程碑逐个建，没建的模块不要先建空壳。代码和本文件有出入时以代码为准，并在同一个 PR 里更新本文件。
 - 技术选型已确定：桌面外壳用 Tauri 2，界面用 React。要换选型，先改 README 和本文件，再动代码。
 - 项目没有历史包袱。不需要兼容雏形的端口、接口路径或任何旧客户端。
@@ -13,7 +14,7 @@
 
 ## 项目是什么
 
-一个免安装的桌面打印助手。它接收浏览器、手机和其他系统推来的打印任务，静默打到本机能到达的打印机上。
+混沌打印助手（oneosx Print Agent）是一个免安装的桌面打印助手。它接收浏览器、手机和其他系统推来的打印任务，静默打到本机能到达的打印机上。
 
 刚性需求有三条，任何设计取舍都不能牺牲它们：
 
@@ -49,7 +50,7 @@ relay/            云端中转的参考实现（M4 才建）
 | `printer` | 打印机注册表（系统打印机加用户配置的网络和蓝牙打印机）、档案（指令集、分辨率、纸张）、能力查询、状态 |
 | `render` | PDF 和图片到设备或位图；二值化 |
 | `encode` | 标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL 字节 |
-| `transport` | 输出通道：系统打印队列、RAW TCP、IPP、`mock` |
+| `transport` | 输出通道：系统打印队列、RAW TCP、IPP、`mock`（M1 里是 `system` 和 `net` 两个模块） |
 | `http` | 网络接入：axum 路由、来源授权、令牌、跨域、事件推送 |
 | `bluetooth` | 蓝牙接入：助手作为外设提供服务，分块接收任务（M3） |
 | `config` | 配置的读写和默认值 |
@@ -210,9 +211,10 @@ pnpm tauri build --no-bundle     # 单文件可执行程序，不生成安装包
 - 库代码的错误用 `thiserror` 定义类型。除测试和启动初始化外，不用 `unwrap` 和 `expect`。
 - 日志用 `tracing`，带上任务 ID 和打印机名这类结构化字段。
 - 标识符、代码注释和提交信息用英文；面向用户的文档用中文。
-- 品牌名一律小写 `oneosx`，界面、产品名、文档和代码里都一样。
+- 英文品牌名一律小写 `oneosx`，产品英文名 `oneosx Print Agent`。中文品牌名是“混沌”，产品中文名“混沌打印助手”，中文界面和中文文档用中文名。代码标识符、包名和服务名（`oneosx-print-agent`）不变。
 - 前端和 SDK 开启 TypeScript 严格模式。界面和 Rust 之间的 IPC 类型集中在 `ui/src/api.ts`，每个类型注明对应的 Rust 定义。
-- 界面文字在 `ui/src/i18n.ts`，原生文字（托盘、对话框、窗口标题）在 `src-tauri/src/i18n.rs`。
+- 界面文字：桌面在 `ui/src/i18n/desktop.ts`，手机页在 `ui/src/i18n/mobile.ts`，错误码翻译在 `ui/src/i18n/errors.ts`；原生文字（托盘、对话框、窗口标题）在 `src-tauri/src/i18n.rs`。新增错误码必须同时加进 `crates/agent/src/error.rs`、`sdk/js/src/errors.ts` 和 `ui/src/i18n/errors.ts`。
+- 主题：`ui/src/theme.ts` 是唯一决定深浅色的地方（跟随系统或手动选择），样式用 class 方式的 `dark` 变体。浅色和深色都要逐页检查。
 - 只在 Rust 和 SDK 两边都出现的常量（服务名、端口范围），两边互相注明出处，改一边必须同时改另一边。
 - JS SDK 不带运行时依赖，不依赖任何前端框架。
 - 不要为了将来的需求预留抽象。新 trait 要么隔离平台或设备差异，要么已经有第二个实现。

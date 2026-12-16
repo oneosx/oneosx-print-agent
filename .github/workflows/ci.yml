@@ -39,8 +39,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
 
-      # tauri::generate_context! embeds ui/dist at compile time.
-      - run: pnpm --dir ui build
+      # tauri::generate_context! embeds ui/dist at compile time; ui depends on the SDK build.
+      - run: pnpm --filter "ui..." run build
 
       - name: Install Rust toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
@@ -65,11 +65,13 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --dir ui typecheck
-      - run: pnpm --dir ui lint
       - run: pnpm --dir sdk/js typecheck
       - run: pnpm --dir sdk/js test
+      # ui type-checks against the SDK's emitted declarations.
       - run: pnpm --dir sdk/js build
+      - run: pnpm --dir ui typecheck
+      - run: pnpm --dir ui lint
+      - run: pnpm --dir ui build
 
   dependencies:
     name: Licenses and advisories

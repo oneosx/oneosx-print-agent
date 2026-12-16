@@ -12,5 +12,11 @@ export default defineConfig({
   },
   build: {
     target: "es2022",
+    rolldownOptions: {
+      // index.html: desktop window. mobile.html: phone page, served by the
+      // agent at /m/ from the same embedded assets.
+      // Paths resolve against the ui/ directory, where every script runs.
+      input: { main: "index.html", mobile: "mobile.html" },
+    },
   },
 });

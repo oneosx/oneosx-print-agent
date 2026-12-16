@@ -22,26 +22,30 @@ impl Lang {
     pub fn text(self, key: Text) -> &'static str {
         use Text::*;
         match (self, key) {
-            (Self::ZhCn, AppName) => "oneosx 打印助手",
+            (Self::ZhCn, AppName) => "混沌打印助手",
             (Self::En, AppName) => "oneosx Print Agent",
             (Self::ZhCn, ShowWindow) => "显示窗口",
             (Self::En, ShowWindow) => "Show window",
             (Self::ZhCn, Quit) => "退出",
             (Self::En, Quit) => "Quit",
+            (Self::ZhCn, TestLabelTitle) => "测试标签",
+            (Self::En, TestLabelTitle) => "Test label",
+            #[cfg(windows)]
+            (Self::ZhCn, StartFailedTitle) => "混沌打印助手无法启动",
+            #[cfg(windows)]
+            (Self::En, StartFailedTitle) => "oneosx Print Agent cannot start",
             #[cfg(windows)]
             (Self::ZhCn, WebView2MissingTitle) => "缺少 WebView2 运行时",
             #[cfg(windows)]
             (Self::En, WebView2MissingTitle) => "WebView2 Runtime is missing",
             #[cfg(windows)]
             (Self::ZhCn, WebView2MissingBody) => {
-                "打印助手的界面需要 Microsoft Edge WebView2 运行时，这台电脑上没有找到。\n\n\
-                 请从下面的地址下载并安装“常青版引导程序”，然后重新打开打印助手：\n\
+                "缺少 WebView2 运行时。安装后重新打开：\n\
                  https://developer.microsoft.com/microsoft-edge/webview2/"
             }
             #[cfg(windows)]
             (Self::En, WebView2MissingBody) => {
-                "The print agent needs the Microsoft Edge WebView2 Runtime, which was not found on this computer.\n\n\
-                 Download and install the Evergreen Bootstrapper from the address below, then start the print agent again:\n\
+                "WebView2 Runtime is missing. Install it, then start again:\n\
                  https://developer.microsoft.com/microsoft-edge/webview2/"
             }
         }
@@ -53,6 +57,9 @@ pub enum Text {
     AppName,
     ShowWindow,
     Quit,
+    TestLabelTitle,
+    #[cfg(windows)]
+    StartFailedTitle,
     #[cfg(windows)]
     WebView2MissingTitle,
     #[cfg(windows)]

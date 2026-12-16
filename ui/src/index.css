@@ -1,16 +1,206 @@
 @import "tailwindcss";
 
+/* The theme module (src/theme.ts) toggles `.dark` on <html>. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Design tokens. Utilities reference the variables (`bg-surface` →
+ * `var(--color-surface)`), so `.dark` below only swaps values.
+ * Light: cool neutral grays on near-white. Dark: layered near-black
+ * surfaces with hairline white-alpha borders. Text pairs meet WCAG AA.
+ */
+@theme {
+  --font-sans:
+    system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC",
+    "Noto Sans CJK SC", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --color-canvas: #f6f7f9;
+  --color-sidebar: #eff1f4;
+  --color-surface: #ffffff;
+  --color-surface-2: #f3f4f7;
+  --color-surface-3: #e8eaef;
+  --color-overlay: #ffffff;
+  --color-well: #f7f8fa;
+  --color-scrim: rgb(15 18 25 / 0.32);
+
+  --color-line: #e3e6eb;
+  --color-line-strong: #cfd4dc;
+
+  --color-fg: #15171c;
+  --color-fg-muted: #4f5563;
+  --color-fg-subtle: #646b7a;
+
+  --color-accent: #3e5fd8;
+  --color-accent-hover: #3453c4;
+  --color-accent-fg: #fbfcff;
+  --color-accent-soft: #edf1fd;
+  --color-accent-line: #c7d2f6;
+  --color-accent-text: #3149a8;
+  --color-ring: #5b78e6;
+
+  --color-success: #1d7a4f;
+  --color-success-soft: #ebf7f0;
+  --color-success-line: #bfe3cf;
+  --color-success-solid: #2fa36b;
+
+  --color-warning: #8f5300;
+  --color-warning-soft: #fff6e0;
+  --color-warning-line: #f2d68e;
+  --color-warning-solid: #eda21b;
+
+  --color-danger: #c4262d;
+  --color-danger-soft: #fdeeee;
+  --color-danger-line: #f5c7c8;
+  --color-danger-solid: #e1474d;
+  --color-danger-strong: #c42d35;
+  --color-danger-strong-hover: #ab232b;
+
+  --color-info: #0b6bbf;
+  --color-info-soft: #eaf4fd;
+  --color-info-line: #bcdaf6;
+  --color-info-solid: #2c8ee6;
+
+  --color-neutral-solid: #9aa1ad;
+
+  --animate-dialog-in: dialog-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-fade-in: fade-in 180ms ease-out;
+  --animate-toast-in: toast-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  @keyframes dialog-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px) scale(0.985);
+    }
+  }
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes toast-in {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+  }
+}
+
+.dark {
+  --color-canvas: #0f1013;
+  --color-sidebar: #131418;
+  --color-surface: #17191d;
+  --color-surface-2: #1e2025;
+  --color-surface-3: #272a30;
+  --color-overlay: #1b1d22;
+  --color-well: #121317;
+  --color-scrim: rgb(4 5 8 / 0.6);
+
+  --color-line: rgb(255 255 255 / 0.075);
+  --color-line-strong: rgb(255 255 255 / 0.13);
+
+  --color-fg: #eceef2;
+  --color-fg-muted: #a6acb8;
+  --color-fg-subtle: #878e9b;
+
+  --color-accent: #4862d6;
+  --color-accent-hover: #4f69db;
+  --color-accent-fg: #f8f9ff;
+  --color-accent-soft: rgb(91 120 230 / 0.15);
+  --color-accent-line: rgb(91 120 230 / 0.35);
+  --color-accent-text: #a8b8ff;
+  --color-ring: #7189f0;
+
+  --color-success: #5fd49a;
+  --color-success-soft: rgb(47 163 107 / 0.14);
+  --color-success-line: rgb(47 163 107 / 0.32);
+  --color-success-solid: #3bb57a;
+
+  --color-warning: #f5c451;
+  --color-warning-soft: rgb(237 162 27 / 0.13);
+  --color-warning-line: rgb(237 162 27 / 0.3);
+  --color-warning-solid: #f0b23a;
+
+  --color-danger: #ff9b97;
+  --color-danger-soft: rgb(225 71 77 / 0.14);
+  --color-danger-line: rgb(225 71 77 / 0.34);
+  --color-danger-solid: #e5575c;
+  --color-danger-strong: #c93a41;
+  --color-danger-strong-hover: #d6484f;
+
+  --color-info: #7cbcf8;
+  --color-info-soft: rgb(44 142 230 / 0.14);
+  --color-info-line: rgb(44 142 230 / 0.32);
+  --color-info-solid: #3f9bec;
+
+  --color-neutral-solid: #6f7682;
+}
+
+/* Elevation: soft layered shadows in light, inner top highlight in dark. */
 :root {
-  color-scheme: light dark;
-  font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    "Microsoft YaHei UI",
-    "PingFang SC",
-    sans-serif;
+  --elevation-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 1px 3px rgb(16 24 40 / 0.05);
+  --elevation-raised: 0 1px 2px rgb(16 24 40 / 0.06), 0 2px 6px -1px rgb(16 24 40 / 0.07);
+  --elevation-pop: 0 10px 28px -6px rgb(16 24 40 / 0.16), 0 4px 10px -4px rgb(16 24 40 / 0.08);
+  --elevation-dialog: 0 28px 64px -16px rgb(16 24 40 / 0.28), 0 10px 24px -8px rgb(16 24 40 / 0.12);
+}
+
+.dark {
+  --elevation-card: inset 0 1px 0 rgb(255 255 255 / 0.035), 0 1px 2px rgb(0 0 0 / 0.35);
+  --elevation-raised: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 1px 3px rgb(0 0 0 / 0.45);
+  --elevation-pop: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 12px 32px rgb(0 0 0 / 0.55);
+  --elevation-dialog: inset 0 1px 0 rgb(255 255 255 / 0.07), 0 32px 80px rgb(0 0 0 / 0.65);
+}
+
+@utility elevation-card {
+  box-shadow: var(--elevation-card);
+}
+@utility elevation-raised {
+  box-shadow: var(--elevation-raised);
+}
+@utility elevation-pop {
+  box-shadow: var(--elevation-pop);
+}
+@utility elevation-dialog {
+  box-shadow: var(--elevation-dialog);
+}
+
+/* One focus treatment everywhere; only for keyboard focus. */
+@utility focus-ring {
+  &:focus-visible {
+    outline: 2px solid var(--color-ring);
+    outline-offset: 2px;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
-  @apply bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100;
+  @apply bg-canvas font-sans text-sm text-fg antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background-color: color-mix(in oklab, var(--color-accent) 28%, transparent);
+}
+
+/* Quiet scrollbars that match both themes. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
