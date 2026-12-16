@@ -1,19 +1,207 @@
-//! Network-facing HTTP API under `/api/v1`.
+//! Network-facing HTTP API under `/api/v1`, plus the static phone page.
 
-use axum::http::{Method, StatusCode};
-use axum::routing::get;
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State,
+};
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, CACHE_CONTROL, CONTENT_TYPE, LOCATION,
+    ORIGIN, VARY, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{self, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
-use tower_http::cors::{AllowOrigin, CorsLayer};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, watch};
 
-pub fn router() -> Router {
+use crate::access::{Device, normalize_origin};
+use crate::agent::Inner;
+use crate::error::{AgentError, ErrorCode};
+use crate::events::Event;
+use crate::job::{JobContent, JobRecord, JobRequest, JobState, Source};
+use crate::printers::{self, Printer};
+
+/// Request bodies above this size are refused with 413.
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_WAIT: Duration = Duration::from_millis(30_000);
+const WAIT_RANGE_MS: std::ops::RangeInclusive<u64> = 1_000..=120_000;
+const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+const ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-allow-private-network");
+
+#[derive(Clone)]
+struct AppState {
+    inner: Arc<Inner>,
+    /// Becomes `true` when this listener shuts down; ends event streams.
+    shutdown: watch::Receiver<bool>,
+}
+
+pub(crate) fn router(inner: Arc<Inner>, shutdown: watch::Receiver<bool>) -> Router {
+    let state = AppState { inner, shutdown };
     Router::new()
-        .route("/api/v1/health", get(health).layer(health_cors()))
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/authorize", post(authorize))
+        .route("/api/v1/pair", post(pair))
+        .route("/api/v1/printers", get(list_printers))
+        .route("/api/v1/jobs", get(list_jobs).post(create_job))
+        .route("/api/v1/jobs/{id}", get(get_job).delete(cancel_job))
+        .route("/api/v1/events", get(events))
+        .route("/", get(root))
+        .route("/m", get(mobile_page))
+        .route("/m/", get(mobile_page))
+        .route("/assets/{file}", get(asset))
         .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), cors))
+        .with_state(state)
+}
+
+/// An [`AgentError`] rendered as `{"error": {"code", "message"}}`.
+#[derive(Debug)]
+struct ApiError(AgentError);
+
+impl From<AgentError> for ApiError {
+    fn from(err: AgentError) -> Self {
+        Self(err)
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    error: &'a AgentError,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (status_for(self.0.code), Json(ErrorBody { error: &self.0 })).into_response()
+    }
+}
+
+fn status_for(code: ErrorCode) -> StatusCode {
+    use ErrorCode as C;
+    match code {
+        C::BadRequest
+        | C::EmptyContent
+        | C::InvalidBase64
+        | C::UnknownEncoding
+        | C::UnencodableText
+        | C::InvalidLabel
+        | C::LabelOverflow
+        | C::InvalidBarcode
+        | C::UnsupportedLanguage
+        | C::InvalidPrinterConfig => StatusCode::BAD_REQUEST,
+        C::Unauthorized => StatusCode::UNAUTHORIZED,
+        C::OriginNotAuthorized
+        | C::OriginDenied
+        | C::ForbiddenHost
+        | C::PairingCodeInvalid
+        | C::LanDisabled
+        | C::SystemPrinterReadOnly => StatusCode::FORBIDDEN,
+        C::NotFound | C::PrinterNotFound | C::JobNotFound => StatusCode::NOT_FOUND,
+        C::AuthorizationTimeout | C::WaitTimeout => StatusCode::REQUEST_TIMEOUT,
+        C::JobNotCancelable | C::JobCanceled | C::ClientDisconnected => StatusCode::CONFLICT,
+        C::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        C::QueueFull => StatusCode::TOO_MANY_REQUESTS,
+        C::PrinterOffline
+        | C::PrinterPaused
+        | C::PrinterError
+        | C::ConnectFailed
+        | C::ConnectTimeout
+        | C::WriteFailed
+        | C::SpoolerError => StatusCode::SERVICE_UNAVAILABLE,
+        C::Internal | C::PortsExhausted | C::ListenFailed => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn internal(err: impl std::fmt::Display) -> ApiError {
+    ApiError(AgentError::new(ErrorCode::Internal, err.to_string()))
+}
+
+/// The TCP peer address, when the server provided it.
+struct Peer(Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for Peer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0.ip()),
+        ))
+    }
+}
+
+/// The authenticated source of a request to a protected endpoint.
+struct Caller(Source);
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let Peer(peer) = Peer::from_request_parts(parts, state)
+            .await
+            .unwrap_or_else(|never| match never {});
+        Ok(Self(state.inner.authenticate(&parts.headers, peer)?))
+    }
+}
+
+/// A JSON body. Unlike `axum::Json`, every rejection is a JSON error.
+struct JsonBody<T>(T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        let is_json = request
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        if !is_json {
+            return Err(ApiError(AgentError::new(
+                ErrorCode::BadRequest,
+                "Content-Type must be application/json",
+            )));
+        }
+        let bytes = Bytes::from_request(request, state)
+            .await
+            .map_err(|rejection| {
+                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    ApiError(AgentError::new(
+                        ErrorCode::PayloadTooLarge,
+                        format!("the request body exceeds {MAX_BODY_BYTES} bytes"),
+                    ))
+                } else {
+                    ApiError(AgentError::new(
+                        ErrorCode::BadRequest,
+                        rejection.body_text(),
+                    ))
+                }
+            })?;
+        serde_json::from_slice(&bytes)
+            .map(Self)
+            .map_err(|err| ApiError(AgentError::new(ErrorCode::BadRequest, err.to_string())))
+    }
 }
 
 #[derive(Debug, Serialize)]
-pub struct Health {
+pub(crate) struct Health {
     pub name: &'static str,
     pub version: &'static str,
     pub api: &'static str,
@@ -27,105 +215,433 @@ async fn health() -> Json<Health> {
     })
 }
 
-/// Any page may read the health response: it lets the JS SDK find the agent
-/// before the page's origin is authorized, and it holds nothing sensitive.
-/// Every other endpoint is limited to authorized origins.
-fn health_cors() -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(AllowOrigin::mirror_request())
-        .allow_methods([Method::GET])
-        .allow_private_network(true)
+#[derive(Serialize)]
+struct Authorized {
+    authorized: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ErrorBody {
-    pub error: ErrorDetail,
+async fn authorize(
+    State(state): State<AppState>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+) -> Result<Json<Authorized>, ApiError> {
+    let origin = headers
+        .get(ORIGIN)
+        .ok_or_else(|| AgentError::new(ErrorCode::BadRequest, "the Origin header is required"))?;
+    if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+        return Err(ApiError(AgentError::new(
+            ErrorCode::OriginNotAuthorized,
+            "origins can only be authorized from this computer",
+        )));
+    }
+    let origin = origin
+        .to_str()
+        .map_err(|_| AgentError::new(ErrorCode::BadRequest, "malformed Origin header"))?;
+    let origin = normalize_origin(origin)?;
+    state.inner.authorize_origin(origin).await?;
+    Ok(Json(Authorized { authorized: true }))
 }
 
-#[derive(Debug, Serialize)]
-pub struct ErrorDetail {
-    pub code: &'static str,
-    pub message: &'static str,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PairBody {
+    code: String,
+    #[serde(default)]
+    device_name: Option<String>,
 }
 
-async fn not_found() -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(ErrorBody {
-            error: ErrorDetail {
-                code: "not_found",
-                message: "no such endpoint",
-            },
-        }),
+#[derive(Serialize)]
+struct Paired {
+    token: String,
+    device: Device,
+}
+
+async fn pair(
+    State(state): State<AppState>,
+    JsonBody(body): JsonBody<PairBody>,
+) -> Result<Json<Paired>, ApiError> {
+    let inner = Arc::clone(&state.inner);
+    // Pairing persists the device, which is file I/O.
+    let (token, device) =
+        tokio::task::spawn_blocking(move || inner.pair(&body.code, body.device_name.as_deref()))
+            .await
+            .map_err(internal)??;
+    Ok(Json(Paired { token, device }))
+}
+
+#[derive(Serialize)]
+struct PrinterList {
+    printers: Vec<Printer>,
+}
+
+async fn list_printers(State(state): State<AppState>, _: Caller) -> Json<PrinterList> {
+    Json(PrinterList {
+        printers: printers::without_addresses(state.inner.printer_list()),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateJob {
+    #[serde(default)]
+    printer: Option<String>,
+    content: JobContent,
+    #[serde(default)]
+    copies: Option<u16>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    document_name: Option<String>,
+    #[serde(default)]
+    wait: bool,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn create_job(
+    State(state): State<AppState>,
+    Caller(source): Caller,
+    JsonBody(body): JsonBody<CreateJob>,
+) -> Result<Response, ApiError> {
+    let wait = match body.timeout_ms {
+        Some(ms) if !WAIT_RANGE_MS.contains(&ms) => {
+            return Err(ApiError(AgentError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "timeoutMs must be {}..={}",
+                    WAIT_RANGE_MS.start(),
+                    WAIT_RANGE_MS.end()
+                ),
+            )));
+        }
+        Some(ms) => Duration::from_millis(ms),
+        None => DEFAULT_WAIT,
+    };
+    let request = JobRequest {
+        printer: body.printer,
+        content: body.content,
+        copies: body.copies,
+        idempotency_key: body.idempotency_key,
+        document_name: body.document_name,
+    };
+    let submitted = state.inner.submit_job(request, source)?;
+    let status = if submitted.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let record = if body.wait {
+        wait_for_outcome(&state.inner, submitted.watch, &submitted.record.id, wait).await?
+    } else {
+        submitted.record
+    };
+    Ok((status, Json(record)).into_response())
+}
+
+/// Cancels the job if the waiting request is dropped (client disconnected)
+/// while the job is still queued.
+struct DisconnectGuard<'a> {
+    inner: &'a Inner,
+    job: &'a str,
+    armed: bool,
+}
+
+impl Drop for DisconnectGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let error = AgentError::new(
+                ErrorCode::ClientDisconnected,
+                "the client disconnected before the job was sent",
+            );
+            // Fails harmlessly when the job already left the queue.
+            let _ = self
+                .inner
+                .abort_queued(self.job, JobState::Canceled, Some(error));
+        }
+    }
+}
+
+/// Holds the request until the job ends or `timeout` elapses. A job still
+/// queued at the timeout expires; one already sending is reported as is,
+/// because it may still print.
+async fn wait_for_outcome(
+    inner: &Inner,
+    mut watch: watch::Receiver<JobRecord>,
+    id: &str,
+    timeout: Duration,
+) -> Result<JobRecord, ApiError> {
+    let mut guard = DisconnectGuard {
+        inner,
+        job: id,
+        armed: true,
+    };
+    let finished = tokio::time::timeout(timeout, watch.wait_for(|r| r.state.is_terminal()))
+        .await
+        .is_ok();
+    guard.armed = false;
+    let record = if finished {
+        watch.borrow().clone()
+    } else {
+        let error = AgentError::new(
+            ErrorCode::WaitTimeout,
+            format!("the job was not sent within {} ms", timeout.as_millis()),
+        );
+        match inner.abort_queued(id, JobState::Expired, Some(error)) {
+            Ok(record) => record,
+            Err(_) => watch.borrow().clone(),
+        }
+    };
+    match (&record.state, &record.error) {
+        (JobState::Failed | JobState::Canceled | JobState::Expired, Some(error)) => {
+            Err(ApiError(error.clone()))
+        }
+        _ => Ok(record),
+    }
+}
+
+#[derive(Serialize)]
+struct JobList {
+    jobs: Vec<JobRecord>,
+}
+
+async fn list_jobs(State(state): State<AppState>, Caller(source): Caller) -> Json<JobList> {
+    Json(JobList {
+        jobs: state.inner.job_list(Some(&source)),
+    })
+}
+
+/// The caller's own job; other sources' jobs do not exist for it.
+fn own_job(
+    inner: &Inner,
+    id: Result<Path<String>, PathRejection>,
+    source: &Source,
+) -> Result<JobRecord, ApiError> {
+    let not_found = || ApiError(AgentError::new(ErrorCode::JobNotFound, "no such job"));
+    let Path(id) = id.map_err(|_| not_found())?;
+    inner
+        .job(&id)
+        .filter(|record| record.source.same_principal(source))
+        .ok_or_else(not_found)
+}
+
+async fn get_job(
+    State(state): State<AppState>,
+    Caller(source): Caller,
+    id: Result<Path<String>, PathRejection>,
+) -> Result<Json<JobRecord>, ApiError> {
+    Ok(Json(own_job(&state.inner, id, &source)?))
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    Caller(source): Caller,
+    id: Result<Path<String>, PathRejection>,
+) -> Result<Json<JobRecord>, ApiError> {
+    let record = own_job(&state.inner, id, &source)?;
+    Ok(Json(state.inner.cancel_job(&record.id)?))
+}
+
+/// State of one `/events` stream.
+struct EventStream {
+    inner: Arc<Inner>,
+    receiver: broadcast::Receiver<Event>,
+    shutdown: watch::Receiver<bool>,
+    source: Source,
+    pending: Option<sse::Event>,
+}
+
+impl EventStream {
+    async fn next(mut self) -> Option<(Result<sse::Event, Infallible>, Self)> {
+        if let Some(event) = self.pending.take() {
+            return Some((Ok(event), self));
+        }
+        loop {
+            let received = tokio::select! {
+                _ = self.shutdown.wait_for(|stop| *stop) => return None,
+                received = self.receiver.recv() => received,
+            };
+            let event = match received {
+                Ok(Event::Job { job }) if job.source.same_principal(&self.source) => {
+                    sse_event("job", &job)
+                }
+                Ok(Event::Printers { printers }) => sse_event("printers", &printer_list(printers)),
+                // Revoking access ends the stream.
+                Ok(Event::Devices { .. } | Event::Origins { .. }) => {
+                    if !self.inner.still_authorized(&self.source) {
+                        return None;
+                    }
+                    continue;
+                }
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "event stream lagged; resending printers");
+                    sse_event("printers", &printer_list(self.inner.printer_list()))
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            };
+            if let Some(event) = event {
+                return Some((Ok(event), self));
+            }
+        }
+    }
+}
+
+fn printer_list(printers: Vec<Printer>) -> PrinterList {
+    PrinterList {
+        printers: printers::without_addresses(printers),
+    }
+}
+
+fn sse_event(name: &str, data: &impl Serialize) -> Option<sse::Event> {
+    match serde_json::to_string(data) {
+        Ok(json) => Some(sse::Event::default().event(name).data(json)),
+        Err(err) => {
+            tracing::error!(error = %err, "cannot encode event");
+            None
+        }
+    }
+}
+
+async fn events(State(state): State<AppState>, Caller(source): Caller) -> Response {
+    // Subscribe before taking the snapshot so no change falls in between.
+    let receiver = state.inner.subscribe();
+    let stream = EventStream {
+        pending: sse_event("printers", &printer_list(state.inner.printer_list())),
+        inner: state.inner,
+        receiver,
+        shutdown: state.shutdown,
+        source,
+    };
+    let sse = Sse::new(futures_util::stream::unfold(stream, EventStream::next))
+        .keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE).text("keepalive"));
+    ([(CACHE_CONTROL, "no-store")], sse).into_response()
+}
+
+async fn root() -> Response {
+    (StatusCode::FOUND, [(LOCATION, "/m/")]).into_response()
+}
+
+async fn mobile_page(State(state): State<AppState>) -> Response {
+    static_file(&state, "mobile.html", "no-cache")
+}
+
+async fn asset(
+    State(state): State<AppState>,
+    file: Result<Path<String>, PathRejection>,
+) -> Response {
+    let Ok(Path(file)) = file else {
+        return not_found().await.into_response();
+    };
+    // One plain path segment only: no traversal, no hidden files.
+    if file.is_empty() || file.starts_with('.') || file.contains(['/', '\\']) {
+        return not_found().await.into_response();
+    }
+    static_file(
+        &state,
+        &format!("assets/{file}"),
+        "public, max-age=31536000, immutable",
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use axum::body::Body;
-    use axum::http::{Request, header};
-    use http_body_util::BodyExt;
-    use serde_json::{Value, json};
-    use tower::ServiceExt;
+fn static_file(state: &AppState, path: &str, cache: &'static str) -> Response {
+    let Some((bytes, mime)) = state
+        .inner
+        .assets
+        .as_ref()
+        .and_then(|assets| assets.get(path))
+    else {
+        return ApiError(AgentError::new(ErrorCode::NotFound, "no such file")).into_response();
+    };
+    let Ok(mime) = HeaderValue::from_str(&mime) else {
+        return internal("invalid MIME type").into_response();
+    };
+    (
+        [
+            (CONTENT_TYPE, mime),
+            (CACHE_CONTROL, HeaderValue::from_static(cache)),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        Body::from(bytes),
+    )
+        .into_response()
+}
 
-    use super::*;
+async fn not_found() -> ApiError {
+    ApiError(AgentError::new(ErrorCode::NotFound, "no such endpoint"))
+}
 
-    async fn send(request: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
-        let response = router().oneshot(request).await.unwrap();
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        (status, headers, serde_json::from_slice(&body).unwrap())
-    }
+async fn method_not_allowed() -> Response {
+    let mut response =
+        ApiError(AgentError::new(ErrorCode::BadRequest, "method not allowed")).into_response();
+    *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+    response
+}
 
-    #[tokio::test]
-    async fn health_identifies_service() {
-        let request = Request::get("/api/v1/health").body(Body::empty()).unwrap();
-        let (status, _, body) = send(request).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({ "name": "oneosx-print-agent", "version": crate::VERSION, "api": "v1" })
-        );
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteAccess {
+    /// Readable by any origin: health, authorize, pair.
+    Public,
+    /// Readable only by approved origins.
+    Protected,
+}
 
-    #[tokio::test]
-    async fn health_is_readable_cross_origin_without_wildcard() {
-        let request = Request::get("/api/v1/health")
-            .header(header::ORIGIN, "https://domain.com")
-            .body(Body::empty())
-            .unwrap();
-        let (_, headers, _) = send(request).await;
-        assert_eq!(
-            headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-            "https://domain.com"
-        );
-    }
-
-    #[tokio::test]
-    async fn health_preflight_allows_private_network() {
-        let request = Request::builder()
-            .method(Method::OPTIONS)
-            .uri("/api/v1/health")
-            .header(header::ORIGIN, "https://domain.com")
-            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-            .header("access-control-request-private-network", "true")
-            .body(Body::empty())
-            .unwrap();
-        let response = router().oneshot(request).await.unwrap();
-        assert!(response.status().is_success());
-        assert_eq!(
-            response.headers()["access-control-allow-private-network"],
-            "true"
-        );
-    }
-
-    #[tokio::test]
-    async fn unknown_path_returns_error_code() {
-        let request = Request::get("/api/v1/nope").body(Body::empty()).unwrap();
-        let (status, headers, body) = send(request).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
-        assert_eq!(body["error"]["code"], "not_found");
+fn route_access(path: &str) -> Option<RouteAccess> {
+    let rest = path.strip_prefix("/api/v1/")?;
+    match rest {
+        "health" | "authorize" | "pair" => Some(RouteAccess::Public),
+        "printers" | "jobs" | "events" => Some(RouteAccess::Protected),
+        _ => rest
+            .strip_prefix("jobs/")
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+            .map(|_| RouteAccess::Protected),
     }
 }
+
+/// CORS without wildcards: public endpoints mirror any `Origin`, the others
+/// only approved origins. Answers preflights itself, including Private
+/// Network Access.
+async fn cors(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let Some(access) = route_access(request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let origin = request.headers().get(ORIGIN).cloned();
+    let allowed = origin.filter(|origin| match access {
+        RouteAccess::Public => true,
+        RouteAccess::Protected => origin
+            .to_str()
+            .is_ok_and(|raw| state.inner.raw_origin_approved(raw)),
+    });
+    let preflight = request.method() == Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(ACCESS_CONTROL_REQUEST_METHOD);
+    let mut response = if preflight {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, DELETE"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("content-type, authorization"),
+        );
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK,
+            HeaderValue::from_static("true"),
+        );
+        response
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.append(VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = allowed {
+        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,10 +1,37 @@
 //! Core of the print agent. Has no GUI dependency so it can be built and
 //! tested on its own; the desktop shell in `src-tauri` embeds it.
+//!
+//! [`Agent::start`] loads the configuration, starts the per-printer job
+//! queues, printer status polling and the HTTP API; the shell drives
+//! everything else through the [`Agent`] methods and [`Event`]s.
 
-pub mod http;
+mod access;
+mod agent;
+mod clock;
+mod config;
+pub mod encode;
+pub mod error;
+mod events;
+mod http;
+mod ids;
+mod job;
+pub mod model;
+mod net;
+mod printers;
+mod queue;
 mod server;
+pub mod system;
+#[cfg(test)]
+mod testing;
 
-pub use server::{BindError, DEFAULT_PORTS, bind, serve};
+pub use access::{ApprovedOrigin, Device, OriginRequest, Pairing};
+pub use agent::{
+    Agent, AgentOptions, ServiceStatus, Settings, SettingsUpdate, StaticAssets, resolve_data_dir,
+};
+pub use events::Event;
+pub use job::{ContentType, JobContent, JobRecord, JobRequest, JobState, Source};
+pub use printers::{NewNetworkPrinter, Printer, PrinterKind, PrinterUpdate};
+pub use server::DEFAULT_PORTS;
 
 /// Identifies this service in `/api/v1/health`; the JS SDK uses it to tell the
 /// agent apart from other services that happen to own a candidate port.

@@ -1,0 +1,412 @@
+//! Print jobs: requests, records, states and content encoding.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Serialize};
+
+use crate::encode;
+use crate::error::{AgentError, ErrorCode};
+use crate::model::{LabelTemplate, PrinterProfile};
+
+pub(crate) const MAX_COPIES: u16 = 100;
+pub(crate) const DEFAULT_DOCUMENT_NAME: &str = "oneosx print job";
+const MAX_DOCUMENT_NAME_CHARS: usize = 128;
+const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
+/// Upper bound for the bytes of one document after encoding and copies, so a
+/// small request cannot make the agent allocate gigabytes.
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Sending,
+    /// The transport accepted every byte. Not the same as printed.
+    Submitted,
+    /// Paper came out (reported by printers that can tell; M2).
+    Printed,
+    Failed,
+    Canceled,
+    Expired,
+}
+
+impl JobState {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Queued | Self::Sending)
+    }
+}
+
+/// Who submitted a job. Jobs are only visible to the source that created
+/// them (and to the desktop UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Source {
+    /// A browser page on this computer.
+    Origin { origin: String },
+    /// A paired phone or app using a bearer token.
+    Device {
+        device_id: String,
+        device_name: String,
+    },
+    /// The desktop UI over IPC.
+    Local,
+}
+
+impl Source {
+    /// Whether both values denote the same principal. Device names are a
+    /// display snapshot and do not take part.
+    pub fn same_principal(&self, other: &Source) -> bool {
+        match (self, other) {
+            (Self::Origin { origin: a }, Self::Origin { origin: b }) => a == b,
+            (Self::Device { device_id: a, .. }, Self::Device { device_id: b, .. }) => a == b,
+            (Self::Local, Self::Local) => true,
+            _ => false,
+        }
+    }
+
+    /// Scope of idempotency keys.
+    pub(crate) fn principal_key(&self) -> String {
+        match self {
+            Self::Origin { origin } => format!("origin:{origin}"),
+            Self::Device { device_id, .. } => format!("device:{device_id}"),
+            Self::Local => "local".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentType {
+    Raw,
+    Text,
+    Label,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum JobContent {
+    /// Standard base64; the decoded bytes are sent unchanged.
+    Raw { data: String },
+    /// Text encoded with `encoding` (default: the printer profile's).
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+    },
+    /// Rendered into the printer's command language.
+    Label { label: LabelTemplate },
+}
+
+impl JobContent {
+    pub fn content_type(&self) -> ContentType {
+        match self {
+            Self::Raw { .. } => ContentType::Raw,
+            Self::Text { .. } => ContentType::Text,
+            Self::Label { .. } => ContentType::Label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobRequest {
+    /// Printer id; the default printer when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printer: Option<String>,
+    pub content: JobContent,
+    /// 1..=100, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<u16>,
+    /// 1..=128 chars, scoped to the submitting source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_name: Option<String>,
+}
+
+/// A job as reported to clients. Never holds the content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRecord {
+    pub id: String,
+    pub printer: String,
+    pub printer_name: String,
+    pub content_type: ContentType,
+    pub document_name: String,
+    pub copies: u16,
+    pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AgentError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_job_id: Option<u32>,
+    pub source: Source,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A request whose scalar fields passed validation.
+#[derive(Debug)]
+pub(crate) struct ValidRequest {
+    pub printer: Option<String>,
+    pub content: JobContent,
+    pub copies: u16,
+    pub idempotency_key: Option<String>,
+    pub document_name: String,
+}
+
+pub(crate) fn validate(request: JobRequest) -> Result<ValidRequest, AgentError> {
+    let copies = request.copies.unwrap_or(1);
+    if !(1..=MAX_COPIES).contains(&copies) {
+        return Err(bad_request(format!(
+            "copies must be 1..={MAX_COPIES}, got {copies}"
+        )));
+    }
+    if let Some(key) = &request.idempotency_key {
+        let chars = key.chars().count();
+        if !(1..=MAX_IDEMPOTENCY_KEY_CHARS).contains(&chars) {
+            return Err(bad_request(format!(
+                "idempotencyKey must be 1..={MAX_IDEMPOTENCY_KEY_CHARS} characters"
+            )));
+        }
+    }
+    let document_name = match request.document_name.as_deref().map(str::trim) {
+        None | Some("") => DEFAULT_DOCUMENT_NAME.to_owned(),
+        Some(name) => {
+            if name.chars().count() > MAX_DOCUMENT_NAME_CHARS {
+                return Err(bad_request(format!(
+                    "documentName must be at most {MAX_DOCUMENT_NAME_CHARS} characters"
+                )));
+            }
+            if name.chars().any(char::is_control) {
+                return Err(bad_request(
+                    "documentName must not contain control characters",
+                ));
+            }
+            name.to_owned()
+        }
+    };
+    if request.printer.as_deref() == Some("") {
+        return Err(bad_request("printer must not be empty"));
+    }
+    Ok(ValidRequest {
+        printer: request.printer,
+        content: request.content,
+        copies,
+        idempotency_key: request.idempotency_key,
+        document_name,
+    })
+}
+
+/// Produces the document bytes for `content`. Raw and text payloads are
+/// repeated `copies` times in one document; labels pass `copies` to the
+/// encoder (`PRINT 1,n`).
+pub(crate) fn encode_content(
+    content: &JobContent,
+    copies: u16,
+    profile: &PrinterProfile,
+) -> Result<Vec<u8>, AgentError> {
+    match content {
+        JobContent::Raw { data } => {
+            let bytes = STANDARD.decode(data).map_err(|err| {
+                AgentError::new(ErrorCode::InvalidBase64, format!("content.data: {err}"))
+            })?;
+            repeat(bytes, copies)
+        }
+        JobContent::Text { text, encoding } => {
+            if text.is_empty() {
+                return Err(empty_content());
+            }
+            let label = encoding.as_deref().unwrap_or(&profile.encoding);
+            repeat(encode::encode_text(text, label)?, copies)
+        }
+        JobContent::Label { label } => {
+            let bytes = encode::encode_label(label, copies, profile)?;
+            check_size(bytes.len())?;
+            Ok(bytes)
+        }
+    }
+}
+
+fn repeat(bytes: Vec<u8>, copies: u16) -> Result<Vec<u8>, AgentError> {
+    if bytes.is_empty() {
+        return Err(empty_content());
+    }
+    check_size(bytes.len().saturating_mul(usize::from(copies)))?;
+    Ok(if copies == 1 {
+        bytes
+    } else {
+        bytes.repeat(usize::from(copies))
+    })
+}
+
+fn check_size(len: usize) -> Result<(), AgentError> {
+    if len > MAX_DOCUMENT_BYTES {
+        return Err(AgentError::new(
+            ErrorCode::PayloadTooLarge,
+            format!("the document would be {len} bytes; at most {MAX_DOCUMENT_BYTES} are allowed"),
+        ));
+    }
+    Ok(())
+}
+
+fn empty_content() -> AgentError {
+    AgentError::new(ErrorCode::EmptyContent, "the job content is empty")
+}
+
+fn bad_request(message: impl Into<String>) -> AgentError {
+    AgentError::new(ErrorCode::BadRequest, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn raw(data: &str) -> JobContent {
+        JobContent::Raw {
+            data: data.to_owned(),
+        }
+    }
+
+    fn request(content: JobContent) -> JobRequest {
+        JobRequest {
+            printer: None,
+            content,
+            copies: None,
+            idempotency_key: None,
+            document_name: None,
+        }
+    }
+
+    #[test]
+    fn raw_bytes_pass_unchanged_and_repeat_per_copy() {
+        let profile = PrinterProfile::default();
+        // "SIZE\r\n\x00\xff" — CRLF and non-UTF-8 bytes must survive.
+        let bytes = encode_content(&raw("U0laRQ0KAP8="), 1, &profile).unwrap();
+        assert_eq!(bytes, b"SIZE\r\n\x00\xff");
+        let bytes = encode_content(&raw("QUI="), 3, &profile).unwrap();
+        assert_eq!(bytes, b"ABABAB");
+    }
+
+    #[test]
+    fn raw_content_errors() {
+        let profile = PrinterProfile::default();
+        let err = encode_content(&raw("not base64!"), 1, &profile).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidBase64);
+        let err = encode_content(&raw(""), 1, &profile).unwrap_err();
+        assert_eq!(err.code, ErrorCode::EmptyContent);
+        let text = JobContent::Text {
+            text: String::new(),
+            encoding: None,
+        };
+        assert_eq!(
+            encode_content(&text, 1, &profile).unwrap_err().code,
+            ErrorCode::EmptyContent
+        );
+    }
+
+    #[test]
+    fn oversized_documents_are_refused_before_allocation() {
+        let profile = PrinterProfile::default();
+        // 1 MiB of zeros times 100 copies exceeds the cap.
+        let data = STANDARD.encode(vec![0u8; 1024 * 1024]);
+        let err = encode_content(&raw(&data), 100, &profile).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+    }
+
+    #[test]
+    fn validation_applies_defaults_and_limits() {
+        let valid = validate(request(raw("QQ=="))).unwrap();
+        assert_eq!(valid.copies, 1);
+        assert_eq!(valid.document_name, DEFAULT_DOCUMENT_NAME);
+
+        for copies in [0, 101] {
+            let mut req = request(raw("QQ=="));
+            req.copies = Some(copies);
+            assert_eq!(validate(req).unwrap_err().code, ErrorCode::BadRequest);
+        }
+        for key in [String::new(), "k".repeat(129)] {
+            let mut req = request(raw("QQ=="));
+            req.idempotency_key = Some(key);
+            assert_eq!(validate(req).unwrap_err().code, ErrorCode::BadRequest);
+        }
+        let mut req = request(raw("QQ=="));
+        req.idempotency_key = Some("键".repeat(128));
+        assert!(validate(req).is_ok());
+
+        let mut req = request(raw("QQ=="));
+        req.document_name = Some("  Waybill SF123  ".to_owned());
+        assert_eq!(validate(req).unwrap().document_name, "Waybill SF123");
+        let mut req = request(raw("QQ=="));
+        req.document_name = Some("a\nb".to_owned());
+        assert_eq!(validate(req).unwrap_err().code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn request_json_rejects_unknown_fields() {
+        let ok: JobRequest = serde_json::from_value(json!({
+            "content": {"type": "text", "text": "hi", "encoding": "gbk"}, "copies": 2
+        }))
+        .unwrap();
+        assert_eq!(ok.copies, Some(2));
+        assert!(
+            serde_json::from_value::<JobRequest>(json!({
+                "content": {"type": "raw", "data": "QQ=="}, "extra": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<JobRequest>(json!({
+                "content": {"type": "raw", "data": "QQ==", "extra": 1}
+            }))
+            .is_err()
+        );
+        assert!(serde_json::from_value::<JobRequest>(json!({"content": {"type": "pdf"}})).is_err());
+    }
+
+    #[test]
+    fn record_json_shape() {
+        let record = JobRecord {
+            id: "job_1".to_owned(),
+            printer: "sys-3f9a1c0d2b7e".to_owned(),
+            printer_name: "Gprinter GP-1134T".to_owned(),
+            content_type: ContentType::Raw,
+            document_name: DEFAULT_DOCUMENT_NAME.to_owned(),
+            copies: 1,
+            state: JobState::Failed,
+            error: Some(AgentError::new(ErrorCode::PrinterOffline, "offline")),
+            system_job_id: None,
+            source: Source::Device {
+                device_id: "dev_1".to_owned(),
+                device_name: "iPhone".to_owned(),
+            },
+            created_at: "2026-12-16T08:00:00.123Z".to_owned(),
+            updated_at: "2026-12-16T08:00:00.456Z".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&record).unwrap(),
+            json!({
+                "id": "job_1",
+                "printer": "sys-3f9a1c0d2b7e",
+                "printerName": "Gprinter GP-1134T",
+                "contentType": "raw",
+                "documentName": "oneosx print job",
+                "copies": 1,
+                "state": "failed",
+                "error": {"code": "printer_offline", "message": "offline"},
+                "source": {"kind": "device", "deviceId": "dev_1", "deviceName": "iPhone"},
+                "createdAt": "2026-12-16T08:00:00.123Z",
+                "updatedAt": "2026-12-16T08:00:00.456Z"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Source::Local).unwrap(),
+            json!({"kind": "local"})
+        );
+    }
+}
