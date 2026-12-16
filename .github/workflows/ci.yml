@@ -52,7 +52,18 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee test.log
+      # Puts the failing tests and their panic messages on the run summary.
+      - name: Summarize test failures
+        if: failure()
+        shell: bash
+        run: |
+          summary=$(grep -E -A6 "^---- .* stdout ----" test.log | head -120 || true)
+          [ -n "$summary" ] || exit 0
+          echo "::error title=Test failures on ${{ runner.os }}::${summary//$'\n'/%0A}"
 
   web:
     name: UI and SDK
