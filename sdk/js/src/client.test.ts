@@ -65,6 +65,7 @@ function jobRecord(state: JobState, extra: Partial<JobRecord> = {}): JobRecord {
     documentName: "oneosx print job",
     copies: 1,
     state,
+    tracking: false,
     source: { kind: "device", deviceId: "dev_1", deviceName: "iPhone" },
     createdAt: "2026-12-16T08:00:00.123Z",
     updatedAt: "2026-12-16T08:00:00.456Z",
@@ -257,6 +258,87 @@ describe("print", () => {
       client.print({ content: { type: "label", label: { widthMm: 5, heightMm: 40 } } }),
     ).rejects.toMatchObject({ code: "invalid_label", status: 400 });
   });
+
+  it("sends pdf and image bytes as base64 and html as text", async () => {
+    const agent = fakeAgent({ "POST /jobs": () => Response.json(jobRecord("queued"), { status: 201 }) });
+    const client = await connect({ baseUrl: BASE, token: "tok", fetch: agent.fetch });
+    await client.print({ content: { type: "pdf", data: new Uint8Array([0x25, 0x50, 0x44, 0x46]) } });
+    expect(agent.calls.find((call) => call.path === "/jobs")?.body).toEqual({
+      content: { type: "pdf", data: "JVBERg==" },
+    });
+    await client.print({ content: { type: "image", data: "iVBORw0KGgo=" } });
+    expect(agent.calls.filter((call) => call.path === "/jobs").at(-1)?.body).toEqual({
+      content: { type: "image", data: "iVBORw0KGgo=" },
+    });
+    await client.print({ content: { type: "pdf", data: new Blob([new Uint8Array([1, 2, 3])]) } });
+    expect(agent.calls.filter((call) => call.path === "/jobs").at(-1)?.body).toEqual({
+      content: { type: "pdf", data: "AQID" },
+    });
+    await client.print({ content: { type: "image", data: new Uint8Array([4, 5, 6]).buffer } });
+    expect(agent.calls.filter((call) => call.path === "/jobs").at(-1)?.body).toEqual({
+      content: { type: "image", data: "BAUG" },
+    });
+    await client.print({ content: { type: "html", html: "<p>hi</p>" } });
+    expect(agent.calls.filter((call) => call.path === "/jobs").at(-1)?.body).toEqual({
+      content: { type: "html", html: "<p>hi</p>" },
+    });
+  });
+
+  it("sends print options only when given", async () => {
+    const agent = fakeAgent({ "POST /jobs": () => Response.json(jobRecord("queued"), { status: 201 }) });
+    const client = await connect({ baseUrl: BASE, token: "tok", fetch: agent.fetch });
+    await client.print({
+      content: { type: "image", data: new Uint8Array([1, 2]) },
+      options: {
+        paper: "a4",
+        orientation: "landscape",
+        duplex: "long_edge",
+        color: "monochrome",
+        scale: "fit",
+        pages: "1-3,5",
+        tray: "auto",
+      },
+    });
+    expect(agent.calls.find((call) => call.path === "/jobs")?.body).toEqual({
+      content: { type: "image", data: "AQI=" },
+      options: {
+        paper: "a4",
+        orientation: "landscape",
+        duplex: "long_edge",
+        color: "monochrome",
+        scale: "fit",
+        pages: "1-3,5",
+        tray: "auto",
+      },
+    });
+    await client.print({ content: { type: "pdf", data: "JVBERg==" } });
+    expect(agent.calls.filter((call) => call.path === "/jobs").at(-1)?.body).toEqual({
+      content: { type: "pdf", data: "JVBERg==" },
+    });
+  });
+});
+
+describe("capabilities", () => {
+  const capabilities = {
+    documents: true,
+    papers: [{ id: "a4", name: "A4", widthMm: 210, heightMm: 297 }],
+    defaultPaper: "a4",
+    customPaper: false,
+    trays: [{ id: "auto", name: "Automatic" }],
+    duplex: true,
+    color: false,
+    dpi: 300,
+  };
+
+  it("requests capabilities for a printer id", async () => {
+    const agent = fakeAgent({
+      [`GET /printers/${printer.id}/capabilities`]: () => Response.json(capabilities),
+    });
+    const client = await connect({ baseUrl: BASE, token: "tok", fetch: agent.fetch });
+    await expect(client.capabilities(printer.id)).resolves.toEqual(capabilities);
+    expect(agent.count("GET", `/printers/${printer.id}/capabilities`)).toBe(1);
+  });
+
 });
 
 describe("Job.done", () => {
@@ -367,6 +449,60 @@ describe("Job.done", () => {
     const { error } = await result;
     expect(error).toEqual(new Error("page closed"));
     expect(agent.count("DELETE", "/jobs/job_1")).toBe(0);
+  });
+
+  it("keeps waiting while a submitted job is still tracked and resolves once printed", async () => {
+    vi.useFakeTimers();
+    let record = jobRecord("submitted", { tracking: true });
+    const { job } = await queuedJob({
+      "GET /jobs/job_1": () => Response.json(record),
+    });
+    const result = capture(job.done());
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(job.record.state).toBe("submitted");
+    const settledEarly = await Promise.race([
+      result.then(() => true),
+      Promise.resolve(false),
+    ]);
+    expect(settledEarly).toBe(false);
+
+    record = jobRecord("printed", { tracking: false });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await result).toEqual({ value: jobRecord("printed", { tracking: false }) });
+  });
+
+  it("resolves a submitted job immediately when tracking is false or absent", async () => {
+    const { job } = await queuedJob({
+      "GET /jobs/job_1": () => Response.json(jobRecord("submitted", { tracking: false })),
+    });
+    await expect(job.done()).resolves.toEqual(jobRecord("submitted", { tracking: false }));
+  });
+
+  it("throws job_deleted when a tracked job leaves the spooler without printing", async () => {
+    const failed = jobRecord("failed", {
+      tracking: false,
+      error: { code: "job_deleted", message: "deleted" },
+    });
+    const { job } = await queuedJob({ "GET /jobs/job_1": () => Response.json(failed) });
+    await expect(job.done()).rejects.toMatchObject({ code: "job_deleted" });
+  });
+
+  it("does not cancel a tracked submitted job on timeout", async () => {
+    vi.useFakeTimers();
+    const record = jobRecord("submitted", { tracking: true });
+    const printed = jobRecord("printed", { tracking: false });
+    let state: "submitted" | "printed" = "submitted";
+    const { agent, job } = await queuedJob({
+      "GET /jobs/job_1": () => Response.json(state === "submitted" ? record : printed),
+      "DELETE /jobs/job_1": () => agentError(409, "job_not_cancelable"),
+    });
+    const result = capture(job.done({ timeoutMs: 1000 }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(agent.count("DELETE", "/jobs/job_1")).toBe(1);
+    state = "printed";
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await result).toEqual({ value: printed });
   });
 
   it("follows the event stream while subscribed instead of polling", async () => {

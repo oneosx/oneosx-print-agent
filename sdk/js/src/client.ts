@@ -2,7 +2,16 @@ import { encodeBase64 } from "./base64";
 import { API_VERSION, DEFAULT_PORTS, SERVICE_NAME } from "./constants";
 import { PrintAgentError, type ErrorCode } from "./errors";
 import { SseParser, type SseEvent } from "./sse";
-import type { Health, JobRecord, JobState, PairResult, PrintContent, PrintRequest, Printer } from "./types";
+import type {
+  Capabilities,
+  Health,
+  JobRecord,
+  JobState,
+  PairResult,
+  PrintContent,
+  PrintRequest,
+  Printer,
+} from "./types";
 
 export interface ConnectOptions {
   /** Agent address, e.g. `location.origin` on the phone page. Skips port probing. */
@@ -51,6 +60,8 @@ export interface Agent {
   readonly baseUrl: string;
   readonly version: string;
   printers(): Promise<Printer[]>;
+  /** What a printer supports for document jobs. */
+  capabilities(printerId: string): Promise<Capabilities>;
   /** Queues a job and returns without waiting for it to print. */
   print(request: PrintRequest): Promise<Job>;
   /** This client's own jobs, newest first. */
@@ -65,8 +76,10 @@ export interface Job {
   /** Latest known record; updated by `done()` and `cancel()`. */
   readonly record: JobRecord;
   /**
-   * Resolves with the record once the job is `submitted` or `printed`; throws
-   * `PrintAgentError(record.error.code)` once it is `failed`, `canceled` or `expired`.
+   * Resolves with the record once the job is `printed`, or `submitted` and no longer tracked
+   * (`tracking` is false or absent). A tracked job that is only `submitted` keeps waiting because
+   * it can still become `printed` or fail. Throws `PrintAgentError(record.error.code)` once it is
+   * `failed`, `canceled` or `expired`.
    *
    * On timeout the job is canceled if it is still queued and `wait_timeout` is thrown. A job that
    * was already sent cannot be canceled, so it keeps waiting for the real outcome: a job that may
@@ -311,20 +324,30 @@ function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
-function toWireContent(content: PrintContent): PrintContent {
+async function encodeData(data: Uint8Array | ArrayBuffer | Blob): Promise<string> {
+  if (data instanceof Blob) return encodeBase64(new Uint8Array(await data.arrayBuffer()));
+  if (data instanceof ArrayBuffer) return encodeBase64(new Uint8Array(data));
+  return encodeBase64(data);
+}
+
+async function toWireContent(content: PrintContent): Promise<PrintContent> {
   if (content.type === "raw" && typeof content.data !== "string") {
     return { type: "raw", data: encodeBase64(content.data) };
+  }
+  if ((content.type === "pdf" || content.type === "image") && typeof content.data !== "string") {
+    return { type: content.type, data: await encodeData(content.data) };
   }
   return content;
 }
 
-function toWireRequest(request: PrintRequest): Record<string, unknown> {
+async function toWireRequest(request: PrintRequest): Promise<Record<string, unknown>> {
   // Only known fields: the agent rejects unknown ones with `bad_request`.
-  const body: Record<string, unknown> = { content: toWireContent(request.content) };
+  const body: Record<string, unknown> = { content: await toWireContent(request.content) };
   if (request.printer !== undefined) body.printer = request.printer;
   if (request.copies !== undefined) body.copies = request.copies;
   if (request.idempotencyKey !== undefined) body.idempotencyKey = request.idempotencyKey;
   if (request.documentName !== undefined) body.documentName = request.documentName;
+  if (request.options !== undefined) body.options = request.options;
   return body;
 }
 
@@ -345,8 +368,15 @@ class AgentClient implements Agent {
     return (await this.#http.json<{ printers: Printer[] }>("GET", "/printers")).printers;
   }
 
+  async capabilities(printerId: string): Promise<Capabilities> {
+    return this.#http.json<Capabilities>(
+      "GET",
+      `/printers/${encodeURIComponent(printerId)}/capabilities`,
+    );
+  }
+
   async print(request: PrintRequest): Promise<Job> {
-    const record = await this.#http.json<JobRecord>("POST", "/jobs", { body: toWireRequest(request) });
+    const record = await this.#http.json<JobRecord>("POST", "/jobs", { body: await toWireRequest(request) });
     return new JobHandle(record, this.#http, this.#events);
   }
 
@@ -542,6 +572,16 @@ const TERMINAL_STATES: Record<JobState, boolean> = {
   expired: true,
 };
 
+/**
+ * A job is done when it printed or failed, or when it was submitted on a
+ * transport the agent does not track. A tracked `submitted` job can still
+ * become `printed` or fail, so `done()` keeps waiting for it.
+ */
+function isDone(record: JobRecord): boolean {
+  if (record.state === "submitted") return record.tracking !== true;
+  return TERMINAL_STATES[record.state];
+}
+
 /** Order of states; a record never moves backwards, so a stale response cannot overwrite a newer event. */
 const STATE_RANK: Record<JobState, number> = {
   queued: 0,
@@ -632,7 +672,7 @@ class JobHandle implements Job {
     const { timeoutMs = DEFAULT_DONE_TIMEOUT_MS, signal } = options;
     if (!(timeoutMs > 0)) throw new RangeError(`timeoutMs must be positive, got ${String(timeoutMs)}`);
     signal?.throwIfAborted();
-    if (TERMINAL_STATES[this.#record.state]) return settle(this.#record);
+    if (isDone(this.#record)) return settle(this.#record);
 
     const wakeup = new Wakeup();
     // Bumped on every stream (dis)connect: a fetch started before it may have missed events.
@@ -664,7 +704,7 @@ class JobHandle implements Job {
     try {
       for (;;) {
         signal?.throwIfAborted();
-        if (TERMINAL_STATES[this.#record.state]) return settle(this.#record);
+        if (isDone(this.#record)) return settle(this.#record);
 
         let retrySoon = false;
         if (cancelPending) {
@@ -703,7 +743,7 @@ class JobHandle implements Job {
             if (!isRetryable(error)) throw error;
             retrySoon = true;
           }
-          if (TERMINAL_STATES[this.#record.state]) continue;
+          if (isDone(this.#record)) continue;
         }
 
         await wakeup.wait(retrySoon || !this.#events.connected ? POLL_INTERVAL_MS : undefined);

@@ -46,11 +46,18 @@ export const ERROR_CODES = [
   "invalid_label",
   "label_overflow",
   "invalid_barcode",
+  "invalid_document",
+  "invalid_page_range",
+  "too_many_pages",
+  "unsupported_option",
+  "documents_not_supported",
+  "render_failed",
   // Transport
   "connect_failed",
   "connect_timeout",
   "write_failed",
   "spooler_error",
+  "job_deleted",
   // SDK only
   "agent_not_found",
   "network_error",

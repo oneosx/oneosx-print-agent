@@ -83,7 +83,7 @@ export interface LabelTemplate {
   lines?: string[];
 }
 
-export type ContentType = "raw" | "text" | "label";
+export type ContentType = "raw" | "text" | "label" | "pdf" | "image" | "html";
 
 export type PrintContent =
   /** Bytes sent to the printer unchanged. A string must be standard base64. */
@@ -91,7 +91,92 @@ export type PrintContent =
   /** Text encoded by the agent; `encoding` defaults to the printer profile's. */
   | { type: "text"; text: string; encoding?: string }
   /** Label rendered by the agent in the printer's command language. */
-  | { type: "label"; label: LabelTemplate };
+  | { type: "label"; label: LabelTemplate }
+  /** PDF document; bytes or a standard base64 string. */
+  | { type: "pdf"; data: Uint8Array | ArrayBuffer | Blob | string }
+  /** PNG or JPEG image; bytes or a standard base64 string. EXIF orientation is honoured. */
+  | { type: "image"; data: Uint8Array | ArrayBuffer | Blob | string }
+  /** Self-contained HTML document. The agent never fetches external resources. */
+  | { type: "html"; html: string };
+
+/** `model::PaperSize`: physical paper dimensions in millimetres. */
+export interface PaperSize {
+  widthMm: number;
+  heightMm: number;
+}
+
+/** `model::Orientation`. */
+export type Orientation = "portrait" | "landscape";
+
+/** `model::Duplex`. */
+export type Duplex = "simplex" | "long_edge" | "short_edge";
+
+/** `model::ColorMode`. */
+export type ColorMode = "color" | "monochrome";
+
+/** `model::Scale`. */
+export type Scale = "actual" | "fit" | "fill";
+
+/** `model::PrintOptions`: print settings for pdf, image and html jobs. */
+export interface PrintOptions {
+  /** A paper id from the printer's capabilities; exclusive with `paperSize`. */
+  paper?: string;
+  /** A physical size when no driver paper matches; requires capability `customPaper`. */
+  paperSize?: PaperSize;
+  /** Absent: follows each page's aspect ratio. */
+  orientation?: Orientation;
+  duplex?: Duplex;
+  color?: ColorMode;
+  /** Default `actual`: 1:1, page origin at the paper's top-left corner. */
+  scale?: Scale;
+  /** 1-based page ranges, e.g. `1-3,5`. Absent: all pages. */
+  pages?: string;
+  /** A tray id from the printer's capabilities. */
+  tray?: string;
+}
+
+/** `model::Paper`. */
+export interface Paper {
+  /** Stable per printer. */
+  id: string;
+  name: string;
+  widthMm: number;
+  heightMm: number;
+}
+
+/** `model::Tray`. */
+export interface Tray {
+  id: string;
+  name: string;
+}
+
+/** `model::Capabilities`: what a printer supports for document jobs. */
+export interface Capabilities {
+  /** Whether pdf, image and html jobs are accepted. */
+  documents: boolean;
+  papers: Paper[];
+  /** Omitted when the driver does not name a default. */
+  defaultPaper?: string;
+  /** Whether `paperSize` without a matching paper is allowed. */
+  customPaper: boolean;
+  trays: Tray[];
+  duplex: boolean;
+  color: boolean;
+  /** Default resolution in dots per inch, when known. */
+  dpi?: number;
+}
+
+/** `model::SpoolerJobStatus`: live state of a document in the OS spooler. */
+export type SpoolerJobStatus =
+  | "spooling"
+  | "queued"
+  | "printing"
+  | "paused"
+  | "error"
+  | "offline"
+  | "paper_out"
+  | "user_intervention"
+  | "blocked";
 
 export interface PrintRequest {
   /** Printer id; the agent's default printer when omitted. */
@@ -102,6 +187,8 @@ export interface PrintRequest {
   idempotencyKey?: string;
   /** Default "oneosx print job". */
   documentName?: string;
+  /** Print settings for pdf, image and html jobs; refused on raw, text and label jobs. */
+  options?: PrintOptions;
   content: PrintContent;
 }
 
@@ -129,11 +216,20 @@ export interface JobRecord {
   contentType: ContentType;
   documentName: string;
   copies: number;
+  /** Pages sent per copy, for document jobs. */
+  pages?: number;
   state: JobState;
   /** Present when failed, canceled or expired. */
   error?: JobError;
   /** Spooler job id, when known. */
   systemJobId?: number;
+  /**
+   * Whether the agent is still tracking the job in the OS spooler. While true,
+   * `submitted` is not final; the job can still become `printed` or fail.
+   */
+  tracking: boolean;
+  /** Live spooler state while the job is submitted and still tracked. */
+  spooler?: SpoolerJobStatus[];
   source: JobSource;
   /** RFC 3339 UTC timestamp. */
   createdAt: string;
