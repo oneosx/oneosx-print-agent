@@ -30,9 +30,9 @@ function Shell() {
   const [page, setPage] = useState<Page>("overview");
 
   return (
-    <div className="relative flex h-screen min-h-0 overflow-hidden">
+    <div className="relative flex h-full min-h-0 overflow-hidden">
       <Sidebar page={page} onNavigate={setPage} />
-      <main className="flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable]">
+      <main className="flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
         <LiveErrorBanner />
         <OriginRequests />
         {/* Jobs and Logs fill the window and scroll inside; other pages grow

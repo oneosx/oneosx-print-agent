@@ -172,10 +172,14 @@
   }
 }
 
+/* The window itself never scrolls: the sidebar stays put and each pane
+   (navigation, main content) scrolls on its own. */
 html,
 body,
 #root {
   height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 body {

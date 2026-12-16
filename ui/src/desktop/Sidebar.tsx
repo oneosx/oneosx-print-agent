@@ -185,7 +185,12 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (page: P
             </button>
           </div>
 
-          <nav aria-label={t("navLabel")} className="flex-1 px-3 pt-2">
+          {/* Brand header and footer stay fixed; only the menu scrolls when
+              the window is too short for it. */}
+          <nav
+            aria-label={t("navLabel")}
+            className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-3 pt-2"
+          >
             <ul className="flex flex-col gap-0.5">
               {NAV.map(({ page: target, label, icon: Icon }) => {
                 const active = target === page;
