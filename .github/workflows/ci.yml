@@ -50,7 +50,18 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee clippy.log
+      - name: Summarize clippy failures
+        if: failure()
+        shell: bash
+        run: |
+          [ ! -f clippy.log ] && exit 0
+          summary=$(grep -E -A4 "^(warning|error)" clippy.log | head -100 || true)
+          [ -n "$summary" ] || exit 0
+          echo "::error title=Clippy failures on ${{ runner.os }}::${summary//$'\n'/%0A}"
       - name: Test
         shell: bash
         run: |

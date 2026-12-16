@@ -65,6 +65,9 @@ fn render_failed(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorCode::RenderFailed, message.into())
 }
 
+// Used by the Windows and macOS renderers and the tests; Linux only reports
+// that HTML rendering is unsupported.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn valid_page(page: HtmlPage) -> Result<(), AgentError> {
     if page.width_mm.is_finite()
         && page.height_mm.is_finite()
@@ -80,6 +83,7 @@ fn valid_page(page: HtmlPage) -> Result<(), AgentError> {
 /// Adds a restrictive Content-Security-Policy to the document. The policy
 /// blocks every external request while keeping inline styles, inline scripts
 /// and `data:` images/fonts working.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn inject_csp(html: &str) -> String {
     let meta = format!(
         r#"<meta http-equiv="Content-Security-Policy" content="{CONTENT_SECURITY_POLICY}">"#
