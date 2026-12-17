@@ -76,15 +76,15 @@ mod windows {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use oneosx_print_agent::error::AgentError;
     use oneosx_print_agent::render::{HtmlPage, sandbox_html};
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
-        CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-        CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
+        CreateCoreWebView2ControllerCompletedHandler,
+        CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
         NavigationStartingEventHandler, NewWindowRequestedEventHandler, PrintToPdfCompletedHandler,
         WebResourceRequestedEventHandler, take_pwstr,
     };
@@ -97,12 +97,13 @@ mod windows {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
         PeekMessageW, RegisterClassExW, TranslateMessage, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
     };
-    use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
+    use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
     use super::{render_failed, valid_page};
 
-    /// Only the document itself (NavigateToString: `about:blank` or no URI)
-    /// may load; links, meta refreshes and script redirects are refused.
+    /// Only the document itself (NavigateToString: `about:blank`, `data:` or
+    /// no URI) may load; links, meta refreshes and script redirects are
+    /// refused.
     fn navigation_allowed(
         args: &ICoreWebView2NavigationStartingEventArgs,
     ) -> windows::core::Result<bool> {
@@ -110,7 +111,7 @@ mod windows {
         // SAFETY: `uri` receives a CoTaskMem string that `take_pwstr` frees.
         unsafe { args.Uri(&mut uri)? };
         let uri = take_pwstr(uri).to_ascii_lowercase();
-        Ok(uri.is_empty() || uri.starts_with("about:"))
+        Ok(uri.is_empty() || uri.starts_with("about:") || uri.starts_with("data:"))
     }
 
     /// WebView2 user data and PDF output of one render live in one temp
@@ -549,75 +550,79 @@ mod windows {
         Ok(())
     }
 
+    /// Runs in every document (and frame) before its own scripts. Chromium's
+    /// `window.print()` opens a modal print preview that pauses the page, and
+    /// nobody can close it in a hidden window; popups and script dialogs are
+    /// refused the same way. Marks the document as ours so the old
+    /// `about:blank` can never pass for the loaded HTML.
+    const DOCUMENT_SCRIPT: &str = r#"(() => {
+        const refuse = () => undefined;
+        window.print = refuse;
+        window.alert = refuse;
+        window.confirm = () => false;
+        window.prompt = () => null;
+        window.open = () => null;
+        window.__oneosxRender = true;
+    })();"#;
+
+    /// `"ready"` once our document, its subresources and its web fonts have
+    /// loaded. `readyState` (not the `load` event) also covers a document
+    /// whose loading was stopped by a navigation attempt we refused.
+    const READY_PROBE: &str = r#"(window.__oneosxRender === true
+        && document.readyState === "complete"
+        && (!document.fonts || document.fonts.status === "loaded")) ? "ready" : "wait""#;
+
     fn wait_for_load(
         webview: &ICoreWebView2,
         html: String,
         deadline: Instant,
     ) -> Result<(), AgentError> {
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
-        // Navigations the document attempts (redirects, refreshes) are
-        // cancelled and then complete as failed; they must not decide the
-        // result. Only the document's own load does.
-        let blocked = Arc::new(Mutex::new(Vec::<u64>::new()));
-        let mut token = 0i64;
-        // SAFETY: the handlers are owned by the webview and run on the pumped
-        // message loop.
+        // SAFETY: the handler is invoked on this thread's message loop.
         unsafe {
-            let starting = Arc::clone(&blocked);
-            webview
-                .add_NavigationStarting(
-                    &NavigationStartingEventHandler::create(Box::new(move |_, args| {
-                        if let Some(args) = args
-                            && !navigation_allowed(&args)?
-                        {
-                            let mut id = 0u64;
-                            args.NavigationId(&mut id)?;
-                            if let Ok(mut blocked) = starting.lock() {
-                                blocked.push(id);
-                            }
-                        }
+            webview.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(DOCUMENT_SCRIPT),
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                    move |result, _id| {
+                        let _ = tx.send(result.map_err(|err| err.to_string()));
                         Ok(())
-                    })),
-                    &mut token,
-                )
-                .map_err(|err| render_failed(format!("cannot watch WebView2 navigation: {err}")))?;
-            webview
-                .add_NavigationCompleted(
-                    &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                        let output = match args {
-                            Some(args) => {
-                                let mut id = 0u64;
-                                args.NavigationId(&mut id)?;
-                                if blocked.lock().is_ok_and(|blocked| blocked.contains(&id)) {
-                                    return Ok(());
-                                }
-                                let mut success = BOOL::default();
-                                match args.IsSuccess(&mut success) {
-                                    Ok(()) if success.as_bool() => Ok(()),
-                                    Ok(()) => {
-                                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
-                                        args.WebErrorStatus(&mut status)?;
-                                        Err(format!(
-                                            "the document failed to load (WebView2 error status {})",
-                                            status.0
-                                        ))
-                                    }
-                                    Err(err) => Err(err.to_string()),
-                                }
-                            }
-                            None => Err("WebView2 returned no navigation result".to_owned()),
-                        };
-                        let _ = tx.send(output);
-                        Ok(())
-                    })),
-                    &mut token,
-                )
-                .map_err(|err| render_failed(format!("cannot watch WebView2 navigation: {err}")))?;
-            webview
-                .NavigateToString(&HSTRING::from(html))
-                .map_err(|err| render_failed(format!("cannot load the HTML: {err}")))?;
+                    },
+                )),
+            )
         }
-        wait(&rx, deadline, "HTML load")
+        .map_err(|err| render_failed(format!("cannot prepare the document: {err}")))?;
+        wait(&rx, deadline, "document setup")?;
+
+        // SAFETY: the webview is valid and on this thread.
+        unsafe { webview.NavigateToString(&HSTRING::from(html)) }
+            .map_err(|err| render_failed(format!("cannot load the HTML: {err}")))?;
+
+        loop {
+            let (tx, rx) = mpsc::channel::<Result<String, String>>();
+            // SAFETY: the handler is invoked on this thread's message loop.
+            unsafe {
+                webview.ExecuteScript(
+                    &HSTRING::from(READY_PROBE),
+                    &ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
+                        let _ = tx.send(result.map(|()| json).map_err(|err| err.to_string()));
+                        Ok(())
+                    })),
+                )
+            }
+            .map_err(|err| render_failed(format!("cannot check the HTML load: {err}")))?;
+            // The probe's result is JSON: a quoted string.
+            if wait(&rx, deadline, "HTML load")? == "\"ready\"" {
+                return Ok(());
+            }
+            let pause = Instant::now() + Duration::from_millis(25);
+            while Instant::now() < pause.min(deadline) {
+                pump_messages();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if Instant::now() >= deadline {
+                return Err(render_failed("HTML load timed out"));
+            }
+        }
     }
 
     fn wait<T>(
