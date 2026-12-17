@@ -71,7 +71,80 @@ pub struct PrinterProfile {
     /// command language); `media_required` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Media>,
+    /// Per-printer correction applied to every job. Identity when absent.
+    #[serde(default, skip_serializing_if = "Calibration::is_identity")]
+    pub calibration: Calibration,
 }
+
+/// Corrects where and how a printer puts content on the media, so web pages
+/// never compensate for one printer. Validated when a profile is saved
+/// (`invalid_printer_config`): offsets -20..=20 mm, scales 90..=110 %,
+/// darkness 0..=15, speed 1..=14.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Calibration {
+    /// Positive moves content right.
+    #[serde(default)]
+    pub offset_x_mm: f32,
+    /// Positive moves content down (away from the leading edge).
+    #[serde(default)]
+    pub offset_y_mm: f32,
+    /// Horizontal stretch, percent. Rasterized and PDF output only.
+    #[serde(default = "hundred")]
+    pub scale_x_percent: f32,
+    /// Vertical stretch, percent (feed accuracy). Rasterized and PDF output only.
+    #[serde(default = "hundred")]
+    pub scale_y_percent: f32,
+    /// Print upside down.
+    #[serde(default)]
+    pub rotate180: bool,
+    /// Print darkness 0..=15, command-language printers only. `None`: the
+    /// printer's own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub darkness: Option<u8>,
+    /// Print speed in inches per second 1..=14, command-language printers
+    /// only; clamped to what the language accepts. `None`: the printer's own
+    /// setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u8>,
+}
+
+fn hundred() -> f32 {
+    100.0
+}
+
+impl Default for Calibration {
+    fn default() -> Self {
+        Self {
+            offset_x_mm: 0.0,
+            offset_y_mm: 0.0,
+            scale_x_percent: 100.0,
+            scale_y_percent: 100.0,
+            rotate180: false,
+            darkness: None,
+            speed: None,
+        }
+    }
+}
+
+impl Calibration {
+    pub fn is_identity(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether positions or sizes change (darkness and speed do not move
+    /// content).
+    pub fn moves_content(&self) -> bool {
+        self.offset_x_mm != 0.0
+            || self.offset_y_mm != 0.0
+            || self.scale_x_percent != 100.0
+            || self.scale_y_percent != 100.0
+            || self.rotate180
+    }
+}
+
+// Values are validated finite when a profile is saved, so equality is total.
+impl Eq for Calibration {}
 
 /// Label or receipt stock loaded in a direct-printing printer.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -100,6 +173,7 @@ impl Default for PrinterProfile {
             dpi: 203,
             encoding: "gbk".to_owned(),
             media: None,
+            calibration: Calibration::default(),
         }
     }
 }
@@ -230,6 +304,32 @@ pub struct PrintOptions {
     /// printer or its driver handles grays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub halftone: Option<Halftone>,
+    /// HTML only: snippet drawn in the top margin of every page. `{{page}}`
+    /// and `{{pages}}` become the page number and count. At most 64 KiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// HTML only: like `header`, in the bottom margin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<String>,
+    /// HTML only: page margins the body is laid out inside. Default 0 on
+    /// every side, except 15 mm at the top with a header and at the bottom
+    /// with a footer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margins_mm: Option<Margins>,
+}
+
+/// Page margins in millimetres, each 0..=100.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Margins {
+    #[serde(default)]
+    pub top: f32,
+    #[serde(default)]
+    pub right: f32,
+    #[serde(default)]
+    pub bottom: f32,
+    #[serde(default)]
+    pub left: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

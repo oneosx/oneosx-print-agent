@@ -238,6 +238,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "图片",
   "contentType.html": "网页",
+  "contentType.template": "模板",
 
   originsTitle: "已授权网站",
   originsEmpty: "暂无授权网站",

@@ -248,6 +248,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "Изображение",
   "contentType.html": "HTML",
+  "contentType.template": "Шаблон",
 
   originsTitle: "Разрешённые сайты",
   originsEmpty: "Нет разрешённых сайтов",

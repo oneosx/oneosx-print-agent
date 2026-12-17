@@ -247,6 +247,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "이미지",
   "contentType.html": "웹페이지",
+  "contentType.template": "템플릿",
 
   originsTitle: "허용된 사이트",
   originsEmpty: "허용된 사이트 없음",

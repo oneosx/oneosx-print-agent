@@ -231,6 +231,7 @@ mod tests {
             dpi: 203,
             encoding: encoding.to_owned(),
             media: None,
+            calibration: Default::default(),
         }
     }
 

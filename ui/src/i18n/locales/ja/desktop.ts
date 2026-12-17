@@ -247,6 +247,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "画像",
   "contentType.html": "Web ページ",
+  "contentType.template": "テンプレート",
 
   originsTitle: "許可済みサイト",
   originsEmpty: "許可済みサイトはありません",

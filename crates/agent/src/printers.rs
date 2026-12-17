@@ -429,6 +429,7 @@ fn ipp_default_profile(info: &IppPrinterInfo) -> PrinterProfile {
             .unwrap_or(DEFAULT_IPP_DPI),
         encoding: "utf-8".to_owned(),
         media: None,
+        calibration: Default::default(),
     }
 }
 
@@ -1240,6 +1241,7 @@ mod tests {
             dpi: 203,
             encoding: " GBK ".to_owned(),
             media: None,
+            calibration: Default::default(),
         })
         .unwrap();
         assert_eq!(profile.encoding, "gbk");
@@ -1254,6 +1256,7 @@ mod tests {
                 dpi,
                 encoding: encoding.to_owned(),
                 media: None,
+                calibration: Default::default(),
             };
             assert!(normalize_profile(profile).is_err(), "{dpi} {encoding}");
         }

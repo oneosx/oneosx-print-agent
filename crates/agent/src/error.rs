@@ -73,6 +73,20 @@ pub enum ErrorCode {
     /// HTML jobs cannot be rendered here (headless server without
     /// Chromium, Chrome or Edge).
     HtmlUnavailable,
+    /// A print template is malformed or exceeds a limit (the message names
+    /// the element and field).
+    InvalidTemplate,
+    /// The content type has no page image (raw, text, native label).
+    PreviewUnavailable,
+    /// The job's thumbnail or printer output is not kept (too large, too old,
+    /// or the content has none).
+    OutputUnavailable,
+    /// No designer window here (headless server).
+    DesignUnavailable,
+    /// The user closed the designer without saving.
+    DesignCanceled,
+    /// Another design session is open.
+    DesignBusy,
 
     // Transport
     ConnectFailed,
@@ -114,6 +128,8 @@ impl ErrorCode {
             | C::UnsupportedOption
             | C::DocumentsNotSupported
             | C::MediaRequired
+            | C::InvalidTemplate
+            | C::PreviewUnavailable
             | C::InvalidFrame => StatusCode::BAD_REQUEST,
             C::Unauthorized | C::AdminAuthFailed => StatusCode::UNAUTHORIZED,
             C::OriginNotAuthorized
@@ -123,11 +139,16 @@ impl ErrorCode {
             | C::SetupCodeInvalid
             | C::LanDisabled
             | C::SystemPrinterReadOnly => StatusCode::FORBIDDEN,
-            C::NotFound | C::PrinterNotFound | C::JobNotFound => StatusCode::NOT_FOUND,
-            C::AuthorizationTimeout | C::WaitTimeout => StatusCode::REQUEST_TIMEOUT,
-            C::JobNotCancelable | C::JobCanceled | C::ClientDisconnected | C::JobDeleted => {
-                StatusCode::CONFLICT
+            C::NotFound | C::PrinterNotFound | C::JobNotFound | C::OutputUnavailable => {
+                StatusCode::NOT_FOUND
             }
+            C::AuthorizationTimeout | C::WaitTimeout => StatusCode::REQUEST_TIMEOUT,
+            C::JobNotCancelable
+            | C::JobCanceled
+            | C::ClientDisconnected
+            | C::JobDeleted
+            | C::DesignCanceled
+            | C::DesignBusy => StatusCode::CONFLICT,
             C::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             C::QueueFull | C::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             C::PrinterOffline
@@ -140,7 +161,8 @@ impl ErrorCode {
             | C::IppRejected
             | C::TlsPinMismatch
             | C::BluetoothUnavailable
-            | C::HtmlUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | C::HtmlUnavailable
+            | C::DesignUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             C::Internal | C::PortsExhausted | C::ListenFailed | C::RenderFailed => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }

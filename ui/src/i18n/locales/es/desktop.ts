@@ -247,6 +247,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "Imagen",
   "contentType.html": "HTML",
+  "contentType.template": "Plantilla",
 
   originsTitle: "Sitios web aprobados",
   originsEmpty: "No hay sitios web aprobados",

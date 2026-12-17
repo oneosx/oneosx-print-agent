@@ -181,6 +181,7 @@ mod tests {
             dpi: 203,
             encoding: "gbk".to_owned(),
             media: None,
+            calibration: Default::default(),
         }
     }
 

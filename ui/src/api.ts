@@ -66,6 +66,12 @@ export type AgentErrorCode =
   | "invalid_frame"
   | "job_deleted"
   | "html_unavailable"
+  | "invalid_template"
+  | "preview_unavailable"
+  | "output_unavailable"
+  | "design_unavailable"
+  | "design_canceled"
+  | "design_busy"
   | "admin_auth_failed"
   | "rate_limited"
   | "setup_code_invalid";
@@ -187,6 +193,25 @@ export interface PrinterProfile {
   encoding: string;
   /** Loaded label or receipt stock; needed to print documents on RAW printers. */
   media?: Media;
+  /** Omitted when it changes nothing. */
+  calibration?: Calibration;
+}
+
+/** Mirrors `Calibration` in `crates/agent/src/model.rs`. Omitted fields keep their default. */
+export interface Calibration {
+  /** -20..=20 mm, positive moves content right. Default 0. */
+  offsetXMm?: number;
+  /** -20..=20 mm, positive moves content down. Default 0. */
+  offsetYMm?: number;
+  /** 90..=110 %, rasterized and PDF output only. Default 100. */
+  scaleXPercent?: number;
+  /** 90..=110 %, rasterized and PDF output only. Default 100. */
+  scaleYPercent?: number;
+  rotate180?: boolean;
+  /** 0..=15, command-language printers only. Absent: the printer's setting. */
+  darkness?: number;
+  /** 1..=14 inches per second, command-language printers only. Absent: the printer's setting. */
+  speed?: number;
 }
 
 /** Mirrors `Media` in `crates/agent/src/model.rs`. */
@@ -269,6 +294,20 @@ export interface PrintOptions {
   tray?: string;
   /** 1-bit conversion for RAW printers; default `threshold`. */
   halftone?: Halftone;
+  /** HTML only: drawn in the top margin of every page; `{{page}}`, `{{pages}}` are replaced. */
+  header?: string;
+  /** HTML only: drawn in the bottom margin of every page. */
+  footer?: string;
+  /** HTML only. Default 0, but 15 mm at the top with a header and at the bottom with a footer. */
+  marginsMm?: Margins;
+}
+
+/** Mirrors `Margins` in `crates/agent/src/model.rs`; each 0..=100 mm. */
+export interface Margins {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
 }
 
 /** Mirrors `PrinterState` in `crates/agent/src/model.rs`. */
@@ -395,7 +434,7 @@ export type JobState =
   | "expired";
 
 /** Mirrors `ContentType` in `crates/agent` (`JobRecord::content_type`). */
-export type ContentType = "raw" | "text" | "label" | "pdf" | "image" | "html";
+export type ContentType = "raw" | "text" | "label" | "pdf" | "image" | "html" | "template";
 
 /** Mirrors `Source` in `crates/agent` (internally tagged `kind`). */
 export type Source =
@@ -422,11 +461,284 @@ export interface JobRecord {
   tracking: boolean;
   /** Live spooler state while tracked. */
   spooler?: SpoolerJobStatus;
+  /** A page-1 thumbnail is kept (`jobThumbnail`). */
+  thumbnail?: boolean;
+  /** What was sent to the printer is kept (`jobOutput`). */
+  output?: JobOutputInfo;
   source: Source;
   /** RFC 3339 UTC timestamp. */
   createdAt: string;
   /** RFC 3339 UTC timestamp. */
   updatedAt: string;
+}
+
+/** Mirrors `OutputInfo` in `crates/agent`. */
+export interface JobOutputInfo {
+  /** Command-language bytes, a PDF, or an image as sent. */
+  kind: "commands" | "pdf" | "image";
+  /** Bytes. */
+  size: number;
+}
+
+/** Mirrors the `job_output` command result. */
+export interface JobOutput extends JobOutputInfo {
+  /** `commands` only: the first 64 KiB as text, bytes outside printable ASCII/UTF-8 as `\xNN`. */
+  text?: string;
+  /** `text` stops before the end of the output. */
+  truncated: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Templates (mirrors `crates/agent/src/template`; spec: docs/templates.md)
+
+export type FontFamily = "sans" | "serif" | "mono";
+
+export type BarcodeSymbology =
+  | "code128"
+  | "code39"
+  | "code93"
+  | "codabar"
+  | "ean13"
+  | "ean8"
+  | "upca"
+  | "upce"
+  | "itf"
+  | "itf14"
+  | "qrcode"
+  | "datamatrix"
+  | "pdf417";
+
+export type Rotation = 0 | 90 | 180 | 270;
+
+export type LineStyle = "solid" | "dashed" | "dotted";
+
+export interface TemplatePage {
+  /** 10..=1000 mm. */
+  widthMm: number;
+  /** 10..=2000 mm; `null`: continuous roll, the page is as long as its content. */
+  heightMm: number | null;
+  /** Underlay for pre-printed forms (套打). */
+  background?: TemplateBackground;
+}
+
+export interface TemplateBackground {
+  /** `data:image/png;base64,…` or `data:image/jpeg;base64,…`, at most 10 MB. Stretched over the page. */
+  image: string;
+  /** Designer display only, 0..=1, default 0.5. */
+  opacity?: number;
+  /** Also print it (preview always shows it). Default false. */
+  print?: boolean;
+}
+
+export interface ElementBase {
+  /** Unique in the template, 1..=64 chars. */
+  id: string;
+  /** Designer layer name. */
+  name?: string;
+  /** Box top-left, -1000..=2000 mm. */
+  xMm: number;
+  yMm: number;
+  /** Box size, 0.1..=2000 mm. */
+  widthMm: number;
+  heightMm: number;
+  /** Clockwise around the box centre. Default 0. */
+  rotation?: Rotation;
+  /** Designer only: cannot be selected on the canvas. */
+  locked?: boolean;
+  /** Never printed. */
+  hidden?: boolean;
+  /** Data path; printed only when its value is truthy (non-empty string or array, true, non-zero number). */
+  visibleIf?: string;
+}
+
+export interface TextElement extends ElementBase {
+  type: "text";
+  /** `{{path}}` placeholders are replaced with data. */
+  text: string;
+  fontFamily?: FontFamily;
+  /** 4..=200, default 10. */
+  fontSizePt?: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  /** Default left. */
+  align?: "left" | "center" | "right" | "justify";
+  /** Default top. */
+  verticalAlign?: "top" | "middle" | "bottom";
+  /** 0.8..=3, default 1.2. */
+  lineHeight?: number;
+  /** -2..=10, default 0. */
+  letterSpacingMm?: number;
+  /** Default true; false keeps each line on one row. */
+  wrap?: boolean;
+  /** Overflow: clip (default), shrink the font down to 4 pt, or grow the box downwards and push elements below. */
+  fit?: "clip" | "shrink" | "grow";
+  /** `#rrggbb`, default `#000000`. */
+  color?: string;
+  /** `#rrggbb`; default none. */
+  background?: string;
+}
+
+export interface BarcodeElement extends ElementBase {
+  type: "barcode";
+  symbology: BarcodeSymbology;
+  /** Placeholders allowed. */
+  value: string;
+  /** 1D only: human-readable text under the bars. Default true. */
+  showText?: boolean;
+  /** 4..=72, default 8. */
+  textSizePt?: number;
+  /** qrcode only, default M. */
+  errorCorrection?: "L" | "M" | "Q" | "H";
+}
+
+export interface LineElement extends ElementBase {
+  type: "line";
+  /** Along the box's centre line; default horizontal. */
+  direction?: "horizontal" | "vertical";
+  /** 0.05..=10, default 0.3. */
+  thicknessMm?: number;
+  style?: LineStyle;
+  color?: string;
+}
+
+export interface RectElement extends ElementBase {
+  type: "rect";
+  /** 0..=10, default 0.3; 0 draws no border. */
+  borderMm?: number;
+  style?: LineStyle;
+  /** Border colour, default `#000000`. */
+  color?: string;
+  /** Fill colour; default none. */
+  fill?: string;
+  /** 0..=100, default 0. */
+  radiusMm?: number;
+}
+
+export interface ImageElement extends ElementBase {
+  type: "image";
+  /** PNG/JPEG data URL, or a `{{path}}` placeholder that resolves to one. */
+  src: string;
+  /** Default contain. */
+  fit?: "contain" | "cover" | "fill";
+}
+
+export interface TableColumn {
+  /** Header text; placeholders resolve against the root data. */
+  header: string;
+  /** Cell text; placeholders resolve against the row, plus `{{$index}}` (1-based) and `{{$root.path}}`. */
+  value: string;
+  /** 1..=1000 mm. */
+  widthMm: number;
+  /** Default left. */
+  align?: "left" | "center" | "right";
+}
+
+export interface TableElement extends ElementBase {
+  type: "table";
+  /** Data path of the row array. */
+  rows: string;
+  /** 1..=20 columns. */
+  columns: TableColumn[];
+  /** Default true. */
+  showHeader?: boolean;
+  /** Default true. */
+  headerBold?: boolean;
+  fontFamily?: FontFamily;
+  /** 4..=72, default 9. */
+  fontSizePt?: number;
+  /** Default rows: a line under the header and every row. */
+  borders?: "none" | "rows" | "all";
+  /** Minimum row height, 2..=100 mm, default 0 (text height). */
+  rowHeightMm?: number;
+}
+
+export type TemplateElement =
+  | TextElement
+  | BarcodeElement
+  | LineElement
+  | RectElement
+  | ImageElement
+  | TableElement;
+
+export type ElementType = TemplateElement["type"];
+
+export interface PrintTemplate {
+  version: 1;
+  /** At most 100 chars. */
+  name?: string;
+  page: TemplatePage;
+  /** At most 500, painted in order (later on top). */
+  elements: TemplateElement[];
+}
+
+/** Mirrors `JobContent` in `crates/agent/src/job.rs` (tagged `type`). */
+export type JobContent =
+  | { type: "raw"; data: string }
+  | { type: "text"; text: string; encoding?: string }
+  | { type: "pdf"; data: string }
+  | { type: "image"; data: string }
+  | { type: "html"; html: string }
+  | {
+      type: "template";
+      template: PrintTemplate;
+      /** One record per page (label); at most 1000. Absent: one page with no data. */
+      data?: unknown;
+    };
+
+/** Mirrors `JobRequest` in `crates/agent/src/job.rs`. */
+export interface JobRequest {
+  /** Default printer when absent. */
+  printer?: string;
+  content: JobContent;
+  copies?: number;
+  documentName?: string;
+  options?: PrintOptions;
+}
+
+/** Mirrors `PreviewPage` in `crates/agent`. */
+export interface PreviewPage {
+  widthPx: number;
+  heightPx: number;
+  widthMm: number;
+  heightMm: number;
+  /** Base64 PNG. */
+  png: string;
+}
+
+/** Mirrors `Preview` in `crates/agent`. */
+export interface PreviewResult {
+  pages: PreviewPage[];
+  /** Pages the job would print per copy (may exceed `pages`). */
+  totalPages: number;
+  /** Resolution of the images. */
+  dpi: number;
+  /** The images are exactly the 1-bit pages a command-language printer receives. */
+  exact: boolean;
+}
+
+/** Argument of `render_barcode`: one barcode element's look. */
+export interface BarcodeRequest {
+  symbology: BarcodeSymbology;
+  value: string;
+  widthMm: number;
+  heightMm: number;
+  showText?: boolean;
+  textSizePt?: number;
+  errorCorrection?: "L" | "M" | "Q" | "H";
+}
+
+/** Mirrors `DesignRequest` in `crates/agent/src/design.rs`. */
+export interface DesignRequest {
+  id: string;
+  /** The web page that asked (`scheme://host[:port]`). */
+  origin: string;
+  title?: string;
+  /** Template to edit; absent: start a new one. */
+  template?: PrintTemplate;
+  /** Sample data for the canvas and preview. */
+  data?: unknown;
+  requestedAt: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +878,9 @@ export type AgentEvent =
   | { type: "origins"; origins: ApprovedOrigin[] }
   | { type: "settings"; settings: AgentSettings }
   | { type: "bluetooth"; bluetooth: BluetoothStatus }
-  | { type: "update"; update: UpdateStatus };
+  | { type: "update"; update: UpdateStatus }
+  | { type: "designRequested"; request: DesignRequest }
+  | { type: "designEnded"; id: string };
 
 // ---------------------------------------------------------------------------
 // Commands
@@ -631,6 +945,85 @@ export function testPrint(id: string): Promise<JobRecord> {
 
 export function listJobs(): Promise<JobRecord[]> {
   return call("list_jobs");
+}
+
+/** Queues a job from this window (source `local`). */
+export function submitJob(request: JobRequest): Promise<JobRecord> {
+  return call("submit_job", { request });
+}
+
+/**
+ * Page images of `request` without printing it (pdf, image, html, template).
+ * `maxPages` 1..=50, default 10. Errors: `preview_unavailable` for raw, text
+ * and label content, plus the job's own validation errors.
+ */
+export function previewJob(request: JobRequest, maxPages?: number): Promise<PreviewResult> {
+  return call("preview_job", maxPages === undefined ? { request } : { request, maxPages });
+}
+
+/** `data:image/png;base64,…` of page 1. Errors: `output_unavailable`. */
+export function jobThumbnail(id: string): Promise<string> {
+  return call("job_thumbnail", { id });
+}
+
+/** What was sent to the printer. Errors: `output_unavailable`. */
+export function jobOutput(id: string): Promise<JobOutput> {
+  return call("job_output", { id });
+}
+
+/** Saves the job output to a file the user picks. `false` when the dialog was canceled. */
+export async function saveJobOutput(id: string): Promise<boolean> {
+  if (serverMode) {
+    download(`${ADMIN_API}jobs/${encodeURIComponent(id)}/output`);
+    return true;
+  }
+  return call("save_job_output", { id });
+}
+
+/** Saves text to a file the user picks. `false` when the dialog was canceled. */
+export async function saveTextFile(name: string, contents: string, mime = "application/json"): Promise<boolean> {
+  if (serverMode) {
+    const url = URL.createObjectURL(new Blob([contents], { type: mime }));
+    try {
+      download(url, name);
+    } finally {
+      setTimeout(() => {
+        URL.revokeObjectURL(url);
+      }, 60_000);
+    }
+    return true;
+  }
+  return call("save_text_file", { name, contents });
+}
+
+function download(href: string, name?: string): void {
+  const anchor = document.createElement("a");
+  anchor.href = href;
+  if (name !== undefined) anchor.download = name;
+  else anchor.download = "";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+}
+
+/** Standalone SVG of one barcode, as templates print it. Errors: `invalid_barcode`. */
+export function renderBarcode(barcode: BarcodeRequest): Promise<string> {
+  return call("render_barcode", { barcode });
+}
+
+/** Queues a ruler and crosshair page for measuring calibration offsets. */
+export function printCalibrationPage(id: string): Promise<JobRecord> {
+  return call("print_calibration_page", { id });
+}
+
+/** The open design request from a web page, if any. */
+export function getDesignRequest(): Promise<DesignRequest | null> {
+  return call("get_design_request");
+}
+
+/** Answers a design request: the saved template, or `null` to cancel. */
+export async function finishDesign(id: string, template: PrintTemplate | null): Promise<void> {
+  await call<null>("finish_design", { id, template });
 }
 
 export function cancelJob(id: string): Promise<JobRecord> {

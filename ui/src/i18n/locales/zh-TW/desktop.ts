@@ -240,6 +240,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "圖片",
   "contentType.html": "網頁",
+  "contentType.template": "範本",
 
   originsTitle: "已授權網站",
   originsEmpty: "尚無授權網站",

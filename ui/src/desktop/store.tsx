@@ -294,6 +294,10 @@ function reduceEvent(state: State, event: AgentEvent): State {
       return { ...state, bluetooth: event.bluetooth };
     case "update":
       return { ...state, update: event.update };
+    // The designer page follows these itself (`getDesignRequest`).
+    case "designRequested":
+    case "designEnded":
+      return state;
   }
 }
 

@@ -583,6 +583,7 @@ fn profile(language: CommandLanguage, media: Option<Media>) -> PrinterProfile {
         dpi: 100,
         encoding: "gbk".to_owned(),
         media,
+        calibration: Default::default(),
     }
 }
 

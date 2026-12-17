@@ -248,6 +248,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "Bild",
   "contentType.html": "HTML",
+  "contentType.template": "Vorlage",
 
   originsTitle: "Freigegebene Websites",
   originsEmpty: "Keine freigegebenen Websites",

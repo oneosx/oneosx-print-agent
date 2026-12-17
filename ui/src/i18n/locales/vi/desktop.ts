@@ -247,6 +247,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "Hình ảnh",
   "contentType.html": "HTML",
+  "contentType.template": "Mẫu in",
 
   originsTitle: "Trang web đã cho phép",
   originsEmpty: "Chưa có trang web nào",

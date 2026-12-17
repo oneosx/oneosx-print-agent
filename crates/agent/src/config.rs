@@ -343,6 +343,7 @@ mod tests {
                 dpi: 300,
                 encoding: "utf-8".to_owned(),
                 media: None,
+                calibration: Default::default(),
             },
         });
         config.profiles.insert(
@@ -352,6 +353,7 @@ mod tests {
                 dpi: 300,
                 encoding: "utf-8".to_owned(),
                 media: None,
+                calibration: Default::default(),
             },
         );
         config.hidden_printers.insert("sys-0123456789ab".to_owned());

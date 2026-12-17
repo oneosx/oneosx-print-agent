@@ -247,6 +247,7 @@ const messages = {
   "contentType.pdf": "PDF",
   "contentType.image": "Gambar",
   "contentType.html": "HTML",
+  "contentType.template": "Templat",
 
   originsTitle: "Situs yang diizinkan",
   originsEmpty: "Belum ada situs yang diizinkan",

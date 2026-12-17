@@ -57,6 +57,13 @@ export const ERROR_CODES = [
   "documents_not_supported",
   "render_failed",
   "html_unavailable",
+  "invalid_template",
+  "preview_unavailable",
+  "output_unavailable",
+  // Designer
+  "design_unavailable",
+  "design_canceled",
+  "design_busy",
   // Transport
   "connect_failed",
   "connect_timeout",
