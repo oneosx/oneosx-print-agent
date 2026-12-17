@@ -74,9 +74,9 @@ mod windows {
     #![allow(unsafe_code)]
 
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use oneosx_print_agent::error::AgentError;
@@ -101,8 +101,17 @@ mod windows {
 
     use super::{render_failed, valid_page};
 
-    /// No navigation id recorded yet.
-    const NO_NAVIGATION: u64 = u64::MAX;
+    /// Only the document itself (NavigateToString: `about:blank` or no URI)
+    /// may load; links, meta refreshes and script redirects are refused.
+    fn navigation_allowed(
+        args: &ICoreWebView2NavigationStartingEventArgs,
+    ) -> windows::core::Result<bool> {
+        let mut uri = PWSTR::null();
+        // SAFETY: `uri` receives a CoTaskMem string that `take_pwstr` frees.
+        unsafe { args.Uri(&mut uri)? };
+        let uri = take_pwstr(uri).to_ascii_lowercase();
+        Ok(uri.is_empty() || uri.starts_with("about:"))
+    }
 
     /// WebView2 user data and PDF output of one render live in one temp
     /// directory that is removed when the render finishes.
@@ -481,12 +490,7 @@ mod windows {
                         let Some(args) = args else {
                             return Ok(());
                         };
-                        let mut uri = PWSTR::null();
-                        args.Uri(&mut uri)?;
-                        let uri = take_pwstr(uri);
-                        let uri = uri.to_ascii_lowercase();
-                        let allowed = uri.is_empty() || uri.starts_with("about:");
-                        if !allowed {
+                        if !navigation_allowed(&args)? {
                             args.SetCancel(true)?;
                         }
                         Ok(())
@@ -551,27 +555,26 @@ mod windows {
         deadline: Instant,
     ) -> Result<(), AgentError> {
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
-        // Only the document's own navigation (the first one started after
-        // NavigateToString) decides the result: a redirect the document
-        // attempts is cancelled and completes as failed, which is fine.
-        let document_navigation = Arc::new(AtomicU64::new(NO_NAVIGATION));
+        // Navigations the document attempts (redirects, refreshes) are
+        // cancelled and then complete as failed; they must not decide the
+        // result. Only the document's own load does.
+        let blocked = Arc::new(Mutex::new(Vec::<u64>::new()));
         let mut token = 0i64;
         // SAFETY: the handlers are owned by the webview and run on the pumped
         // message loop.
         unsafe {
-            let started = Arc::clone(&document_navigation);
+            let starting = Arc::clone(&blocked);
             webview
                 .add_NavigationStarting(
                     &NavigationStartingEventHandler::create(Box::new(move |_, args| {
-                        if let Some(args) = args {
+                        if let Some(args) = args
+                            && !navigation_allowed(&args)?
+                        {
                             let mut id = 0u64;
                             args.NavigationId(&mut id)?;
-                            let _ = started.compare_exchange(
-                                NO_NAVIGATION,
-                                id,
-                                Ordering::SeqCst,
-                                Ordering::SeqCst,
-                            );
+                            if let Ok(mut blocked) = starting.lock() {
+                                blocked.push(id);
+                            }
                         }
                         Ok(())
                     })),
@@ -585,13 +588,20 @@ mod windows {
                             Some(args) => {
                                 let mut id = 0u64;
                                 args.NavigationId(&mut id)?;
-                                if id != document_navigation.load(Ordering::SeqCst) {
+                                if blocked.lock().is_ok_and(|blocked| blocked.contains(&id)) {
                                     return Ok(());
                                 }
                                 let mut success = BOOL::default();
                                 match args.IsSuccess(&mut success) {
                                     Ok(()) if success.as_bool() => Ok(()),
-                                    Ok(()) => Err("the document failed to load".to_owned()),
+                                    Ok(()) => {
+                                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                                        args.WebErrorStatus(&mut status)?;
+                                        Err(format!(
+                                            "the document failed to load (WebView2 error status {})",
+                                            status.0
+                                        ))
+                                    }
                                     Err(err) => Err(err.to_string()),
                                 }
                             }
