@@ -97,14 +97,22 @@ export function SettingsPage() {
           )}
         </Card>
 
-        {/* Desktop only: the server has no autostart. */}
-        {!serverMode && state.autostart !== null && (
-          <Card>
+        {/* The app itself. The server has no autostart. */}
+        {state.settings && (
+          <Card className="divide-y divide-line">
+            {!serverMode && state.autostart !== null && (
+              <ToggleRow
+                title={t("autostartTitle")}
+                description={t("autostartDescription")}
+                checked={state.autostart}
+                update={(autostart) => ({ autostart })}
+              />
+            )}
             <ToggleRow
-              title={t("autostartTitle")}
-              description={t("autostartDescription")}
-              checked={state.autostart}
-              update={(autostart) => ({ autostart })}
+              title={t("updateCheckTitle")}
+              description={t("updateCheckDescription")}
+              checked={state.settings.updateCheck}
+              update={(updateCheck) => ({ updateCheck })}
             />
           </Card>
         )}

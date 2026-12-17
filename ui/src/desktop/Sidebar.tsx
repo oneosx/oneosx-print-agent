@@ -153,6 +153,7 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (page: P
   }, [toggle]);
 
   const pending = state.requests.length;
+  const updateAvailable = state.update?.state === "available";
   const nextTheme =
     THEME_PREFERENCES[(THEME_PREFERENCES.indexOf(theme) + 1) % THEME_PREFERENCES.length] ?? "system";
   const ThemeIcon = THEME_ICONS[theme];
@@ -260,6 +261,17 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (page: P
                           aria-hidden
                           className="absolute top-1.5 left-[34px] size-2 rounded-full bg-warning-solid ring-2 ring-sidebar"
                         />
+                      )}
+                      {target === "about" && updateAvailable && (
+                        <>
+                          <span
+                            aria-hidden
+                            className={`rounded-full bg-accent ring-2 ring-sidebar ${
+                              expanded ? "mr-1 size-1.5" : "absolute top-1.5 left-[34px] size-2"
+                            }`}
+                          />
+                          <span className="sr-only">{t("updateBadge")}</span>
+                        </>
                       )}
                       {!expanded && <RailTooltip>{text}</RailTooltip>}
                     </button>

@@ -104,6 +104,8 @@ const messages = {
   faqPortQ: "포트가 사용 중임",
   faqPortA:
     "에이전트는 19100–19109 중 비어 있는 포트를 자동으로 쓰고, 웹페이지도 자동으로 찾습니다. 모두 사용 중이면 해당 포트를 쓰는 프로그램을 닫고 에이전트를 다시 시작하세요.",
+  faqRemovedQ: "삭제한 프린터로 계속 인쇄되나요?",
+  faqRemovedA: "아니요. 새 작업은 거부되고 대기 중인 작업도 보내지 않습니다. 단, 이미 시스템 인쇄 대기열에 넘어간 작업은 예외입니다. 시스템 프린터는 에이전트에서만 숨겨지며, '프린터' 하단의 '숨긴 프린터'에서 복원할 수 있습니다.",
 
   addPrinter: "프린터 추가",
   printersEmpty: "프린터 없음",
@@ -311,6 +313,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count}대 연결됨",
   autostartTitle: "자동 시작",
   autostartDescription: "로그인 후 백그라운드에서 실행됩니다.",
+  updateCheckTitle: "업데이트 자동 확인",
+  updateCheckDescription: "하루에 한 번 확인하고 새 버전이 있으면 '정보'에서 알려 줍니다. 자동으로 설치하지 않습니다.",
+  updateCheck: "업데이트 확인",
+  updateChecking: "확인 중…",
+  updateLatest: "최신 버전입니다",
+  updateFailed: "확인 실패, 다시 시도",
+  updateAvailable: "새 버전 {version}",
+  updateBadge: "새 버전이 있습니다",
   dataDirTitle: "데이터 폴더",
   portableBadge: "포터블",
   portableHint: "데이터는 프로그램 옆 data 폴더에 저장됩니다.",

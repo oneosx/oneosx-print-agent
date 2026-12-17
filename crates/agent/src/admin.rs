@@ -13,7 +13,7 @@ use crate::error::{AgentError, ErrorCode};
 use crate::job::{JobContent, JobRecord, JobRequest, Source};
 use crate::model::{Barcode, BarcodeKind, Capabilities, CommandLanguage, LabelTemplate};
 use crate::printers::{NewNetworkPrinter, Printer, PrinterUpdate};
-use crate::{Agent, ServiceStatus};
+use crate::{Agent, ServiceStatus, UpdateStatus};
 
 type Result<T, E = AgentError> = std::result::Result<T, E>;
 
@@ -26,6 +26,8 @@ pub struct Overview {
     pub bluetooth: BluetoothStatus,
     pub data_dir: String,
     pub portable: bool,
+    /// Outcome of the last update check; later ones come as `update` events.
+    pub update: UpdateStatus,
 }
 
 pub fn overview(agent: &Agent) -> Overview {
@@ -33,6 +35,7 @@ pub fn overview(agent: &Agent) -> Overview {
         version: crate::VERSION,
         service: agent.service(),
         bluetooth: agent.bluetooth(),
+        update: agent.update(),
         data_dir: agent.data_dir().display().to_string(),
         portable: agent.portable(),
     }

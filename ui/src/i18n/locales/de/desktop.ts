@@ -105,6 +105,8 @@ const messages = {
   faqPortQ: "Port belegt",
   faqPortA:
     "Der Druckassistent nutzt einen freien Port zwischen 19100 und 19109; Webseiten finden ihn automatisch. Sind alle belegt, das belegende Programm beenden und den Druckassistenten neu starten.",
+  faqRemovedQ: "Druckt ein entfernter Drucker noch?",
+  faqRemovedA: "Nein. Neue Aufträge werden abgelehnt und wartende nicht mehr gesendet, außer solche, die schon in der Druckwarteschlange des Systems sind. Systemdrucker werden im Agenten nur ausgeblendet; unter „Ausgeblendet“ unten bei „Drucker“ lassen sie sich wiederherstellen.",
 
   addPrinter: "Drucker hinzufügen",
   printersEmpty: "Keine Drucker",
@@ -312,6 +314,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count} verbunden",
   autostartTitle: "Mit System starten",
   autostartDescription: "Läuft nach der Anmeldung im Hintergrund.",
+  updateCheckTitle: "Automatisch nach Updates suchen",
+  updateCheckDescription: "Prüft einmal täglich und zeigt neue Versionen unter „Über“ an. Es wird nichts automatisch installiert.",
+  updateCheck: "Nach Updates suchen",
+  updateChecking: "Wird geprüft…",
+  updateLatest: "Aktuell",
+  updateFailed: "Fehlgeschlagen, erneut versuchen",
+  updateAvailable: "Version {version} verfügbar",
+  updateBadge: "Update verfügbar",
   dataDirTitle: "Datenordner",
   portableBadge: "Portabel",
   portableHint: "Daten liegen im Ordner data neben dem Programm.",

@@ -28,6 +28,7 @@ use crate::queue::JobStore;
 use crate::render::HtmlRenderer;
 use crate::server::{self, DEFAULT_PORTS, ServerHandle};
 use crate::system::SystemPrinters;
+use crate::update::{self, ManifestSource, UpdateStatus};
 
 const SYSTEM_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const NETWORK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -94,6 +95,9 @@ pub struct Settings {
     pub default_printer: Option<String>,
     /// Language of the desktop UI and the tray; `None` follows the system.
     pub language: Option<UiLanguage>,
+    /// Check daily for a newer version; it is only reported, never
+    /// installed.
+    pub update_check: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +115,9 @@ pub struct SettingsUpdate {
         skip_serializing_if = "Option::is_none"
     )]
     pub language: Option<Option<UiLanguage>>,
+    /// `Some(true)` also checks right away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_check: Option<bool>,
 }
 
 /// The file the user launched: the `.AppImage` file in a Linux AppImage
@@ -156,6 +163,7 @@ pub(crate) type BluetoothStarter = Arc<
 pub(crate) struct Backends {
     pub ipp: Arc<dyn IppClient>,
     pub bluetooth: BluetoothStarter,
+    pub releases: ManifestSource,
 }
 
 impl Backends {
@@ -168,6 +176,7 @@ impl Backends {
                 crate::bluetooth::start(router, runtime, name, pairing, on_status)
                     .map(|service| Box::new(service) as Box<dyn Send>)
             }),
+            releases: Arc::new(update::fetch_manifest),
         }
     }
 }
@@ -203,6 +212,10 @@ pub(crate) struct Inner {
     bluetooth_switch: tokio::sync::Mutex<()>,
     pub(crate) assets: Option<Arc<dyn StaticAssets>>,
     pub(crate) html: Option<Arc<dyn HtmlRenderer>>,
+    releases: ManifestSource,
+    update: Mutex<UpdateStatus>,
+    /// Serializes update checks, so answers cannot arrive out of order.
+    update_check: tokio::sync::Mutex<()>,
     events: broadcast::Sender<Event>,
     store: ConfigStore,
     pub(crate) config: Mutex<Config>,
@@ -250,7 +263,41 @@ impl Inner {
             bluetooth_enabled: config.bluetooth_enabled,
             default_printer: config.default_printer.clone(),
             language: config.language,
+            update_check: config.update_check,
         }
+    }
+
+    /// Fetches the release manifest and records the answer. A failure
+    /// keeps a known newer version: it is still newer.
+    pub(crate) async fn check_updates(&self) -> UpdateStatus {
+        let _serial = self.update_check.lock().await;
+        let releases = Arc::clone(&self.releases);
+        let outcome = tokio::task::spawn_blocking(move || releases())
+            .await
+            .unwrap_or_else(|err| Err(err.to_string()))
+            .and_then(|body| update::evaluate(&body, crate::VERSION));
+        let mut state = lock(&self.update);
+        let next = match outcome {
+            Ok(status) => status,
+            Err(message) => {
+                tracing::warn!(error = %message, "update check failed");
+                if matches!(*state, UpdateStatus::Available { .. }) {
+                    return state.clone();
+                }
+                UpdateStatus::Failed { message }
+            }
+        };
+        if *state != next {
+            if let UpdateStatus::Available { version, .. } = &next {
+                tracing::info!(%version, "a newer version is available");
+            }
+            *state = next.clone();
+            // Sent under the lock so concurrent checks cannot reorder.
+            self.emit(Event::Update {
+                update: next.clone(),
+            });
+        }
+        next
     }
 
     /// `oneosx-` + the first 4 hex chars of the install id.
@@ -517,6 +564,9 @@ impl Agent {
             bluetooth_switch: tokio::sync::Mutex::new(()),
             assets,
             html,
+            releases: backends.releases,
+            update: Mutex::new(UpdateStatus::Unknown),
+            update_check: tokio::sync::Mutex::new(()),
             events: broadcast::channel(EVENT_CAPACITY).0,
             config: Mutex::new(config),
             printers: Mutex::new(PrinterCache::default()),
@@ -708,6 +758,17 @@ impl Agent {
         self.inner.bluetooth_status()
     }
 
+    /// Outcome of the last update check.
+    pub fn update(&self) -> UpdateStatus {
+        lock(&self.inner.update).clone()
+    }
+
+    /// Checks for a newer version now, whatever `updateCheck` says. Never
+    /// fails: a failure is a status. Changes come as `update` events too.
+    pub async fn check_updates(&self) -> UpdateStatus {
+        self.inner.check_updates().await
+    }
+
     /// Applies and persists settings. Changing `lanEnabled` (or any update
     /// while the service is down) rebinds the listener, preferring the
     /// current port; the outcome is reported by a `service` event. Giving
@@ -727,9 +788,11 @@ impl Agent {
         let lan = u.lan_enabled.unwrap_or(before.lan_enabled);
         let bluetooth = u.bluetooth_enabled.unwrap_or(before.bluetooth_enabled);
         let language = u.language.unwrap_or(before.language);
+        let update_check = u.update_check.unwrap_or(before.update_check);
         if lan != before.lan_enabled
             || bluetooth != before.bluetooth_enabled
             || language != before.language
+            || update_check != before.update_check
         {
             let worker = Arc::clone(inner);
             tokio::task::spawn_blocking(move || {
@@ -737,6 +800,7 @@ impl Agent {
                     config.lan_enabled = lan;
                     config.bluetooth_enabled = bluetooth;
                     config.language = language;
+                    config.update_check = update_check;
                     Ok(())
                 })
             })
@@ -749,6 +813,7 @@ impl Agent {
                 lan_enabled = settings.lan_enabled,
                 bluetooth_enabled = settings.bluetooth_enabled,
                 language = ?settings.language,
+                update_check = settings.update_check,
                 "settings changed"
             );
             inner.emit(Event::Settings {
@@ -767,6 +832,12 @@ impl Agent {
         drop(slot);
         if u.bluetooth_enabled.is_some() {
             inner.reconcile_bluetooth().await;
+        }
+        if update_check && !before.update_check {
+            let checking = Arc::clone(inner);
+            inner
+                .runtime
+                .spawn(async move { checking.check_updates().await });
         }
         Ok(settings)
     }
@@ -823,6 +894,21 @@ fn spawn_refresh_loops(inner: &Arc<Inner>) {
                 return;
             };
             inner.refresh_network().await;
+        }
+    });
+    let updates = Arc::downgrade(inner);
+    inner.runtime.spawn(async move {
+        tokio::time::sleep(update::FIRST_CHECK_DELAY).await;
+        let mut ticks = tokio::time::interval(update::CHECK_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let Some(inner) = updates.upgrade() else {
+                return;
+            };
+            if lock(&inner.config).update_check {
+                inner.check_updates().await;
+            }
         }
     });
 }
@@ -1303,5 +1389,83 @@ mod tests {
             serde_json::to_value(failed).unwrap(),
             serde_json::json!({"state": "failed", "error": {"code": "ports_exhausted", "message": "ports 19100-19109 are all unavailable"}})
         );
+    }
+
+    fn update_events(events: &mut broadcast::Receiver<Event>) -> Vec<UpdateStatus> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Event::Update { update } => Some(update),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn update_checks_report_a_newer_version_once() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        assert_eq!(t.agent.update(), UpdateStatus::Unknown);
+        assert_eq!(t.agent.check_updates().await, UpdateStatus::UpToDate);
+
+        let mut events = t.agent.subscribe();
+        t.releases.publish("99.0.0");
+        let available = UpdateStatus::Available {
+            version: "99.0.0".to_owned(),
+            url: "https://github.com/oneosx/oneosx-print-agent/releases/tag/v99.0.0".to_owned(),
+        };
+        assert_eq!(t.agent.check_updates().await, available);
+        assert_eq!(t.agent.check_updates().await, available);
+        assert_eq!(update_events(&mut events), std::slice::from_ref(&available));
+
+        // Offline later: the newer version is still newer.
+        t.releases.fail("offline");
+        assert_eq!(t.agent.check_updates().await, available);
+        assert_eq!(t.agent.update(), available);
+        assert_eq!(update_events(&mut events), []);
+    }
+
+    #[tokio::test]
+    async fn failed_update_checks_are_reported_until_one_succeeds() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        t.releases.fail("offline");
+        let failed = UpdateStatus::Failed {
+            message: "offline".to_owned(),
+        };
+        assert_eq!(t.agent.check_updates().await, failed);
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            serde_json::json!({"state": "failed", "message": "offline"})
+        );
+        t.releases.publish(crate::VERSION);
+        assert_eq!(t.agent.check_updates().await, UpdateStatus::UpToDate);
+    }
+
+    #[tokio::test]
+    async fn turning_update_checks_back_on_checks_at_once() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        assert!(t.agent.settings().update_check, "on by default");
+        let off = t
+            .agent
+            .update_settings(SettingsUpdate {
+                update_check: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!off.update_check);
+        let saved = std::fs::read_to_string(t.dir.path().join("config.json")).unwrap();
+        assert!(saved.contains(r#""updateCheck": false"#), "{saved}");
+
+        t.releases.publish("99.0.0");
+        t.agent
+            .update_settings(SettingsUpdate {
+                update_check: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        eventually("the check after turning it on", || {
+            matches!(t.agent.update(), UpdateStatus::Available { .. })
+        })
+        .await;
     }
 }

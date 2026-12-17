@@ -10,6 +10,7 @@
 /// Every command registered in `main.rs`'s `generate_handler!`.
 const COMMANDS: &[&str] = &[
     "get_overview",
+    "check_updates",
     "list_printers",
     "get_capabilities",
     "add_network_printer",

@@ -502,6 +502,8 @@ export interface AgentSettings {
   defaultPrinter: string | null;
   /** Mirrors `UiLanguage` in `crates/agent`; `null` follows the system. */
   language: Lang | null;
+  /** Daily check for a newer version; it only informs. */
+  updateCheck: boolean;
 }
 
 /** Mirrors the settings returned by the `get_settings` / `update_settings` commands in `crates/agent/src/admin.rs`. */
@@ -519,7 +521,16 @@ export interface SettingsUpdate {
   autostart?: boolean;
   /** `null` follows the system; omitted leaves it unchanged. */
   language?: Lang | null;
+  /** `true` also checks right away. */
+  updateCheck?: boolean;
 }
+
+/** Mirrors `UpdateStatus` in `crates/agent/src/update.rs`. */
+export type UpdateStatus =
+  | { state: "unknown" }
+  | { state: "upToDate" }
+  | { state: "available"; version: string; /** Release page (https). */ url: string }
+  | { state: "failed"; message: string };
 
 /** Mirrors the `get_overview` command result in `src-tauri`. */
 export interface Overview {
@@ -529,6 +540,8 @@ export interface Overview {
   dataDir: string;
   /** Data lives in `<exe dir>/data`. */
   portable: boolean;
+  /** Last update check; later ones arrive as `update` events. */
+  update: UpdateStatus;
 }
 
 /** Mirrors `LogLevel` in `src-tauri` (log capture). */
@@ -552,13 +565,19 @@ export type AgentEvent =
   | { type: "devices"; devices: Device[] }
   | { type: "origins"; origins: ApprovedOrigin[] }
   | { type: "settings"; settings: AgentSettings }
-  | { type: "bluetooth"; bluetooth: BluetoothStatus };
+  | { type: "bluetooth"; bluetooth: BluetoothStatus }
+  | { type: "update"; update: UpdateStatus };
 
 // ---------------------------------------------------------------------------
 // Commands
 
 export function getOverview(): Promise<Overview> {
   return call("get_overview");
+}
+
+/** Checks for a newer version now. Never rejects for a failed check: that is a status. */
+export function checkUpdates(): Promise<UpdateStatus> {
+  return call("check_updates");
 }
 
 export function listPrinters(): Promise<Printer[]> {

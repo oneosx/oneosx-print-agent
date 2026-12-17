@@ -106,6 +106,8 @@ const messages = {
   faqPortQ: "Port déjà utilisé",
   faqPortA:
     "L'assistant utilise un port libre entre 19100 et 19109, et les pages web le trouvent automatiquement. S'ils sont tous pris, fermez le programme qui les utilise et redémarrez l'assistant.",
+  faqRemovedQ: "Une imprimante supprimée imprime-t-elle encore ?",
+  faqRemovedA: "Non. Les nouvelles tâches sont refusées et celles en attente ne sont pas envoyées, sauf celles déjà transmises à la file d'impression du système. Les imprimantes du système sont seulement masquées dans l'agent ; rétablissez-les via Masquées, en bas d'Imprimantes.",
 
   addPrinter: "Ajouter une imprimante",
   printersEmpty: "Aucune imprimante",
@@ -314,6 +316,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count} connecté(s)",
   autostartTitle: "Lancer au démarrage",
   autostartDescription: "S'exécute en arrière-plan après la connexion.",
+  updateCheckTitle: "Rechercher automatiquement les mises à jour",
+  updateCheckDescription: "Vérifie une fois par jour et signale les nouvelles versions dans À propos. Rien n'est installé automatiquement.",
+  updateCheck: "Rechercher les mises à jour",
+  updateChecking: "Recherche…",
+  updateLatest: "À jour",
+  updateFailed: "Échec, réessayer",
+  updateAvailable: "Version {version} disponible",
+  updateBadge: "Mise à jour disponible",
   dataDirTitle: "Dossier de données",
   portableBadge: "Portable",
   portableHint: "Les données sont conservées dans le dossier data à côté du programme.",

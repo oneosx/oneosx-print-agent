@@ -983,6 +983,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jobs_still_queued_for_a_hidden_printer_are_not_sent() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        t.fake.block(A);
+        let sending = t.agent.submit(raw(b"sending"), Source::Local).unwrap();
+        eventually("first job to reach the spooler", || t.fake.is_sending(A)).await;
+        let queued = t.agent.submit(raw(b"queued"), Source::Local).unwrap();
+
+        t.agent.remove_printer(&sending.printer).unwrap();
+        t.fake.unblock_all();
+        // Already handed to the spooler: the OS finishes it.
+        wait_state(&t, &sending.id, JobState::Printed).await;
+        let failed = wait_state(&t, &queued.id, JobState::Failed).await;
+        assert_eq!(failed.error.unwrap().code, ErrorCode::PrinterNotFound);
+        let sent: Vec<_> = t.fake.sent().into_iter().map(|s| s.data).collect();
+        assert_eq!(sent, [b"sending".to_vec()]);
+    }
+
+    #[tokio::test]
     async fn queue_is_limited_per_printer() {
         let t = TestAgent::start(FakeSystem::new(&[
             (A, PrinterState::Ready),

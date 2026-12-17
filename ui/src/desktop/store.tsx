@@ -31,6 +31,7 @@ import type {
   PrinterUpdate,
   ServiceStatus,
   SettingsUpdate,
+  UpdateStatus,
 } from "../api";
 
 /** Matches the agent's in-memory record limit and the shell's log buffer. */
@@ -49,6 +50,7 @@ export interface State {
   info: Info | null;
   service: ServiceStatus | null;
   bluetooth: BluetoothStatus | null;
+  update: UpdateStatus | null;
   overviewLoad: Load;
   printers: Printer[];
   printersLoad: Load;
@@ -82,6 +84,7 @@ const initialState: State = {
   info: null,
   service: null,
   bluetooth: null,
+  update: null,
   overviewLoad: loading,
   printers: [],
   printersLoad: loading,
@@ -132,7 +135,8 @@ type Action =
   | { type: "jobUpserted"; job: JobRecord }
   | { type: "originRevoked"; origin: string }
   | { type: "requestAnswered"; id: string }
-  | { type: "deviceRevoked"; id: string };
+  | { type: "deviceRevoked"; id: string }
+  | { type: "updateChecked"; update: UpdateStatus };
 
 const STATE_RANK: Record<JobState, number> = {
   queued: 0,
@@ -202,8 +206,8 @@ function reduce(state: State, action: Action): State {
       // list as if for the first time. The other snapshots replace or merge.
       return { ...state, liveError: null, requestsLoad: loading, resolvedRequests: new Set() };
     case "overviewLoaded": {
-      const { service, bluetooth, ...info } = action.overview;
-      return { ...state, info, service, bluetooth, overviewLoad: ready };
+      const { service, bluetooth, update, ...info } = action.overview;
+      return { ...state, info, service, bluetooth, update, overviewLoad: ready };
     }
     case "printersLoaded":
       return { ...state, printers: action.printers, printersLoad: ready };
@@ -255,6 +259,8 @@ function reduce(state: State, action: Action): State {
       return resolveRequest(state, action.id);
     case "deviceRevoked":
       return { ...state, devices: state.devices.filter((d) => d.id !== action.id) };
+    case "updateChecked":
+      return { ...state, update: action.update };
   }
 }
 
@@ -286,6 +292,8 @@ function reduceEvent(state: State, event: AgentEvent): State {
       return { ...state, settings: event.settings };
     case "bluetooth":
       return { ...state, bluetooth: event.bluetooth };
+    case "update":
+      return { ...state, update: event.update };
   }
 }
 
@@ -303,6 +311,7 @@ export interface Actions {
   createPairing: () => Promise<Pairing>;
   revokeDevice: (id: string) => Promise<void>;
   updateSettings: (update: SettingsUpdate) => Promise<void>;
+  checkUpdates: () => Promise<UpdateStatus>;
 }
 
 function createActions(dispatch: Dispatch<Action>): Actions {
@@ -353,6 +362,11 @@ function createActions(dispatch: Dispatch<Action>): Actions {
     async updateSettings(update) {
       const settings = await api.updateSettings(update);
       dispatch({ type: "settingsLoaded", settings });
+    },
+    async checkUpdates() {
+      const update = await api.checkUpdates();
+      dispatch({ type: "updateChecked", update });
+      return update;
     },
   };
 }

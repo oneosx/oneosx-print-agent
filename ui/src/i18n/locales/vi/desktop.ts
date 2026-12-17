@@ -104,6 +104,8 @@ const messages = {
   faqPortQ: "Cổng đã bị chiếm",
   faqPortA:
     "Trợ lý dùng một cổng trống trong khoảng 19100–19109, trang web tự tìm thấy. Nếu tất cả đều bị chiếm, hãy đóng chương trình đang dùng chúng rồi khởi động lại trợ lý.",
+  faqRemovedQ: "Máy in đã xóa còn in nữa không?",
+  faqRemovedA: "Không. Lệnh in mới bị từ chối, lệnh đang chờ cũng không được gửi, trừ lệnh đã chuyển vào hàng đợi in của hệ thống. Máy in hệ thống chỉ bị ẩn trong trợ lý; khôi phục ở mục Đã ẩn cuối trang Thiết bị.",
 
   addPrinter: "Thêm máy in",
   printersEmpty: "Chưa có máy in",
@@ -311,6 +313,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count} đã kết nối",
   autostartTitle: "Khởi động cùng hệ thống",
   autostartDescription: "Chạy nền sau khi đăng nhập.",
+  updateCheckTitle: "Tự động kiểm tra cập nhật",
+  updateCheckDescription: "Kiểm tra mỗi ngày một lần và báo phiên bản mới ở mục Giới thiệu. Không tự động cài đặt.",
+  updateCheck: "Kiểm tra cập nhật",
+  updateChecking: "Đang kiểm tra…",
+  updateLatest: "Đã là bản mới nhất",
+  updateFailed: "Kiểm tra thất bại, thử lại",
+  updateAvailable: "Có phiên bản {version}",
+  updateBadge: "Có bản cập nhật",
   dataDirTitle: "Thư mục dữ liệu",
   portableBadge: "Bản di động",
   portableHint: "Dữ liệu lưu trong thư mục data cạnh chương trình.",

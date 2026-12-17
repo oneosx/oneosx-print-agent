@@ -14,7 +14,7 @@ mod printer;
 mod pwg;
 #[cfg(test)]
 pub(crate) mod tests;
-mod tls;
+pub(crate) mod tls;
 
 use std::io::Cursor;
 use std::ops::RangeInclusive;

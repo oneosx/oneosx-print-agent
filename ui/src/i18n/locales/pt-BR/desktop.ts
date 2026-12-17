@@ -105,6 +105,8 @@ const messages = {
   faqPortQ: "Porta em uso",
   faqPortA:
     "O assistente usa uma porta livre entre 19100 e 19109, e as páginas a encontram automaticamente. Se todas estiverem ocupadas, feche o programa que as usa e reinicie o assistente.",
+  faqRemovedQ: "Uma impressora excluída ainda imprime?",
+  faqRemovedA: "Não. Novos trabalhos são recusados e os que estão na fila não são enviados, exceto os já entregues à fila de impressão do sistema. Impressoras do sistema são apenas ocultadas no agente; restaure-as em Ocultas, no fim de Impressoras.",
 
   addPrinter: "Adicionar impressora",
   printersEmpty: "Nenhuma impressora",
@@ -312,6 +314,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count} conectado(s)",
   autostartTitle: "Iniciar com o sistema",
   autostartDescription: "Roda em segundo plano após o login.",
+  updateCheckTitle: "Verificar atualizações automaticamente",
+  updateCheckDescription: "Verifica uma vez por dia e avisa sobre novas versões em Sobre. Nada é instalado automaticamente.",
+  updateCheck: "Verificar atualizações",
+  updateChecking: "Verificando…",
+  updateLatest: "Atualizado",
+  updateFailed: "Falha, tentar de novo",
+  updateAvailable: "Versão {version} disponível",
+  updateBadge: "Atualização disponível",
   dataDirTitle: "Pasta de dados",
   portableBadge: "Portátil",
   portableHint: "Os dados ficam na pasta data ao lado do programa.",

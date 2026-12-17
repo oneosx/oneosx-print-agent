@@ -733,15 +733,18 @@ impl Inner {
     }
 
     /// The current destination of a printer, looked up when a job is sent
-    /// so address and profile changes apply to queued jobs.
+    /// so address and profile changes apply to queued jobs. `None` once the
+    /// printer was removed or hidden: jobs still queued for it fail.
     pub(crate) fn printer_target(&self, id: &str) -> Option<Target> {
+        let config = lock(&self.config);
         if is_network_id(id) {
-            let config = lock(&self.config);
             config
                 .network_printers
                 .iter()
                 .find(|p| p.id == id)
                 .map(NetworkPrinterConfig::target)
+        } else if config.hidden_printers.contains(id) {
+            None
         } else {
             let cache = lock(&self.printers);
             cache

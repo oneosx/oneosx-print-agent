@@ -60,6 +60,7 @@ const FAQ: readonly (readonly [DesktopMessageKey, DesktopMessageKey])[] = [
   ["faqSubmittedQ", "faqSubmittedA"],
   ["faqOffsetQ", "faqOffsetA"],
   ["faqGarbledQ", "faqGarbledA"],
+  ["faqRemovedQ", "faqRemovedA"],
   ["faqBluetoothQ", "faqBluetoothA"],
   // The server runs as a system service; it has no autostart setting.
   ...(serverMode ? [] : [["faqAutostartQ", "faqAutostartA"] as const]),

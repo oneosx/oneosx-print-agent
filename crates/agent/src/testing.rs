@@ -20,6 +20,7 @@ use crate::render::{HtmlPage, HtmlRenderer};
 use crate::system::{
     Document, DocumentOutcome, DocumentSettings, SpoolerJob, SystemPrinter, SystemPrinters,
 };
+use crate::update::ManifestSource;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sent {
@@ -528,6 +529,38 @@ impl StaticAssets for FakeAssets {
     }
 }
 
+/// Answers update checks: the running version until [`Self::publish`].
+pub(crate) struct FakeReleases {
+    answer: Mutex<Result<Vec<u8>, String>>,
+}
+
+impl FakeReleases {
+    fn new() -> Arc<Self> {
+        let releases = Arc::new(Self {
+            answer: Mutex::new(Err(String::new())),
+        });
+        releases.publish(crate::VERSION);
+        releases
+    }
+
+    pub(crate) fn publish(&self, version: &str) {
+        let manifest = serde_json::json!({
+            "version": version,
+            "url": format!("https://github.com/oneosx/oneosx-print-agent/releases/tag/v{version}"),
+        });
+        *lock(&self.answer) = Ok(manifest.to_string().into_bytes());
+    }
+
+    pub(crate) fn fail(&self, message: &str) {
+        *lock(&self.answer) = Err(message.to_owned());
+    }
+
+    fn source(self: &Arc<Self>) -> ManifestSource {
+        let releases = Arc::clone(self);
+        Arc::new(move || lock(&releases.answer).clone())
+    }
+}
+
 /// An agent on a temporary data dir, listening on an OS-assigned loopback
 /// port. Unblocks the fake spooler on drop so blocked threads never keep
 /// the test runtime alive.
@@ -536,6 +569,7 @@ pub(crate) struct TestAgent {
     pub fake: Arc<FakeSystem>,
     pub ipp: Arc<FakeIpp>,
     pub bluetooth: Arc<FakeBluetooth>,
+    pub releases: Arc<FakeReleases>,
     pub dir: tempfile::TempDir,
     /// Keeps routers built by [`TestAgent::router`] from shutting down.
     shutdown: watch::Sender<bool>,
@@ -566,6 +600,7 @@ impl TestAgent {
     ) -> Self {
         let ipp = FakeIpp::new();
         let bluetooth = FakeBluetooth::new();
+        let releases = FakeReleases::new();
         let agent = Agent::start_with(
             AgentOptions {
                 data_dir: dir.path().to_path_buf(),
@@ -578,6 +613,7 @@ impl TestAgent {
             Backends {
                 ipp: Arc::clone(&ipp) as Arc<dyn IppClient>,
                 bluetooth: bluetooth.starter(),
+                releases: releases.source(),
             },
         )
         .await
@@ -587,6 +623,7 @@ impl TestAgent {
             fake,
             ipp,
             bluetooth,
+            releases,
             dir,
             shutdown: watch::channel(false).0,
         }

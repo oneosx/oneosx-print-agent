@@ -83,6 +83,7 @@ pub async fn invoke(
     let agent = &state.agent;
     match command {
         "get_overview" => json(admin::overview(agent)),
+        "check_updates" => json(agent.check_updates().await),
         "list_printers" => json(agent.printers()),
         "get_capabilities" => {
             let Id { id } = parse(args)?;

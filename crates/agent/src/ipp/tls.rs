@@ -142,7 +142,7 @@ fn bad_certificate() -> TlsError {
 /// key exchange, which printers do not offer; aws-lc-rs would add a CMake/C
 /// toolchain to the build.
 #[allow(deprecated)]
-pub(super) fn ring_provider() -> CryptoProvider {
+pub(crate) fn ring_provider() -> CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 

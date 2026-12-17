@@ -33,6 +33,7 @@ mod server;
 pub mod system;
 #[cfg(test)]
 mod testing;
+mod update;
 
 pub use access::{ApprovedOrigin, Device, OriginRequest, Pairing};
 pub use agent::{
@@ -47,6 +48,7 @@ pub use printers::{
     HiddenPrinter, NetworkProtocol, NewNetworkPrinter, Printer, PrinterKind, PrinterUpdate,
 };
 pub use server::DEFAULT_PORTS;
+pub use update::UpdateStatus;
 
 /// Identifies this service in `/api/v1/health`; the JS SDK uses it to tell the
 /// agent apart from other services that happen to own a candidate port.

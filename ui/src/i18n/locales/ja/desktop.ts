@@ -104,6 +104,8 @@ const messages = {
   faqPortQ: "ポートが使用中",
   faqPortA:
     "エージェントは 19100–19109 のうち空いているポートを自動で使い、Web ページも自動で見つけます。すべて使用中の場合は、ポートを使用中のプログラムを終了してからエージェントを再起動してください。",
+  faqRemovedQ: "削除したプリンターで印刷されることはある？",
+  faqRemovedA: "ありません。新しいジョブは拒否され、待機中のジョブも送信されません（システムの印刷キューに渡し済みのものを除く）。システムのプリンターはエージェントで非表示になるだけで、「プリンター」下部の「非表示」から元に戻せます。",
 
   addPrinter: "プリンターを追加",
   printersEmpty: "プリンターがありません",
@@ -311,6 +313,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count} 台接続中",
   autostartTitle: "自動起動",
   autostartDescription: "ログイン後にバックグラウンドで実行します。",
+  updateCheckTitle: "アップデートを自動確認",
+  updateCheckDescription: "1日1回確認し、新しいバージョンがあれば「情報」でお知らせします。自動ではインストールしません。",
+  updateCheck: "アップデートを確認",
+  updateChecking: "確認中…",
+  updateLatest: "最新です",
+  updateFailed: "確認に失敗しました。再試行",
+  updateAvailable: "新バージョン {version}",
+  updateBadge: "新しいバージョンがあります",
   dataDirTitle: "データフォルダー",
   portableBadge: "ポータブル",
   portableHint: "データはプログラムと同じ場所の data フォルダーに保存されます。",

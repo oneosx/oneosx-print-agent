@@ -103,6 +103,8 @@ const messages = {
   faqPortQ: "Port in use",
   faqPortA:
     "The agent uses a free port among 19100–19109 and web pages find it automatically. If all are taken, close the program using them and restart the agent.",
+  faqRemovedQ: "Does a removed printer still print?",
+  faqRemovedA: "No. New jobs are refused and queued jobs are not sent, except those already handed to the system print queue. System printers are only hidden from the agent; restore them under Hidden at the bottom of Printers.",
 
   addPrinter: "Add printer",
   printersEmpty: "No printers",
@@ -310,6 +312,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count} connected",
   autostartTitle: "Start with system",
   autostartDescription: "Runs in the background after sign-in.",
+  updateCheckTitle: "Check for updates automatically",
+  updateCheckDescription: "Checks once a day and points out new versions in About. Nothing is installed automatically.",
+  updateCheck: "Check for updates",
+  updateChecking: "Checking…",
+  updateLatest: "Up to date",
+  updateFailed: "Check failed, retry",
+  updateAvailable: "Version {version} available",
+  updateBadge: "Update available",
   dataDirTitle: "Data folder",
   portableBadge: "Portable",
   portableHint: "Data is kept in the data folder next to the program.",

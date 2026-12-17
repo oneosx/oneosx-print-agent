@@ -26,6 +26,12 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# Mozilla's CA certificate list (data, not code), pulled in by the update
+# check's TLS verifier.
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
 [[licenses.clarify]]
 crate = "oneosx-print-agent"
 expression = "MIT"

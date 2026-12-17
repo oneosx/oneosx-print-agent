@@ -9,7 +9,7 @@ use oneosx_print_agent::logging::{LogLine, LogTail};
 use oneosx_print_agent::model::{Capabilities, UiLanguage, deserialize_nullable};
 use oneosx_print_agent::{
     Agent, ApprovedOrigin, Device, DiscoveredPrinter, HiddenPrinter, JobRecord, NewNetworkPrinter,
-    OriginRequest, Pairing, Printer, PrinterUpdate, Settings, SettingsUpdate,
+    OriginRequest, Pairing, Printer, PrinterUpdate, Settings, SettingsUpdate, UpdateStatus,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _, State};
@@ -22,6 +22,12 @@ type Result<T, E = AgentError> = std::result::Result<T, E>;
 #[tauri::command]
 pub fn get_overview(agent: State<'_, Agent>) -> Overview {
     admin::overview(&agent)
+}
+
+/// Checks for a newer version now; never fails (a failure is a status).
+#[tauri::command]
+pub async fn check_updates(agent: State<'_, Agent>) -> Result<UpdateStatus> {
+    Ok(agent.check_updates().await)
 }
 
 #[tauri::command]
@@ -150,6 +156,7 @@ pub struct DesktopSettingsUpdate {
     /// Explicit `null` follows the system again; absent leaves it unchanged.
     #[serde(default, deserialize_with = "deserialize_nullable")]
     language: Option<Option<UiLanguage>>,
+    update_check: Option<bool>,
 }
 
 fn desktop_settings(app: &AppHandle, agent: &Agent) -> Result<DesktopSettings> {
@@ -194,6 +201,7 @@ pub async fn update_settings(
     if update.lan_enabled.is_some()
         || update.bluetooth_enabled.is_some()
         || update.language.is_some()
+        || update.update_check.is_some()
     {
         let before = agent.settings().language;
         let settings = agent
@@ -201,6 +209,7 @@ pub async fn update_settings(
                 lan_enabled: update.lan_enabled,
                 bluetooth_enabled: update.bluetooth_enabled,
                 language: update.language,
+                update_check: update.update_check,
             })
             .await?;
         if settings.language != before {

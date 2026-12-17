@@ -44,6 +44,9 @@ pub(crate) struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub language: Option<UiLanguage>,
+    /// Daily check for a newer version (it only informs).
+    #[serde(default = "enabled")]
+    pub update_check: bool,
     #[serde(default)]
     pub origins: Vec<ApprovedOrigin>,
     #[serde(default)]
@@ -68,6 +71,7 @@ impl Default for Config {
             install_id: None,
             default_printer: None,
             language: None,
+            update_check: true,
             origins: Vec::new(),
             devices: Vec::new(),
             network_printers: Vec::new(),
@@ -94,6 +98,10 @@ pub(crate) fn is_install_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Config {

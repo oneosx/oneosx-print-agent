@@ -104,6 +104,8 @@ const messages = {
   faqPortQ: "Port sedang dipakai",
   faqPortA:
     "Asisten memakai port kosong di rentang 19100–19109 dan halaman web menemukannya otomatis. Jika semuanya terpakai, tutup program yang memakainya lalu mulai ulang asisten.",
+  faqRemovedQ: "Apakah printer yang dihapus masih mencetak?",
+  faqRemovedA: "Tidak. Tugas baru ditolak dan tugas yang mengantre tidak dikirim, kecuali yang sudah masuk antrean cetak sistem. Printer sistem hanya disembunyikan di agen; pulihkan lewat Tersembunyi di bagian bawah Perangkat.",
 
   addPrinter: "Tambah printer",
   printersEmpty: "Belum ada printer",
@@ -311,6 +313,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count} terhubung",
   autostartTitle: "Mulai bersama sistem",
   autostartDescription: "Berjalan di latar belakang setelah masuk.",
+  updateCheckTitle: "Periksa pembaruan otomatis",
+  updateCheckDescription: "Memeriksa sekali sehari dan memberi tahu versi baru di Tentang. Tidak ada yang dipasang otomatis.",
+  updateCheck: "Periksa pembaruan",
+  updateChecking: "Memeriksa…",
+  updateLatest: "Sudah terbaru",
+  updateFailed: "Gagal, coba lagi",
+  updateAvailable: "Versi {version} tersedia",
+  updateBadge: "Pembaruan tersedia",
   dataDirTitle: "Folder data",
   portableBadge: "Portabel",
   portableHint: "Data disimpan di folder data di samping program.",

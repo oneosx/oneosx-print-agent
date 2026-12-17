@@ -7,6 +7,7 @@ use crate::agent::{ServiceStatus, Settings};
 use crate::bluetooth::BluetoothStatus;
 use crate::job::JobRecord;
 use crate::printers::Printer;
+use crate::update::UpdateStatus;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -44,6 +45,10 @@ pub enum Event {
     Bluetooth {
         bluetooth: BluetoothStatus,
     },
+    /// An update check found a different answer than the last one.
+    Update {
+        update: UpdateStatus,
+    },
 }
 
 #[cfg(test)]
@@ -68,10 +73,11 @@ mod tests {
                     bluetooth_enabled: false,
                     default_printer: None,
                     language: Some(crate::model::UiLanguage::ZhCn),
+                    update_check: true,
                 }
             })
             .unwrap(),
-            json!({"type": "settings", "settings": {"lanEnabled": true, "bluetoothEnabled": false, "defaultPrinter": null, "language": "zh-CN"}})
+            json!({"type": "settings", "settings": {"lanEnabled": true, "bluetoothEnabled": false, "defaultPrinter": null, "language": "zh-CN", "updateCheck": true}})
         );
         assert_eq!(
             serde_json::to_value(Event::Bluetooth {

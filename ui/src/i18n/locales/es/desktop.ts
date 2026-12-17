@@ -104,6 +104,8 @@ const messages = {
   faqPortQ: "Puerto en uso",
   faqPortA:
     "El asistente usa un puerto libre entre 19100 y 19109, y las páginas web lo encuentran solas. Si todos están ocupados, cierra el programa que los usa y reinicia el asistente.",
+  faqRemovedQ: "¿Una impresora eliminada sigue imprimiendo?",
+  faqRemovedA: "No. Los trabajos nuevos se rechazan y los que esperan en cola no se envían, salvo los ya entregados a la cola de impresión del sistema. Las impresoras del sistema solo se ocultan en el agente; restáuralas en Ocultas, al final de Impresoras.",
 
   addPrinter: "Añadir impresora",
   printersEmpty: "No hay impresoras",
@@ -311,6 +313,14 @@ const messages = {
   bluetoothAdvertising: "{name} · {count} conectados",
   autostartTitle: "Iniciar con el sistema",
   autostartDescription: "Se ejecuta en segundo plano tras iniciar sesión.",
+  updateCheckTitle: "Buscar actualizaciones automáticamente",
+  updateCheckDescription: "Busca una vez al día y avisa de versiones nuevas en Acerca de. No instala nada automáticamente.",
+  updateCheck: "Buscar actualizaciones",
+  updateChecking: "Buscando…",
+  updateLatest: "Actualizado",
+  updateFailed: "Error al buscar, reintentar",
+  updateAvailable: "Versión {version} disponible",
+  updateBadge: "Actualización disponible",
   dataDirTitle: "Carpeta de datos",
   portableBadge: "Portátil",
   portableHint: "Los datos se guardan en la carpeta data junto al programa.",

@@ -11,6 +11,7 @@
       "allow": [{ "url": "https://oneosx.com/*" }, { "url": "https://github.com/oneosx/*" }]
     },
     "allow-get-overview",
+    "allow-check-updates",
     "allow-list-printers",
     "allow-get-capabilities",
     "allow-add-network-printer",

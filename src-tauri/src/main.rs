@@ -112,6 +112,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_overview,
+            commands::check_updates,
             commands::list_printers,
             commands::get_capabilities,
             commands::add_network_printer,
