@@ -7,6 +7,7 @@
 
 mod access;
 mod agent;
+pub mod bluetooth;
 mod clock;
 mod config;
 mod document;
@@ -15,11 +16,13 @@ pub mod error;
 mod events;
 mod http;
 mod ids;
+pub mod ipp;
 mod job;
 pub mod model;
 mod net;
 mod printers;
 mod queue;
+pub mod raster;
 pub mod render;
 mod server;
 pub mod system;

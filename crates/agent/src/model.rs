@@ -26,7 +26,30 @@ pub struct PrinterProfile {
     pub dpi: u16,
     /// WHATWG encoding label used for text, e.g. `gbk`, `utf-8`.
     pub encoding: String,
+    /// Loaded label or receipt stock. Required for document jobs that the
+    /// agent rasterizes for this printer (network printers speaking a
+    /// command language); `media_required` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
 }
+
+/// Label or receipt stock loaded in a direct-printing printer.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Media {
+    /// Printable width, 10..=300 mm.
+    pub width_mm: f32,
+    /// Label height, 10..=2000 mm. `None`: continuous roll (receipts); the
+    /// page is as long as its content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f32>,
+    /// Gap between labels, 0..=20 mm. Ignored for continuous rolls.
+    #[serde(default)]
+    pub gap_mm: f32,
+}
+
+// Sizes are validated finite when a profile is saved, so equality is total.
+impl Eq for Media {}
 
 impl Default for PrinterProfile {
     /// Matches the most common Chinese thermal label printers (TSPL, 203 dpi,
@@ -36,6 +59,7 @@ impl Default for PrinterProfile {
             language: CommandLanguage::Tspl,
             dpi: 203,
             encoding: "gbk".to_owned(),
+            media: None,
         }
     }
 }
@@ -160,6 +184,22 @@ pub struct PrintOptions {
     /// A tray id from the printer's capabilities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tray: Option<String>,
+    /// How grays become black and white when the agent converts a document
+    /// for a 1-bit printer (label and receipt printers). Default `threshold`,
+    /// which keeps barcodes and small text crisp. Has no effect where the
+    /// printer or its driver handles grays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halftone: Option<Halftone>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Halftone {
+    /// Luminance below 50% prints black.
+    #[default]
+    Threshold,
+    /// Floyd-Steinberg error diffusion; for photos.
+    Dither,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

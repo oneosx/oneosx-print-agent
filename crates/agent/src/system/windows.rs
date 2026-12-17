@@ -1415,7 +1415,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
             let finished = match Winspool.job_state(printer_name, job_id) {
-                Ok(SpoolerJob::Gone) | Err(_) => true,
+                Ok(SpoolerJob::Gone | SpoolerJob::Ended { .. }) | Err(_) => true,
                 Ok(SpoolerJob::Present { .. }) => false,
             };
             if finished && output.exists() {

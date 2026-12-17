@@ -656,6 +656,7 @@ mod tests {
             language: CommandLanguage::Tspl,
             dpi: 203,
             encoding: " GBK ".to_owned(),
+            media: None,
         })
         .unwrap();
         assert_eq!(profile.encoding, "gbk");
@@ -669,6 +670,7 @@ mod tests {
                 language: CommandLanguage::Tspl,
                 dpi,
                 encoding: encoding.to_owned(),
+                media: None,
             };
             assert!(normalize_profile(profile).is_err(), "{dpi} {encoding}");
         }

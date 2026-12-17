@@ -119,7 +119,9 @@ fn status_for(code: ErrorCode) -> StatusCode {
         | C::InvalidPageRange
         | C::TooManyPages
         | C::UnsupportedOption
-        | C::DocumentsNotSupported => StatusCode::BAD_REQUEST,
+        | C::DocumentsNotSupported
+        | C::MediaRequired
+        | C::InvalidFrame => StatusCode::BAD_REQUEST,
         C::Unauthorized => StatusCode::UNAUTHORIZED,
         C::OriginNotAuthorized
         | C::OriginDenied
@@ -140,7 +142,10 @@ fn status_for(code: ErrorCode) -> StatusCode {
         | C::ConnectFailed
         | C::ConnectTimeout
         | C::WriteFailed
-        | C::SpoolerError => StatusCode::SERVICE_UNAVAILABLE,
+        | C::SpoolerError
+        | C::IppRejected
+        | C::TlsPinMismatch
+        | C::BluetoothUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         C::Internal | C::PortsExhausted | C::ListenFailed | C::RenderFailed => {
             StatusCode::INTERNAL_SERVER_ERROR
         }

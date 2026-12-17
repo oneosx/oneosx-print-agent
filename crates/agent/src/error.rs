@@ -36,6 +36,8 @@ pub enum ErrorCode {
     UnsupportedLanguage,
     SystemPrinterReadOnly,
     InvalidPrinterConfig,
+    /// The printer profile has no media size, which rasterized documents need.
+    MediaRequired,
 
     // Jobs
     JobNotFound,
@@ -65,6 +67,15 @@ pub enum ErrorCode {
     ConnectTimeout,
     WriteFailed,
     SpoolerError,
+    /// An IPP printer refused the request (its status message is included).
+    IppRejected,
+    /// An `ipps` printer presented a certificate other than the one pinned
+    /// when it was added.
+    TlsPinMismatch,
+    /// Bluetooth is off, missing, or the adapter cannot act as a peripheral.
+    BluetoothUnavailable,
+    /// A Bluetooth message was malformed, too large, or failed its checksum.
+    InvalidFrame,
     /// The job left the spooler without printing (deleted by a user or the
     /// driver).
     JobDeleted,

@@ -116,6 +116,9 @@ pub enum SpoolerJob {
     },
     /// No longer in the queue.
     Gone,
+    /// The printer ended the job without printing it (IPP `canceled` or
+    /// `aborted`). `canceled` means a person or the printer canceled it.
+    Ended { canceled: bool, message: String },
 }
 
 /// The backend for this platform: winspool on Windows; elsewhere a mock that

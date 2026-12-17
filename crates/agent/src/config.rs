@@ -263,6 +263,7 @@ mod tests {
                 language: CommandLanguage::Zpl,
                 dpi: 300,
                 encoding: "utf-8".to_owned(),
+                media: None,
             },
         );
         config

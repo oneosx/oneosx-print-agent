@@ -488,6 +488,20 @@ impl Inner {
                 }
             };
             match spooler {
+                SpoolerJob::Ended { canceled, message } => {
+                    let code = if canceled {
+                        ErrorCode::JobDeleted
+                    } else {
+                        ErrorCode::PrinterError
+                    };
+                    let error = AgentError::new(code, message);
+                    self.update_tracked(&id, |record| {
+                        record.tracking = false;
+                        record.spooler = None;
+                        update(record, JobState::Failed, Some(error));
+                    });
+                    return;
+                }
                 SpoolerJob::Present {
                     status,
                     printed,
