@@ -47,7 +47,10 @@ export function isPaletteItem(value: string): value is PaletteItem {
   return (PALETTE as readonly string[]).includes(value);
 }
 
-/** A new element for `item` with localized defaults, its box centred on (`centerXmm`, `centerYmm`). */
+/**
+ * A new element for `item` with localized defaults, its box centred on (`centerXmm`, `centerYmm`)
+ * and moved inside the page, so an element added while the page is scrolled out of view is never lost.
+ */
 export function paletteElement(
   template: PrintTemplate,
   item: PaletteItem,
@@ -73,7 +76,13 @@ export function paletteElement(
     default:
       break;
   }
-  element.xMm = round(Math.max(0, centerXmm - element.widthMm / 2));
-  element.yMm = round(Math.max(0, centerYmm - element.heightMm / 2));
+  const { widthMm, heightMm } = template.page;
+  element.xMm = round(clamp(centerXmm - element.widthMm / 2, widthMm - element.widthMm));
+  element.yMm = round(clamp(centerYmm - element.heightMm / 2, (heightMm ?? Infinity) - element.heightMm));
   return element;
+}
+
+/** `value` within `0..max`; an element larger than the page sticks to its top-left corner. */
+function clamp(value: number, max: number): number {
+  return Math.max(0, Math.min(value, max));
 }
