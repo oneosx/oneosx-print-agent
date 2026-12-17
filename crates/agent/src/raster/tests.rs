@@ -10,10 +10,13 @@ use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::{GrayImage, ImageEncoder as _, ImageFormat, Luma};
 
 use super::{
-    Bitmap, PageRaster, RasterRequest, TargetPage, document_to_commands, render_pages, to_bitmap,
+    Bitmap, MediaRender, PageRaster, RasterRequest, TargetPage, document_to_commands,
+    media_bitmaps, render_pages, to_bitmap,
 };
 use crate::error::{AgentError, ErrorCode};
-use crate::model::{CommandLanguage, Halftone, Media, Orientation, PrinterProfile, Scale};
+use crate::model::{
+    Calibration, CommandLanguage, Halftone, Media, Orientation, PrinterProfile, Scale,
+};
 use crate::system::Document;
 
 /// A PDF whose pages share a Helvetica font (`/F1`) and a Type3 font
@@ -828,7 +831,307 @@ fn continuous_media_commands() {
         1,
     )
     .unwrap();
+    // The blank page keeps only the 2 mm trailer: 8 rows at 100 dpi.
     let text = String::from_utf8(bytes).unwrap();
-    assert!(text.starts_with("! 0 100 100 50 1\r\nPAGE-WIDTH 100\r\nEG 13 50 0 0 "));
+    assert!(text.starts_with("! 0 100 100 8 1\r\nPAGE-WIDTH 100\r\nEG 13 8 0 0 "));
     assert!(text.ends_with("\r\nPRINT\r\n") && !text.contains("FORM"));
+}
+
+/// A 254 dpi profile: 10 dots per millimetre.
+fn calibrated(language: CommandLanguage, media: Media, calibration: Calibration) -> PrinterProfile {
+    PrinterProfile {
+        language,
+        dpi: 254,
+        encoding: "gbk".to_owned(),
+        media: Some(media),
+        calibration,
+    }
+}
+
+const SHEET: Media = Media {
+    width_mm: 10.16,
+    height_mm: Some(5.08),
+    gap_mm: 2.0,
+};
+
+/// `media_bitmaps` with a thumbnail-style 40 x 20 px (4 x 2 mm) image whose
+/// first 10 columns are black, at 254 dpi.
+fn placed(profile: &PrinterProfile, calibrate: bool) -> Bitmap {
+    let document = Document::Image(png(&stripe(40, 20, 10), Some(10_000)));
+    let render = MediaRender {
+        orientation: None,
+        scale: Scale::Actual,
+        pages: None,
+        halftone: Halftone::Threshold,
+        calibrate,
+    };
+    let mut pages = Vec::new();
+    media_bitmaps(&document, profile, &render, &mut |bitmap| {
+        pages.push(bitmap);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(pages.len(), 1);
+    pages.remove(0)
+}
+
+fn dot(bitmap: &Bitmap, x: u32, y: u32) -> bool {
+    bitmap.bits[y as usize * bitmap.stride + x as usize / 8] & (0x80 >> (x % 8)) != 0
+}
+
+/// Whether any dot in the rectangle `x0..x1`, `y0..y1` is black.
+fn any_black(bitmap: &Bitmap, x: RangeInclusive<u32>, y: RangeInclusive<u32>) -> bool {
+    y.into_iter()
+        .any(|y| x.clone().into_iter().any(|x| dot(bitmap, x, y)))
+}
+
+#[test]
+fn calibration_shifts_the_placed_page() {
+    // 102 x 51 dots of media; +1 mm (10 dots) right, +0.5 mm (5 dots) down.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        SHEET,
+        Calibration {
+            offset_x_mm: 1.0,
+            offset_y_mm: 0.5,
+            ..Calibration::default()
+        },
+    );
+    let bitmap = placed(&profile, true);
+    assert_eq!((bitmap.width, bitmap.height), (102, 51));
+    assert!(any_black(&bitmap, 10..=19, 5..=24), "shifted content");
+    assert!(
+        !any_black(&bitmap, 0..=9, 0..=50),
+        "nothing left of the shift"
+    );
+    assert!(
+        !any_black(&bitmap, 0..=101, 0..=4),
+        "nothing above the shift"
+    );
+    assert!(!any_black(&bitmap, 20..=101, 0..=50));
+
+    // Content pushed past the right edge is cut, never an error.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        SHEET,
+        Calibration {
+            offset_x_mm: 10.0,
+            ..Calibration::default()
+        },
+    );
+    let bitmap = placed(&profile, true);
+    assert!(any_black(&bitmap, 100..=101, 0..=19));
+    assert!(!any_black(&bitmap, 0..=99, 0..=50));
+
+    // Negative offsets cut from the top-left; a preview never shifts.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        SHEET,
+        Calibration {
+            offset_x_mm: -0.5,
+            offset_y_mm: -0.5,
+            ..Calibration::default()
+        },
+    );
+    let shifted = placed(&profile, true);
+    assert!(any_black(&shifted, 0..=4, 0..=14));
+    assert!(!any_black(&shifted, 5..=101, 0..=50));
+    assert!(!any_black(&shifted, 0..=101, 15..=50));
+    let preview = placed(&profile, false);
+    assert!(any_black(&preview, 0..=9, 0..=19));
+    assert!(!any_black(&preview, 10..=101, 0..=50));
+}
+
+#[test]
+fn calibration_scales_the_rendered_page() {
+    // 110 % horizontal, 50 % vertical: the 10 x 20 dot black box becomes
+    // 11 x 10 dots at the top-left corner.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        SHEET,
+        Calibration {
+            scale_x_percent: 110.0,
+            scale_y_percent: 50.0,
+            ..Calibration::default()
+        },
+    );
+    let bitmap = placed(&profile, true);
+    assert_eq!((bitmap.width, bitmap.height), (102, 51));
+    assert!(any_black(&bitmap, 0..=10, 0..=8), "stretched content");
+    assert!(!any_black(&bitmap, 12..=101, 0..=50), "no wider than 110 %");
+    assert!(!any_black(&bitmap, 0..=101, 11..=50), "no taller than 50 %");
+
+    // A smaller page: the content shrinks, nothing is padded.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        SHEET,
+        Calibration {
+            scale_x_percent: 90.0,
+            scale_y_percent: 90.0,
+            ..Calibration::default()
+        },
+    );
+    let bitmap = placed(&profile, true);
+    assert!(any_black(&bitmap, 0..=8, 0..=17));
+    assert!(!any_black(&bitmap, 10..=101, 0..=50));
+}
+
+#[test]
+fn calibration_rotates_the_placed_page() {
+    // 102 x 51 dots; the 40 x 20 dot content sits at the top-left with its
+    // black columns first, so upside down the content covers x 62..102,
+    // y 31..51 and the black columns end at the right edge.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        SHEET,
+        Calibration {
+            rotate180: true,
+            ..Calibration::default()
+        },
+    );
+    let bitmap = placed(&profile, true);
+    assert_eq!((bitmap.width, bitmap.height), (102, 51));
+    assert!(any_black(&bitmap, 92..=101, 31..=50), "content mirrored");
+    assert!(!any_black(&bitmap, 0..=91, 0..=50));
+    assert!(!any_black(&bitmap, 0..=101, 0..=30));
+    // The row padding (102 dots in 13 bytes) stays zero at the row ends.
+    for row in bitmap.bits.chunks_exact(bitmap.stride) {
+        assert_eq!(row[12] & 0b0000_0011, 0);
+    }
+
+    // Offsets apply before the rotation: +1 mm right moves the black
+    // columns to x 10..20, which turn into x 82..92.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        SHEET,
+        Calibration {
+            offset_x_mm: 1.0,
+            rotate180: true,
+            ..Calibration::default()
+        },
+    );
+    let bitmap = placed(&profile, true);
+    assert!(any_black(&bitmap, 82..=91, 31..=50));
+    assert!(!any_black(&bitmap, 0..=81, 0..=50));
+    assert!(!any_black(&bitmap, 92..=101, 0..=50));
+}
+
+#[test]
+fn continuous_media_trims_trailing_blank_rows() {
+    // A 40 x 100 mm page (400 x 1000 dots) with content in the top 3 mm.
+    let image = GrayImage::from_fn(400, 1000, |x, y| {
+        Luma([if x < 100 && y < 30 { 0 } else { 255 }])
+    });
+    let document = Document::Image(png(&image, Some(10_000)));
+    let run = |profile: &PrinterProfile| {
+        let render = MediaRender {
+            orientation: None,
+            scale: Scale::Actual,
+            pages: None,
+            halftone: Halftone::Threshold,
+            calibrate: true,
+        };
+        let mut pages = Vec::new();
+        media_bitmaps(&document, profile, &render, &mut |bitmap| {
+            pages.push(bitmap);
+            Ok(())
+        })
+        .unwrap();
+        pages.remove(0)
+    };
+    let roll = Media {
+        width_mm: 40.0,
+        height_mm: None,
+        gap_mm: 0.0,
+    };
+    let plain = calibrated(CommandLanguage::Tspl, roll, Calibration::default());
+    let bitmap = run(&plain);
+    // Last content row 29, then the 2 mm (20 dot) trailer.
+    assert_eq!((bitmap.width, bitmap.height), (400, 50));
+    assert_eq!(bitmap.bits.len(), bitmap.stride * 50);
+
+    // A vertical shift moves the content and the roll end with it.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        roll,
+        Calibration {
+            offset_y_mm: 2.0,
+            ..Calibration::default()
+        },
+    );
+    let bitmap = run(&profile);
+    assert_eq!(bitmap.height, 70);
+    assert!(any_black(&bitmap, 0..=99, 20..=49));
+    assert!(!any_black(&bitmap, 0..=399, 0..=19));
+
+    // Negative: content is cut at the top and the roll is shorter.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        roll,
+        Calibration {
+            offset_y_mm: -1.0,
+            ..Calibration::default()
+        },
+    );
+    let bitmap = run(&profile);
+    assert_eq!(bitmap.height, 40);
+    assert!(any_black(&bitmap, 0..=99, 0..=19));
+    assert!(!any_black(&bitmap, 0..=399, 20..=39));
+
+    // A fully blank page keeps only the trailer.
+    let blank = Document::Image(png(&stripe(400, 1000, 0), Some(10_000)));
+    let render = MediaRender {
+        orientation: None,
+        scale: Scale::Actual,
+        pages: None,
+        halftone: Halftone::Threshold,
+        calibrate: true,
+    };
+    let mut pages = Vec::new();
+    media_bitmaps(&blank, &plain, &render, &mut |bitmap| {
+        pages.push(bitmap);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(pages[0].height, 20);
+}
+
+#[test]
+fn document_commands_carry_calibration() {
+    // 10.16 x 5.08 mm media at 254 dpi: 102 x 51 dots; upside down, the
+    // black columns at x 0..10, y 0..20 land at x 92..102, y 31..51.
+    let profile = calibrated(
+        CommandLanguage::Tspl,
+        SHEET,
+        Calibration {
+            rotate180: true,
+            darkness: Some(12),
+            speed: Some(4),
+            ..Calibration::default()
+        },
+    );
+    let document = Document::Image(png(&stripe(40, 20, 10), Some(10_000)));
+    let (bytes, pages) = document_to_commands(
+        &document,
+        &profile,
+        None,
+        Scale::Actual,
+        None,
+        Halftone::Threshold,
+        1,
+    )
+    .unwrap();
+    assert_eq!(pages, 1);
+    let header =
+        b"SIZE 10.2 mm,5.1 mm\r\nGAP 2 mm,0 mm\r\nSPEED 4\r\nDENSITY 12\r\nDIRECTION 1\r\nREFERENCE 0,0\r\nCLS\r\nBITMAP 0,0,13,51,0,";
+    assert!(
+        bytes.starts_with(header),
+        "{}",
+        String::from_utf8_lossy(&bytes[..80])
+    );
+    let data = &bytes[header.len()..header.len() + 13 * 51];
+    // TSPL prints 0 bits: black dots are 0 bytes.
+    let black = |x: usize, y: usize| data[y * 13 + x / 8] & (0x80 >> (x % 8)) == 0;
+    assert!(black(92, 31) && black(101, 50));
+    assert!(!black(91, 31) && !black(0, 0) && !black(101, 30));
 }

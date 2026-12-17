@@ -19,8 +19,9 @@ use crate::discovery::{self, DiscoveredPrinter};
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
 use crate::ids;
-use crate::job::{JobContent, JobRecord, JobRequest, Source};
+use crate::job::{JobContent, JobRecord, JobRequest, OutputInfo, Source};
 use crate::model::{Capabilities, UiLanguage, deserialize_nullable};
+use crate::preview::Preview;
 use crate::printers::{
     HiddenPrinter, Ipp, IppClient, NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate,
 };
@@ -46,6 +47,10 @@ pub struct AgentOptions {
     pub html: Option<Arc<dyn crate::render::HtmlRenderer>>,
     /// Headless server mode; `None` on the desktop.
     pub server: Option<ServerMode>,
+    /// Web pages may open the template designer ([`Agent::design`]). Only
+    /// a host that shows the designer sets it (the desktop shell); without
+    /// it design requests fail with `design_unavailable`.
+    pub design: bool,
 }
 
 /// How the headless server (`oneosx-print-server`) runs the HTTP service.
@@ -228,6 +233,7 @@ pub(crate) struct Inner {
     /// Ports to try, in order.
     ports: Vec<u16>,
     pub(crate) server_mode: Option<ServerMode>,
+    pub(crate) designs: crate::design::Designs,
 }
 
 impl Inner {
@@ -511,6 +517,7 @@ impl Agent {
             assets,
             html,
             server: server_mode,
+            design,
         } = opts;
         let force_lan = server_mode.is_some();
         let (config, portable) = {
@@ -579,6 +586,7 @@ impl Agent {
             server: tokio::sync::Mutex::new(None),
             ports,
             server_mode,
+            designs: crate::design::Designs::new(design),
         });
         // Printers are listed before the listener opens, so the first
         // request already sees them.
@@ -701,6 +709,48 @@ impl Agent {
             .map(|submitted| submitted.record)
     }
 
+    /// Queues the calibration page (`calibration_page`): rulers,
+    /// crosshairs and a 50 x 30 mm rectangle on the printer's media (RAW
+    /// printers) or default paper, printed like any PDF so the printer's
+    /// calibration applies. Reading the default paper may ask the OS
+    /// spooler: call it off the async runtime.
+    /// Errors: `printer_not_found`, `printer_offline` (IPP printer not
+    /// reached yet), `documents_not_supported`, `media_required`, and those
+    /// of submitting a job.
+    pub fn print_calibration_page(&self, id: &str) -> Result<JobRecord, AgentError> {
+        let printer = self
+            .printers()
+            .into_iter()
+            .find(|printer| printer.id == id)
+            .ok_or_else(|| {
+                AgentError::new(ErrorCode::PrinterNotFound, format!("no printer {id:?}"))
+            })?;
+        let capabilities = self.capabilities(id)?;
+        let page = crate::calibration_page::CalibrationPage::for_printer(&printer, &capabilities)?;
+        let request = JobRequest {
+            printer: Some(id.to_owned()),
+            content: JobContent::Pdf {
+                data: STANDARD.encode(page.pdf()?),
+            },
+            copies: None,
+            idempotency_key: None,
+            document_name: Some("Calibration page".to_owned()),
+            options: None,
+        };
+        self.inner
+            .submit_job(request, Source::Local)
+            .map(|submitted| submitted.record)
+    }
+
+    /// Standalone SVG of one barcode as templates print it (for the
+    /// designer). Errors: `invalid_barcode`, `invalid_template`.
+    pub fn render_barcode(
+        &self,
+        request: &crate::template::BarcodeRequest,
+    ) -> Result<String, AgentError> {
+        crate::template::barcode_svg(request, None)
+    }
+
     pub fn set_default_printer(&self, id: Option<&str>) -> Result<(), AgentError> {
         self.inner.set_default_printer(id)
     }
@@ -709,6 +759,48 @@ impl Agent {
         self.inner
             .submit_job(req, source)
             .map(|submitted| submitted.record)
+    }
+
+    /// Page images of a document job without printing it. Validates like
+    /// [`Self::submit`] (printer, options, template binding) and never
+    /// queues anything. `max_pages` 1..=50, default 10.
+    ///
+    /// Command-language printers get the exact 1-bit pages at the profile's
+    /// resolution (`exact: true`); other printers get gray (or color) pages
+    /// at up to 150 dpi and 4 megapixels each.
+    ///
+    /// Errors: `preview_unavailable` for raw, text and label content,
+    /// `bad_request` for `max_pages` out of range, plus the errors of
+    /// submitting and `render_failed` / `html_unavailable` for HTML.
+    pub async fn preview(
+        &self,
+        request: JobRequest,
+        source: Source,
+        max_pages: Option<u8>,
+    ) -> Result<Preview, AgentError> {
+        let _ = source;
+        self.inner.preview(request, max_pages).await
+    }
+
+    /// Page-1 thumbnail (PNG) of a job. `source` limits it to that source's
+    /// jobs; `None` sees every job.
+    ///
+    /// Errors: `job_not_found`, `output_unavailable` when none is kept.
+    pub fn job_thumbnail(&self, id: &str, source: Option<&Source>) -> Result<Vec<u8>, AgentError> {
+        self.inner.job_thumbnail(id, source).map(|png| png.to_vec())
+    }
+
+    /// What a job sent to its printer: the kind and size of the output and
+    /// its bytes. `source` limits it to that source's jobs; `None` sees
+    /// every job.
+    ///
+    /// Errors: `job_not_found`, `output_unavailable` when none is kept.
+    pub fn job_output(
+        &self,
+        id: &str,
+        source: Option<&Source>,
+    ) -> Result<(OutputInfo, Arc<[u8]>), AgentError> {
+        self.inner.job_output(id, source)
     }
 
     /// Jobs of every source, newest first.
@@ -840,6 +932,46 @@ impl Agent {
                 .spawn(async move { checking.check_updates().await });
         }
         Ok(settings)
+    }
+
+    /// Opens the template designer for a web page and resolves with the
+    /// template the user saves. The request is shown by a `designRequested`
+    /// event; every end of it by `designEnded`. Dropping the future (the
+    /// page went away) ends the session.
+    ///
+    /// Errors: `origin_not_authorized` unless `source` is a web page,
+    /// `design_unavailable` unless the host enabled designing,
+    /// `bad_request` (title, data) or `invalid_template` for the input,
+    /// `design_busy` while another request is open, `design_canceled` when
+    /// the user cancels, `wait_timeout` after two hours.
+    pub async fn design(
+        &self,
+        source: Source,
+        input: crate::design::DesignInput,
+    ) -> Result<crate::template::PrintTemplate, AgentError> {
+        self.inner
+            .design(source, input, crate::design::DESIGN_TIMEOUT)
+            .await
+    }
+
+    /// The open design request, if any.
+    pub fn design_request(&self) -> Option<crate::design::DesignRequest> {
+        self.inner.design_request()
+    }
+
+    /// Answers the design request `id`: `Some` delivers the template to the
+    /// page, `None` cancels. Validates the template (it may decode large
+    /// images; call from a blocking thread).
+    ///
+    /// Errors: `invalid_template` (the request stays open),
+    /// `design_canceled` when the request is no longer open,
+    /// `design_unavailable` unless the host enabled designing.
+    pub fn finish_design(
+        &self,
+        id: &str,
+        template: Option<crate::template::PrintTemplate>,
+    ) -> Result<(), AgentError> {
+        self.inner.finish_design(id, template)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -1309,6 +1441,7 @@ mod tests {
                         axum::Router::new().route("/", axum::routing::get(|| async { "admin" }))
                     }),
                 }),
+                design: false,
             },
             vec![0],
             Backends::new(BluetoothPairing::JustWorks),

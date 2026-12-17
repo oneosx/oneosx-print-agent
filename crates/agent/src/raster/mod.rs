@@ -14,9 +14,24 @@
 //! Without an orientation, a page is rotated 90° clockwise when its
 //! orientation differs from the label's (never on continuous media); with
 //! one, when the page's natural orientation differs from it.
+//!
+//! Pages for command-language printers ([`media_bitmaps`]):
+//! - continuous media: white rows after the last printed row are removed,
+//!   keeping 2 mm, so a receipt laid out on a tall page feeds only what it
+//!   prints;
+//! - the profile's calibration, when applied (printing, not previews): the
+//!   placed page is scaled by the scale percentages about its top-left
+//!   corner (rendered straight at the stretched resolution, never
+//!   resampled), shifted by the offsets on the media (content past an edge
+//!   is cut, uncovered media stays white; on continuous media the page
+//!   grows or shrinks with the vertical shift and scale), then the 1-bit
+//!   page is turned 180° for `rotate180`. Offsets are relative to the
+//!   content as it is read, like on native labels.
 
 mod pdf;
 mod picture;
+
+pub use picture::picture_size_mm;
 
 #[cfg(test)]
 mod tests;
@@ -26,8 +41,11 @@ use std::ops::RangeInclusive;
 use crate::document::MAX_PAGES;
 use crate::encode::BitmapJob;
 use crate::error::{AgentError, ErrorCode};
-use crate::model::{Halftone, Orientation, PrinterProfile, Scale};
+use crate::model::{Calibration, Halftone, Media, Orientation, PrinterProfile, Scale};
 use crate::system::Document;
+
+/// Blank paper kept below the content on continuous media.
+const CONTINUOUS_TRAILER_MM: f64 = 2.0;
 
 /// Largest raster of a single page.
 const MAX_PAGE_PIXELS: u64 = 200_000_000;
@@ -93,9 +111,156 @@ pub fn render_pages(
     request: &RasterRequest,
     on_page: &mut dyn FnMut(PageRaster) -> Result<(), AgentError>,
 ) -> Result<u32, AgentError> {
+    render_adjusted(document, request, &Adjust::IDENTITY, on_page)
+}
+
+fn render_adjusted(
+    document: &Document,
+    request: &RasterRequest,
+    adjust: &Adjust,
+    on_page: &mut dyn FnMut(PageRaster) -> Result<(), AgentError>,
+) -> Result<u32, AgentError> {
     match document {
-        Document::Pdf(data) => pdf::render(data, request, on_page),
-        Document::Image(data) => picture::render(data, request, on_page),
+        Document::Pdf(data) => pdf::render(data, request, adjust, on_page),
+        Document::Image(data) => picture::render(data, request, adjust, on_page),
+    }
+}
+
+/// How a document is put on a command-language printer's media.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaRender<'a> {
+    pub orientation: Option<Orientation>,
+    pub scale: Scale,
+    /// 1-based, sorted, non-overlapping. `None`: every page.
+    pub pages: Option<&'a [RangeInclusive<u32>]>,
+    pub halftone: Halftone,
+    /// Apply the profile's calibration: true when printing, false for
+    /// previews.
+    pub calibrate: bool,
+}
+
+/// The 1-bit pages a command-language printer receives for `document`,
+/// one at a time: placed on the profile's media at its dpi, trimmed on
+/// continuous media and calibrated when asked (see the module docs).
+/// Returns the number of pages.
+///
+/// Errors: `media_required` (profile without media), plus those of
+/// [`render_pages`] and `on_page`.
+pub fn media_bitmaps(
+    document: &Document,
+    profile: &PrinterProfile,
+    render: &MediaRender<'_>,
+    on_page: &mut dyn FnMut(Bitmap) -> Result<(), AgentError>,
+) -> Result<u32, AgentError> {
+    let media = required_media(profile)?;
+    let calibration = if render.calibrate {
+        profile.calibration
+    } else {
+        Calibration::default()
+    };
+    let request = RasterRequest {
+        dpi_x: profile.dpi,
+        dpi_y: profile.dpi,
+        page: TargetPage {
+            width_mm: media.width_mm,
+            height_mm: media.height_mm,
+        },
+        orientation: render.orientation,
+        scale: render.scale,
+        pages: render.pages.map(<[_]>::to_vec),
+        color: false,
+    };
+    let adjust = Adjust::new(&calibration, profile.dpi);
+    let trailer = (media.height_mm.is_none())
+        .then(|| (CONTINUOUS_TRAILER_MM * f64::from(profile.dpi) / 25.4).round() as u32);
+    render_adjusted(document, &request, &adjust, &mut |page| {
+        let mut bitmap = to_bitmap(&page, render.halftone);
+        drop(page);
+        if let Some(trailer) = trailer {
+            trim_bottom(&mut bitmap, trailer);
+        }
+        if calibration.rotate180 {
+            rotate180(&mut bitmap);
+        }
+        on_page(bitmap)
+    })
+}
+
+fn required_media(profile: &PrinterProfile) -> Result<&Media, AgentError> {
+    profile.media.as_ref().ok_or_else(|| {
+        AgentError::new(
+            ErrorCode::MediaRequired,
+            "set the loaded label or receipt size in the printer profile to print documents",
+        )
+    })
+}
+
+/// Removes white rows after the last row with a black dot, keeping
+/// `trailer` of them (fewer when the page has fewer); a blank page keeps
+/// `trailer` rows, at least one.
+fn trim_bottom(bitmap: &mut Bitmap, trailer: u32) {
+    let content = match bitmap.stride {
+        0 => 0,
+        stride => bitmap
+            .bits
+            .rchunks_exact(stride)
+            .position(|row| row.iter().any(|&byte| byte != 0))
+            .map_or(0, |blank| bitmap.height - blank as u32),
+    };
+    let height = content.saturating_add(trailer).max(1).min(bitmap.height);
+    bitmap.height = height;
+    bitmap.bits.truncate(bitmap.stride * height as usize);
+}
+
+/// Turns a 1-bit page by 180°, keeping the row padding at the row ends.
+fn rotate180(bitmap: &mut Bitmap) {
+    let stride = bitmap.stride;
+    // Reversing all bytes reverses the rows and the bytes within each row;
+    // reversing the bits of each byte completes the mirror.
+    bitmap.bits.reverse();
+    for byte in &mut bitmap.bits {
+        *byte = byte.reverse_bits();
+    }
+    // The padding bits (zero) now lead each row; shift them to its end.
+    let pad = (stride * 8).saturating_sub(bitmap.width as usize) as u32;
+    if pad == 0 {
+        return;
+    }
+    for row in bitmap.bits.chunks_exact_mut(stride) {
+        for index in 0..stride {
+            let next = row.get(index + 1).copied().unwrap_or(0);
+            row[index] = (row[index] << pad) | (next >> (8 - pad));
+        }
+    }
+}
+
+/// Calibration of a placement: a stretch about the page's top-left corner
+/// (factors) and a shift in target pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Adjust {
+    stretch_x: f64,
+    stretch_y: f64,
+    shift_x: f64,
+    shift_y: f64,
+}
+
+impl Adjust {
+    const IDENTITY: Self = Self {
+        stretch_x: 1.0,
+        stretch_y: 1.0,
+        shift_x: 0.0,
+        shift_y: 0.0,
+    };
+
+    fn new(calibration: &Calibration, dpi: u16) -> Self {
+        let pixels_per_mm = f64::from(dpi) / 25.4;
+        Self {
+            stretch_x: f64::from(calibration.scale_x_percent) / 100.0,
+            stretch_y: f64::from(calibration.scale_y_percent) / 100.0,
+            // Whole dots, like native labels.
+            shift_x: (f64::from(calibration.offset_x_mm) * pixels_per_mm).round(),
+            shift_y: (f64::from(calibration.offset_y_mm) * pixels_per_mm).round(),
+        }
     }
 }
 
@@ -167,8 +332,10 @@ pub fn to_bitmap(page: &PageRaster, halftone: Halftone) -> Bitmap {
 }
 
 /// Full pipeline for printers fed with command-language bytes: renders the
-/// document onto the profile's media, converts to 1-bit and encodes every
-/// page in the profile's language. Returns the bytes and the page count.
+/// document onto the profile's media, converts to 1-bit, applies the
+/// profile's calibration (scale, offsets, 180° turn, darkness, speed) and
+/// encodes every page in the profile's language; continuous media keep
+/// only the printed rows plus 2 mm. Returns the bytes and the page count.
 ///
 /// Copies are collated: page 1..n is sent once per copy. A single page uses
 /// the printer's own count where the language has one (TSPL, ZPL, CPCL).
@@ -184,28 +351,22 @@ pub fn document_to_commands(
     halftone: Halftone,
     copies: u16,
 ) -> Result<(Vec<u8>, u32), AgentError> {
-    let media = profile.media.as_ref().ok_or_else(|| {
-        AgentError::new(
-            ErrorCode::MediaRequired,
-            "set the loaded label or receipt size in the printer profile to print documents",
-        )
-    })?;
-    let mut job = BitmapJob::new(profile.language, profile.dpi, media, copies)?;
-    let request = RasterRequest {
-        dpi_x: profile.dpi,
-        dpi_y: profile.dpi,
-        page: TargetPage {
-            width_mm: media.width_mm,
-            height_mm: media.height_mm,
-        },
+    let media = required_media(profile)?;
+    let mut job = BitmapJob::new(
+        profile.language,
+        profile.dpi,
+        media,
+        &profile.calibration,
+        copies,
+    )?;
+    let render = MediaRender {
         orientation,
         scale,
-        pages: pages.map(<[_]>::to_vec),
-        color: false,
+        pages,
+        halftone,
+        calibrate: true,
     };
-    let count = render_pages(document, &request, &mut |page| {
-        job.page(&to_bitmap(&page, halftone))
-    })?;
+    let count = media_bitmaps(document, profile, &render, &mut |bitmap| job.page(&bitmap))?;
     Ok((job.finish(), count))
 }
 
@@ -231,7 +392,7 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
 }
 
 /// Expands the 1-based page selection of a document with `count` pages.
-fn select_pages(
+pub(crate) fn select_pages(
     count: u32,
     ranges: Option<&[RangeInclusive<u32>]>,
 ) -> Result<Vec<u32>, AgentError> {
@@ -298,10 +459,16 @@ impl Placement {
     }
 }
 
-/// Places content of `width_mm` x `height_mm` (natural orientation).
+/// Places content of `width_mm` x `height_mm` (natural orientation), then
+/// applies `adjust` to the placed page.
 ///
 /// Errors: `render_failed` for unusable sizes or pages above the pixel caps.
-fn place(width_mm: f64, height_mm: f64, request: &RasterRequest) -> Result<Placement, AgentError> {
+fn place(
+    width_mm: f64,
+    height_mm: f64,
+    request: &RasterRequest,
+    adjust: &Adjust,
+) -> Result<Placement, AgentError> {
     let page = request.page;
     let page_width_mm = f64::from(page.width_mm);
     let page_height_mm = page.height_mm.map(f64::from);
@@ -352,9 +519,12 @@ fn place(width_mm: f64, height_mm: f64, request: &RasterRequest) -> Result<Place
                 Scale::Actual => 1.0,
                 Scale::Fit | Scale::Fill => page_width / content_width,
             };
-            (factor, (content_height * factor).round().max(1.0))
+            // The roll follows the stretched and shifted content.
+            let height = content_height * factor * adjust.stretch_y + adjust.shift_y;
+            (factor, height.round().max(1.0))
         }
     };
+    let placed_height = content_height * factor * adjust.stretch_y;
     if !(1.0..=f64::from(MAX_PAGE_WIDTH)).contains(&page_width)
         || !(1.0..=MAX_PAGE_PIXELS as f64).contains(&page_height)
         || page_width * page_height > MAX_PAGE_PIXELS as f64
@@ -364,11 +534,17 @@ fn place(width_mm: f64, height_mm: f64, request: &RasterRequest) -> Result<Place
             MAX_PAGE_PIXELS / 1_000_000
         )));
     }
+    // Centred placements before the calibration, which stretches about the
+    // page's top-left corner and then shifts.
     let (left, top) = match request.scale {
         Scale::Actual => (0.0, 0.0),
         Scale::Fit | Scale::Fill => (
             (page_width - content_width * factor) / 2.0,
-            (page_height - content_height * factor) / 2.0,
+            match page_height_mm {
+                Some(_) => (page_height - content_height * factor) / 2.0 * adjust.stretch_y,
+                // Centres the rounding of the roll length.
+                None => (page_height - placed_height - adjust.shift_y) / 2.0,
+            },
         ),
     };
     Ok(Placement {
@@ -376,10 +552,10 @@ fn place(width_mm: f64, height_mm: f64, request: &RasterRequest) -> Result<Place
         width: page_width as u32,
         height: page_height as u32,
         rotate,
-        scale_x: pixels_per_mm_x * factor,
-        scale_y: pixels_per_mm_y * factor,
-        left,
-        top,
+        scale_x: pixels_per_mm_x * factor * adjust.stretch_x,
+        scale_y: pixels_per_mm_y * factor * adjust.stretch_y,
+        left: left * adjust.stretch_x + adjust.shift_x,
+        top: top + adjust.shift_y,
     })
 }
 

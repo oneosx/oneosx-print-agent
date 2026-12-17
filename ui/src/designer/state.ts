@@ -19,8 +19,20 @@ const MAX_HISTORY = 200;
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 40;
 
-/** A partial update of any element kind (fields of other kinds are ignored by the renderer). */
-export type ElementPatch = Partial<Omit<TemplateElement, "type" | "id">> & Record<string, unknown>;
+/** Optional fields where `undefined` removes the field (back to its default). */
+export type Removable<T> = { [K in keyof T]?: T[K] | undefined };
+
+/**
+ * A partial update of any element kind (fields of other kinds are ignored by
+ * the renderer); `undefined` removes a field.
+ */
+export type ElementPatch = Removable<Omit<TemplateElement, "type" | "id">> & Record<string, unknown>;
+
+/** `{ ...value, ...patch }` without the fields `patch` sets to `undefined`. */
+export function withPatch<T extends object>(value: T, patch: Removable<T>): T {
+  const merged: Record<string, unknown> = { ...value, ...patch };
+  return Object.fromEntries(Object.entries(merged).filter(([, field]) => field !== undefined)) as T;
+}
 
 export interface DesignerState {
   template: PrintTemplate;
@@ -45,14 +57,16 @@ export interface DesignerState {
 }
 
 export type DesignerAction =
-  | { type: "load"; template: PrintTemplate; sample?: unknown }
+  | { type: "load"; template: PrintTemplate; sample?: unknown; sampleText?: string; dirty?: boolean }
   | { type: "setName"; name: string }
-  | { type: "setPage"; page: Partial<TemplatePage> }
+  | { type: "setPage"; page: Removable<TemplatePage> }
   | { type: "add"; element: TemplateElement }
   | { type: "update"; ids: readonly string[]; patch: ElementPatch }
   | { type: "updateEach"; changes: Readonly<Record<string, ElementPatch>> }
   | { type: "remove"; ids: readonly string[] }
   | { type: "reorder"; ids: readonly string[]; to: "front" | "back" | "forward" | "backward" }
+  /** Moves one element to `index` in paint order (layers panel drag). */
+  | { type: "move"; id: string; index: number }
   | { type: "paste"; elements: readonly TemplateElement[] }
   | { type: "select"; ids: readonly string[]; additive?: boolean }
   | { type: "selectAll" }
@@ -108,7 +122,8 @@ function change(state: DesignerState, template: PrintTemplate): DesignerState {
 }
 
 function patchElement(element: TemplateElement, patch: ElementPatch): TemplateElement {
-  return { ...element, ...patch, type: element.type, id: element.id } as TemplateElement;
+  const next = withPatch<Record<string, unknown>>({ ...element }, patch);
+  return { ...next, type: element.type, id: element.id } as TemplateElement;
 }
 
 function reorder(
@@ -141,15 +156,19 @@ function reorder(
 export function designerReducer(state: DesignerState, action: DesignerAction): DesignerState {
   const { template } = state;
   switch (action.type) {
-    case "load":
-      return { ...initialState(action.template, action.sample ?? {}), zoom: state.zoom };
+    case "load": {
+      const loaded = { ...initialState(action.template, action.sample ?? {}), zoom: state.zoom };
+      if (action.dirty === true) loaded.dirty = true;
+      // A draft keeps its sample text as typed, even when it does not parse.
+      return action.sampleText === undefined ? loaded : designerReducer(loaded, { type: "setSample", text: action.sampleText });
+    }
     case "setName": {
       const named: PrintTemplate = { ...template, name: action.name };
       if (action.name === "") delete named.name;
       return change(state, named);
     }
     case "setPage":
-      return change(state, { ...template, page: { ...template.page, ...action.page } });
+      return change(state, { ...template, page: withPatch(template.page, action.page) });
     case "add":
       return {
         ...change(state, { ...template, elements: [...template.elements, action.element] }),
@@ -188,6 +207,15 @@ export function designerReducer(state: DesignerState, action: DesignerAction): D
     }
     case "reorder":
       return change(state, { ...template, elements: reorder(template.elements, new Set(action.ids), action.to) });
+    case "move": {
+      const from = template.elements.findIndex((e) => e.id === action.id);
+      const moved = template.elements[from];
+      const to = Math.min(Math.max(action.index, 0), template.elements.length - 1);
+      if (moved === undefined || from === to) return state;
+      const elements = template.elements.filter((e) => e.id !== action.id);
+      elements.splice(to, 0, moved);
+      return change(state, { ...template, elements });
+    }
     case "select": {
       const existing = new Set(template.elements.map((e) => e.id));
       const ids = action.ids.filter((id) => existing.has(id));
@@ -370,6 +398,11 @@ export function truthy(value: unknown): boolean {
   return value !== null && value !== undefined && typeof value === "object";
 }
 
+/** The record the canvas binds to: the first one when the sample is a list of records (one page each). */
+export function sampleRecord(sample: unknown): unknown {
+  return Array.isArray(sample) ? (sample[0] as unknown) : sample;
+}
+
 /** Leaf paths of `data` for the field picker (arrays contribute `path` and their first item's fields). */
 export function fieldPaths(data: unknown, prefix = "", depth = 0): string[] {
   if (depth > 6 || data === null || typeof data !== "object") return prefix === "" ? [] : [prefix];
@@ -414,6 +447,8 @@ const DRAFT_KEY = "oneosx.designer.draft";
 export interface Draft {
   template: PrintTemplate;
   sampleText: string;
+  /** Changed since it was last exported or copied. */
+  dirty: boolean;
 }
 
 export function loadDraft(): Draft | null {
@@ -422,7 +457,7 @@ export function loadDraft(): Draft | null {
     if (raw === null) return null;
     const draft = JSON.parse(raw) as Partial<Draft> | null;
     return draft?.template?.version === 1 && typeof draft.sampleText === "string"
-      ? { template: draft.template, sampleText: draft.sampleText }
+      ? { template: draft.template, sampleText: draft.sampleText, dirty: draft.dirty === true }
       : null;
   } catch {
     return null;

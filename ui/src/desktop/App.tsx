@@ -1,6 +1,7 @@
 import { TriangleAlert } from "lucide-react";
-import { useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 
+import { getDesignRequest, onAgentEvent, serverMode } from "../api";
 import { t } from "../i18n/desktop";
 import { AboutPage } from "./AboutPage";
 import { AccessPage } from "./AccessPage";
@@ -14,9 +15,12 @@ import { SettingsPage } from "./SettingsPage";
 import { Sidebar } from "./Sidebar";
 import { StoreProvider, useStore } from "./store";
 import { ToastProvider } from "./toast";
-import { ErrorMessage } from "./ui";
+import { ErrorMessage, Spinner } from "./ui";
 
-const PAGES = ["overview", "printers", "jobs", "access", "logs", "help", "settings", "about"] as const;
+// The designer is large and loads its own catalog; fetch it on first visit.
+const DesignerPage = lazy(() => import("../designer/DesignerPage"));
+
+const PAGES = ["overview", "printers", "jobs", "templates", "access", "logs", "help", "settings", "about"] as const;
 export type Page = (typeof PAGES)[number];
 
 // Kept for the window's lifetime so a reload (e.g. after changing the
@@ -58,31 +62,101 @@ function Shell() {
     storePage(next);
   };
 
+  useDesignRequests(setPageState);
+  const designer = page === "templates";
+
   return (
     <div className="relative flex h-full min-h-0 overflow-hidden">
       <Sidebar page={page} onNavigate={setPage} />
-      <main className="flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
+      <main
+        className={`flex min-w-0 flex-1 flex-col ${
+          designer
+            ? "overflow-hidden"
+            : "overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable]"
+        }`}
+      >
         <LiveErrorBanner />
         <OriginRequests />
-        {/* Jobs and Logs fill the window and scroll inside; other pages grow
-            with their content so the main area scrolls. */}
-        <div
-          className={`mx-auto flex w-full max-w-5xl flex-col px-6 pt-7 pb-8 md:px-10 md:pt-8 ${
-            page === "jobs" || page === "logs" ? "min-h-0 flex-1" : "shrink-0 grow"
-          }`}
-        >
-          {page === "overview" && <OverviewPage onNavigate={setPage} />}
-          {page === "printers" && <PrintersPage />}
-          {page === "jobs" && <JobsPage />}
-          {page === "access" && <AccessPage />}
-          {page === "logs" && <LogsPage />}
-          {page === "help" && <HelpPage onNavigate={setPage} />}
-          {page === "settings" && <SettingsPage />}
-          {page === "about" && <AboutPage />}
-        </div>
+        {designer ? (
+          // The designer fills the whole area beside the sidebar and scrolls its own panes.
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center">
+                  <Spinner label={t("loading")} />
+                </div>
+              }
+            >
+              <DesignerPage />
+            </Suspense>
+          </div>
+        ) : (
+          <PageContent page={page} onNavigate={setPage} />
+        )}
       </main>
     </div>
   );
+}
+
+function PageContent({ page, onNavigate }: { page: Page; onNavigate: (page: Page) => void }) {
+  return (
+    // Jobs and Logs fill the window and scroll inside; other pages grow
+    // with their content so the main area scrolls.
+    <div
+      className={`mx-auto flex w-full max-w-5xl flex-col px-6 pt-7 pb-8 md:px-10 md:pt-8 ${
+        page === "jobs" || page === "logs" ? "min-h-0 flex-1" : "shrink-0 grow"
+      }`}
+    >
+      {page === "overview" && <OverviewPage onNavigate={onNavigate} />}
+      {page === "printers" && <PrintersPage />}
+      {page === "jobs" && <JobsPage />}
+      {page === "access" && <AccessPage />}
+      {page === "logs" && <LogsPage />}
+      {page === "help" && <HelpPage onNavigate={onNavigate} />}
+      {page === "settings" && <SettingsPage />}
+      {page === "about" && <AboutPage />}
+    </div>
+  );
+}
+
+/**
+ * Opens the designer when a web page asks for a design session: on the
+ * `designRequested` event, and at startup for a session opened before the
+ * window loaded. The server never hosts design sessions.
+ */
+function useDesignRequests(setPage: (page: Page) => void): void {
+  useEffect(() => {
+    if (serverMode) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const open = () => {
+      setPage("templates");
+      storePage("templates");
+    };
+    onAgentEvent((event) => {
+      if (event.type === "designRequested") open();
+    }).then(
+      (fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      },
+      () => {
+        // The store reports a failed event subscription.
+      },
+    );
+    getDesignRequest().then(
+      (request) => {
+        if (request && !disposed) open();
+      },
+      () => {
+        // The designer asks again when it opens and shows any error.
+      },
+    );
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [setPage]);
 }
 
 function LiveErrorBanner() {

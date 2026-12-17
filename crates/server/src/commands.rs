@@ -1,15 +1,21 @@
 //! `POST /admin/api/invoke/<command>`: the desktop's IPC commands over HTTP.
 //! Arguments and results are exactly what the UI passes to and gets from
 //! Tauri `invoke(command, args)` (`ui/src/api.ts`), so both shells share one
-//! UI. Shell-only behavior differs: settings have no `autostart`, and LAN
-//! access cannot be turned off.
+//! UI. Shell-only behavior differs: settings have no `autostart`, LAN
+//! access cannot be turned off, files are downloaded by the browser instead
+//! of saved through a dialog (`save_job_output` is
+//! `GET /admin/api/jobs/{id}/output`, `save_text_file` stays in the page),
+//! and web pages cannot open the designer (no design requests).
 
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use oneosx_print_agent::admin;
 use oneosx_print_agent::error::{AgentError, ErrorCode};
-use oneosx_print_agent::{NewNetworkPrinter, PrinterUpdate, SettingsUpdate};
+use oneosx_print_agent::template::{BarcodeRequest, PrintTemplate};
+use oneosx_print_agent::{JobRequest, NewNetworkPrinter, PrinterUpdate, SettingsUpdate, Source};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -62,6 +68,30 @@ struct Answer {
 #[derive(Deserialize)]
 struct UpdateSettings {
     update: SettingsUpdate,
+}
+
+#[derive(Deserialize)]
+struct SubmitJob {
+    request: JobRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewJob {
+    request: JobRequest,
+    #[serde(default)]
+    max_pages: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct RenderBarcode {
+    barcode: BarcodeRequest,
+}
+
+#[derive(Deserialize)]
+struct FinishDesign {
+    id: String,
+    template: Option<PrintTemplate>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +149,40 @@ pub async fn invoke(
             json(admin::test_print(agent, &id, TEST_LABEL_TITLE)?)
         }
         "list_jobs" => json(agent.jobs()),
+        "submit_job" => {
+            let SubmitJob { request } = parse(args)?;
+            let agent = agent.clone();
+            // Validating content (template images, PDFs) is CPU work.
+            json(blocking(move || agent.submit(request, Source::Local)).await?)
+        }
+        "preview_job" => {
+            let PreviewJob { request, max_pages } = parse(args)?;
+            json(agent.preview(request, Source::Local, max_pages).await?)
+        }
+        "job_thumbnail" => {
+            let Id { id } = parse(args)?;
+            let png = agent.job_thumbnail(&id, None)?;
+            json(format!("data:image/png;base64,{}", STANDARD.encode(png)))
+        }
+        "job_output" => {
+            let Id { id } = parse(args)?;
+            json(admin::job_output_view(agent, &id)?)
+        }
+        "render_barcode" => {
+            let RenderBarcode { barcode } = parse(args)?;
+            json(agent.render_barcode(&barcode)?)
+        }
+        "print_calibration_page" => {
+            let Id { id } = parse(args)?;
+            json(admin::print_calibration_page(agent, id).await?)
+        }
+        // The server never enables design requests: always `null`, and
+        // finishing fails with `design_unavailable`.
+        "get_design_request" => json(agent.design_request()),
+        "finish_design" => {
+            let FinishDesign { id, template } = parse(args)?;
+            json(agent.finish_design(&id, template)?)
+        }
         "cancel_job" => {
             let Id { id } = parse(args)?;
             json(agent.cancel_job(&id)?)
@@ -161,6 +225,14 @@ pub async fn invoke(
             format!("no command {command:?}"),
         )),
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, AgentError> + Send + 'static,
+) -> Result<T, AgentError> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))?
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, AgentError> {

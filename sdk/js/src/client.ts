@@ -8,19 +8,28 @@ import type {
   JobRecord,
   JobState,
   PairResult,
+  Preview,
   PrintContent,
   PrintRequest,
+  PrintTemplate,
   Printer,
+  TemplateData,
 } from "./types";
 
 export interface ConnectOptions {
-  /** Agent address, e.g. `location.origin` on the phone page. Skips port probing. */
+  /** One agent address, e.g. `location.origin` on the phone page. Skips port probing. */
   baseUrl?: string;
+  /**
+   * Agent addresses in order of preference, e.g. this computer first, then a print server. The
+   * first one that answers wins; `agent.reconnect()` chooses again. Skips port probing; exclusive
+   * with `baseUrl`. Each agent authorizes this page (or issues its token) on its own.
+   */
+  endpoints?: readonly string[];
   /** Probing: loopback by default. `localhost` may resolve to IPv6 while the agent listens on IPv4. */
   host?: string;
   /** Probing: ports to try. */
   ports?: readonly number[];
-  /** Per-port (or `baseUrl`) health check timeout. Default 1500 ms. */
+  /** Health check timeout per port or endpoint; all are checked at once. Default 1500 ms. */
   timeoutMs?: number;
   /** Device token from `pair()`: requests use bearer auth and no authorize step runs. */
   token?: string;
@@ -31,6 +40,31 @@ export interface ConnectOptions {
   authorize?: boolean;
   /** Override for tests or non-browser runtimes. */
   fetch?: typeof fetch;
+  /** Stops connecting (rejects with the signal's reason). */
+  signal?: AbortSignal;
+}
+
+export interface ReconnectOptions {
+  /** Stops choosing (rejects with the signal's reason); the current agent stays in use. */
+  signal?: AbortSignal;
+}
+
+export interface PreviewOptions {
+  /** Pages to render, 1..=50. Default 10. */
+  maxPages?: number;
+  /** Stops waiting (rejects with the signal's reason). */
+  signal?: AbortSignal;
+}
+
+export interface DesignOptions {
+  /** Template to edit. Absent: the operator starts a new one. */
+  template?: PrintTemplate;
+  /** Sample data for the designer's canvas and preview. */
+  data?: TemplateData;
+  /** Shown to the operator, e.g. "快递面单". */
+  title?: string;
+  /** Closes the designer without saving (rejects with the signal's reason). */
+  signal?: AbortSignal;
 }
 
 export interface PairOptions {
@@ -60,14 +94,59 @@ export interface DoneOptions {
 }
 
 export interface Agent {
-  /** The agent's HTTP address, or `bluetooth:<device id>` for an agent reached over Bluetooth. */
-  readonly baseUrl: string;
+  /**
+   * The agent in use: its HTTP address, or `bluetooth:<device id>` for an agent reached over
+   * Bluetooth. Changes only in `reconnect()`.
+   */
+  readonly endpoint: string;
   readonly version: string;
+  /**
+   * Chooses the agent again like `connect()` did: the first of `endpoints` (or the probed ports)
+   * that answers. Live subscriptions move to it; `Job` handles keep talking to the agent that has
+   * their job. Over Bluetooth, re-establishes the link to the same device.
+   *
+   * Nothing is ever resubmitted to another agent: a job that may have reached one agent printing
+   * again on another would print twice.
+   *
+   * @throws {PrintAgentError} like `connect()`; the current agent then stays in use.
+   */
+  reconnect(options?: ReconnectOptions): Promise<void>;
   printers(): Promise<Printer[]>;
   /** What a printer supports for document jobs. */
   capabilities(printerId: string): Promise<Capabilities>;
   /** Queues a job and returns without waiting for it to print. */
   print(request: PrintRequest): Promise<Job>;
+  /**
+   * Renders a pdf, image, html or template job as page images without printing it. Validated like
+   * `print()` (`idempotencyKey` is not sent). Not available over Bluetooth.
+   *
+   * @throws {PrintAgentError} `preview_unavailable` for other content; the errors of `print()`.
+   */
+  preview(request: PrintRequest, options?: PreviewOptions): Promise<Preview>;
+  /**
+   * Page 1 of a printed job as a PNG (longest side 320 px), when `record.thumbnail` is true. Not
+   * available over Bluetooth.
+   *
+   * @throws {PrintAgentError} `output_unavailable` when none is kept; `job_not_found`.
+   */
+  jobThumbnail(id: string): Promise<Blob>;
+  /**
+   * The exact bytes sent to the printer (`record.output`): commands (`application/octet-stream`), a
+   * PDF or the image. Kept for the latest 20 jobs. Not available over Bluetooth.
+   *
+   * @throws {PrintAgentError} `output_unavailable` when none is kept; `job_not_found`.
+   */
+  jobOutput(id: string): Promise<Blob>;
+  /**
+   * Opens the template designer on the agent's computer and resolves with the template once the
+   * operator saves it. Waits as long as the operator works (up to 2 h). Only for web pages the
+   * operator authorized, not over Bluetooth or with a device token.
+   *
+   * @throws {PrintAgentError} `design_canceled` when the operator closes it without saving;
+   * `design_busy` while another page is designing; `design_unavailable` on the server edition;
+   * `wait_timeout` after 2 h.
+   */
+  design(options?: DesignOptions): Promise<PrintTemplate>;
   /** This client's own jobs, newest first. */
   jobs(): Promise<JobRecord[]>;
   job(id: string): Promise<Job>;
@@ -112,40 +191,19 @@ const STREAM_STALL_MS = 45_000;
 const MAX_TIMER_MS = 2_147_483_647;
 
 /**
- * Connects to the agent. Without `baseUrl` all ports are probed in parallel on `host`; the lowest
- * port that answers as the agent wins, because the agent binds the first free one.
+ * Connects to the agent. With `endpoints` (or `baseUrl`) the first address that answers as the
+ * agent wins. Otherwise all ports are probed on `host`; the lowest port that answers wins, because
+ * the agent binds the first free one. All addresses are checked at once, so a dead one costs at
+ * most `timeoutMs`.
  *
  * @throws {PrintAgentError} `agent_not_found` when nothing answers as the agent; authorization
  * errors (`origin_denied`, `authorization_timeout`, …) from the authorize step.
  */
 export async function connect(options: ConnectOptions = {}): Promise<Agent> {
-  const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
-  const timeoutMs = options.timeoutMs ?? 1500;
-
-  let found: { baseUrl: string; version: string } | null;
-  if (options.baseUrl !== undefined) {
-    const baseUrl = options.baseUrl.replace(/\/+$/, "");
-    const version = await healthCheck(fetchFn, baseUrl, timeoutMs);
-    if (version === null) {
-      throw new PrintAgentError("agent_not_found", `No print agent answered at ${baseUrl}.`);
-    }
-    found = { baseUrl, version };
-  } else {
-    const { host = "127.0.0.1", ports = DEFAULT_PORTS } = options;
-    found = await probe(fetchFn, host, ports, timeoutMs);
-    if (!found) {
-      throw new PrintAgentError(
-        "agent_not_found",
-        `No print agent answered on ${host} ports ${ports.join(", ")}. Make sure it is running on this computer.`,
-      );
-    }
-  }
-
-  const http = new Http(found.baseUrl, options.token, fetchFn);
-  if (options.token === undefined && options.authorize !== false) {
-    await http.json("POST", "/authorize");
-  }
-  return new AgentClient(found.baseUrl, found.version, http, new EventHub(http));
+  const locator = new Locator(options);
+  const found = await locator.find(options.signal);
+  const http = await locator.open(found.endpoint, options.signal);
+  return new HttpAgentClient(found, http, locator);
 }
 
 /**
@@ -163,27 +221,79 @@ export async function pair(
   return http.json<PairResult>("POST", "/pair", { body: { code, deviceName } });
 }
 
-async function probe(
-  fetchFn: typeof fetch,
-  host: string,
-  ports: readonly number[],
-  timeoutMs: number,
-): Promise<{ baseUrl: string; version: string } | null> {
-  const results = await Promise.all(
-    ports.map(async (port) => {
-      const baseUrl = `http://${host}:${String(port)}`;
-      const version = await healthCheck(fetchFn, baseUrl, timeoutMs);
-      return version === null ? null : { baseUrl, version };
-    }),
-  );
-  return results.find((result) => result !== null) ?? null;
+interface Found {
+  endpoint: string;
+  version: string;
 }
 
-/** The agent's version, or null when `baseUrl` does not answer as a compatible agent. */
-async function healthCheck(fetchFn: typeof fetch, baseUrl: string, timeoutMs: number): Promise<string | null> {
+/** Where `connect()` looks for the agent; kept for `reconnect()`. */
+class Locator {
+  readonly #fetch: typeof fetch;
+  readonly #endpoints: readonly string[];
+  readonly #notFound: string;
+  readonly #timeoutMs: number;
+  readonly #token: string | undefined;
+  readonly #authorize: boolean;
+
+  constructor(options: ConnectOptions) {
+    if (options.baseUrl !== undefined && options.endpoints !== undefined) {
+      throw new TypeError("Pass either baseUrl or endpoints, not both.");
+    }
+    const listed = options.endpoints ?? (options.baseUrl === undefined ? undefined : [options.baseUrl]);
+    if (listed) {
+      if (listed.length === 0) throw new RangeError("endpoints must not be empty");
+      this.#endpoints = listed.map((endpoint) => endpoint.replace(/\/+$/, ""));
+      this.#notFound = `No print agent answered at ${this.#endpoints.join(", ")}.`;
+    } else {
+      const { host = "127.0.0.1", ports = DEFAULT_PORTS } = options;
+      this.#endpoints = ports.map((port) => `http://${host}:${String(port)}`);
+      this.#notFound = `No print agent answered on ${host} ports ${ports.join(", ")}. Make sure it is running on this computer.`;
+    }
+    this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#timeoutMs = options.timeoutMs ?? 1500;
+    this.#token = options.token;
+    this.#authorize = options.token === undefined && options.authorize !== false;
+  }
+
+  /**
+   * Checks every address at once and returns the first in order that answers as the agent: it
+   * waits for earlier addresses only, and stops the checks still running once one wins.
+   */
+  async find(signal: AbortSignal | undefined): Promise<Found> {
+    signal?.throwIfAborted();
+    const done = new AbortController();
+    const stop = signal ? AbortSignal.any([signal, done.signal]) : done.signal;
+    const checks = this.#endpoints.map((endpoint) => healthCheck(this.#fetch, endpoint, this.#timeoutMs, stop));
+    try {
+      for (const [index, check] of checks.entries()) {
+        const version = await check;
+        signal?.throwIfAborted();
+        if (version !== null) return { endpoint: this.#endpoints[index] as string, version };
+      }
+    } finally {
+      done.abort();
+    }
+    throw new PrintAgentError("agent_not_found", this.#notFound);
+  }
+
+  /** The transport to `endpoint`, after this page's origin is authorized there (unless a token is used). */
+  async open(endpoint: string, signal: AbortSignal | undefined): Promise<Http> {
+    const http = new Http(endpoint, this.#token, this.#fetch);
+    if (this.#authorize) await http.json("POST", "/authorize", { signal });
+    return http;
+  }
+}
+
+/** The agent's version, or null when `baseUrl` does not answer as a compatible agent in time. */
+async function healthCheck(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  timeoutMs: number,
+  stop: AbortSignal,
+): Promise<string | null> {
   try {
     const response = await fetchFn(`${baseUrl}/api/${API_VERSION}/health`, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), stop]),
       cache: "no-store",
       credentials: "omit",
     });
@@ -245,6 +355,17 @@ class Http implements Transport {
     }
     if (!response.ok) throw await errorFromResponse(response);
     return response;
+  }
+
+  /** GETs a binary resource. */
+  async blob(path: string, options: RequestOptions = {}): Promise<Blob> {
+    const response = await this.send("GET", path, options);
+    try {
+      return await response.blob();
+    } catch (error) {
+      if (options.signal?.aborted) throw options.signal.reason;
+      throw new PrintAgentError("network_error", "The connection to the print agent dropped.", { cause: error });
+    }
   }
 
   async json<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
@@ -372,47 +493,146 @@ async function toWireRequest(request: PrintRequest): Promise<Record<string, unkn
   return body;
 }
 
-/** The `Agent` over any transport; `events` decides between a live stream and polling. */
-export class AgentClient implements Agent {
-  readonly baseUrl: string;
-  readonly version: string;
-  readonly #http: Transport;
-  readonly #events: Events;
+interface Subscription {
+  readonly handlers: SubscribeHandlers;
+  unsubscribe: () => void;
+}
 
-  constructor(baseUrl: string, version: string, transport: Transport, events: Events) {
-    this.baseUrl = baseUrl;
-    this.version = version;
-    this.#http = transport;
+/**
+ * The `Agent` over any transport; `events` decides between a live stream and polling. Subclasses
+ * add what depends on the transport.
+ */
+export abstract class AgentClient<T extends Transport = Transport> implements Agent {
+  #endpoint: string;
+  #version: string;
+  #transport: T;
+  #events: Events;
+  readonly #subscriptions = new Set<Subscription>();
+
+  constructor(endpoint: string, version: string, transport: T, events: Events) {
+    this.#endpoint = endpoint;
+    this.#version = version;
+    this.#transport = transport;
     this.#events = events;
   }
 
+  get endpoint(): string {
+    return this.#endpoint;
+  }
+
+  get version(): string {
+    return this.#version;
+  }
+
+  protected get transport(): T {
+    return this.#transport;
+  }
+
+  /** Switches to another connection; live subscriptions move to its events. */
+  protected use(endpoint: string, version: string, transport: T = this.#transport, events: Events = this.#events): void {
+    this.#endpoint = endpoint;
+    this.#version = version;
+    this.#transport = transport;
+    if (events === this.#events) return;
+    this.#events = events;
+    for (const subscription of this.#subscriptions) {
+      subscription.unsubscribe();
+      subscription.unsubscribe = events.subscribe(subscription.handlers);
+    }
+  }
+
+  abstract reconnect(options?: ReconnectOptions): Promise<void>;
+  abstract preview(request: PrintRequest, options?: PreviewOptions): Promise<Preview>;
+  abstract jobThumbnail(id: string): Promise<Blob>;
+  abstract jobOutput(id: string): Promise<Blob>;
+  abstract design(options?: DesignOptions): Promise<PrintTemplate>;
+
   async printers(): Promise<Printer[]> {
-    return (await this.#http.json<{ printers: Printer[] }>("GET", "/printers")).printers;
+    return (await this.#transport.json<{ printers: Printer[] }>("GET", "/printers")).printers;
   }
 
   async capabilities(printerId: string): Promise<Capabilities> {
-    return this.#http.json<Capabilities>(
+    return this.#transport.json<Capabilities>(
       "GET",
       `/printers/${encodeURIComponent(printerId)}/capabilities`,
     );
   }
 
   async print(request: PrintRequest): Promise<Job> {
-    const record = await this.#http.json<JobRecord>("POST", "/jobs", { body: await toWireRequest(request) });
-    return new JobHandle(record, this.#http, this.#events);
+    // Bound to this connection: a job is never resubmitted to another agent.
+    const transport = this.#transport;
+    const events = this.#events;
+    const record = await transport.json<JobRecord>("POST", "/jobs", { body: await toWireRequest(request) });
+    return new JobHandle(record, transport, events);
   }
 
   async jobs(): Promise<JobRecord[]> {
-    return (await this.#http.json<{ jobs: JobRecord[] }>("GET", "/jobs")).jobs;
+    return (await this.#transport.json<{ jobs: JobRecord[] }>("GET", "/jobs")).jobs;
   }
 
   async job(id: string): Promise<Job> {
-    const record = await this.#http.json<JobRecord>("GET", jobPath(id));
-    return new JobHandle(record, this.#http, this.#events);
+    const transport = this.#transport;
+    const events = this.#events;
+    const record = await transport.json<JobRecord>("GET", jobPath(id));
+    return new JobHandle(record, transport, events);
   }
 
   subscribe(handlers: SubscribeHandlers): () => void {
-    return this.#events.subscribe(handlers);
+    const subscription: Subscription = { handlers, unsubscribe: this.#events.subscribe(handlers) };
+    this.#subscriptions.add(subscription);
+    return () => {
+      if (this.#subscriptions.delete(subscription)) subscription.unsubscribe();
+    };
+  }
+}
+
+/** The agent over HTTP, with failover between `endpoints` on `reconnect()`. */
+class HttpAgentClient extends AgentClient<Http> {
+  readonly #locator: Locator;
+
+  constructor(found: Found, http: Http, locator: Locator) {
+    super(found.endpoint, found.version, http, new EventHub(http));
+    this.#locator = locator;
+  }
+
+  async reconnect(options: ReconnectOptions = {}): Promise<void> {
+    const found = await this.#locator.find(options.signal);
+    if (found.endpoint === this.endpoint) {
+      this.use(found.endpoint, found.version);
+      return;
+    }
+    const http = await this.#locator.open(found.endpoint, options.signal);
+    this.use(found.endpoint, found.version, http, new EventHub(http));
+  }
+
+  async preview(request: PrintRequest, options: PreviewOptions = {}): Promise<Preview> {
+    const body = await toWireRequest(request);
+    // A preview never queues, so it has nothing to deduplicate.
+    delete body.idempotencyKey;
+    if (options.maxPages !== undefined) body.maxPages = options.maxPages;
+    return this.transport.json<Preview>("POST", "/preview", { body, signal: options.signal });
+  }
+
+  jobThumbnail(id: string): Promise<Blob> {
+    return this.transport.blob(`${jobPath(id)}/thumbnail`, { accept: "image/png" });
+  }
+
+  jobOutput(id: string): Promise<Blob> {
+    return this.transport.blob(`${jobPath(id)}/output`, { accept: "*/*" });
+  }
+
+  async design(options: DesignOptions = {}): Promise<PrintTemplate> {
+    const body: Record<string, unknown> = {};
+    if (options.template !== undefined) body.template = options.template;
+    if (options.data !== undefined) body.data = options.data;
+    if (options.title !== undefined) body.title = options.title;
+    // Long poll: the agent answers when the operator saves or closes the designer. Aborting the
+    // request closes the designer on the agent's side.
+    const result = await this.transport.json<{ template: PrintTemplate }>("POST", "/design", {
+      body,
+      signal: options.signal,
+    });
+    return result.template;
   }
 }
 

@@ -92,6 +92,7 @@ pub enum ContentType {
     Pdf,
     Image,
     Html,
+    Template,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +117,13 @@ pub enum JobContent {
         #[serde(alias = "data")]
         html: String,
     },
+    /// A print template filled with `data`: one page per record of an
+    /// array, one page for an object or no data. Printed like HTML.
+    Template {
+        template: Box<crate::template::PrintTemplate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
+    },
 }
 
 impl JobContent {
@@ -127,13 +135,14 @@ impl JobContent {
             Self::Pdf { .. } => ContentType::Pdf,
             Self::Image { .. } => ContentType::Image,
             Self::Html { .. } => ContentType::Html,
+            Self::Template { .. } => ContentType::Template,
         }
     }
 
     pub fn is_document(&self) -> bool {
         matches!(
             self,
-            Self::Pdf { .. } | Self::Image { .. } | Self::Html { .. }
+            Self::Pdf { .. } | Self::Image { .. } | Self::Html { .. } | Self::Template { .. }
         )
     }
 }
@@ -187,9 +196,70 @@ pub struct JobRecord {
     /// Live spooler status, while `submitted` and still tracked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spooler: Option<Vec<SpoolerJobStatus>>,
+    /// A page-1 thumbnail is kept ([`Agent::job_thumbnail`]).
+    ///
+    /// [`Agent::job_thumbnail`]: crate::Agent::job_thumbnail
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thumbnail: bool,
+    /// What was sent to the printer is kept ([`Agent::job_output`]).
+    ///
+    /// [`Agent::job_output`]: crate::Agent::job_output
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputInfo>,
     pub source: Source,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// What was kept of a job's output: the kind of bytes and their length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputInfo {
+    pub kind: OutputKind,
+    pub size: u64,
+}
+
+/// The bytes a job sent to its printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    /// Raw bytes, encoded text or label commands, or the command-language
+    /// bytes a document was rasterized into.
+    Commands,
+    Pdf,
+    /// A PNG or JPEG image, as sent.
+    Image,
+}
+
+impl OutputKind {
+    /// File extension of the output: `pdf`, `png`, `jpg` or `prn`.
+    /// `bytes` decides PNG or JPEG for images.
+    pub fn extension(self, bytes: &[u8]) -> &'static str {
+        match self {
+            Self::Commands => "prn",
+            Self::Pdf => "pdf",
+            Self::Image if is_png(bytes) => "png",
+            Self::Image => "jpg",
+        }
+    }
+
+    /// MIME type of the output. `bytes` decides PNG or JPEG for images.
+    pub fn mime(self, bytes: &[u8]) -> &'static str {
+        match self {
+            Self::Commands => "application/octet-stream",
+            Self::Pdf => "application/pdf",
+            Self::Image if is_png(bytes) => "image/png",
+            Self::Image => "image/jpeg",
+        }
+    }
+}
+
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
 }
 
 impl JobRecord {
@@ -251,7 +321,7 @@ pub(crate) fn validate(request: JobRequest) -> Result<ValidRequest, AgentError> 
     }
     if request.options.is_some() && !request.content.is_document() {
         return Err(bad_request(
-            "options are only supported for pdf, image and html jobs",
+            "options are only supported for pdf, image, html and template jobs",
         ));
     }
     Ok(ValidRequest {
@@ -291,9 +361,13 @@ pub(crate) fn encode_content(
             check_size(bytes.len())?;
             Ok(bytes)
         }
-        JobContent::Pdf { .. } | JobContent::Image { .. } | JobContent::Html { .. } => Err(
-            AgentError::new(ErrorCode::Internal, "document content has no byte encoding"),
-        ),
+        JobContent::Pdf { .. }
+        | JobContent::Image { .. }
+        | JobContent::Html { .. }
+        | JobContent::Template { .. } => Err(AgentError::new(
+            ErrorCode::Internal,
+            "document content has no byte encoding",
+        )),
     }
 }
 
@@ -483,6 +557,8 @@ mod tests {
             pages: None,
             tracking: false,
             spooler: None,
+            thumbnail: false,
+            output: None,
             source: Source::Device {
                 device_id: "dev_1".to_owned(),
                 device_name: "iPhone".to_owned(),

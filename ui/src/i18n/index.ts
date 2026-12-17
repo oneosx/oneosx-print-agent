@@ -25,7 +25,7 @@ export type Lang = (typeof LANGUAGES)[number]["tag"];
 /** The language in use; set once by `initI18n`. */
 export let lang: Lang = "en";
 
-export type Surface = "desktop" | "mobile" | "errors";
+export type Surface = "desktop" | "mobile" | "errors" | "designer";
 
 export type Params = Record<string, string | number>;
 
@@ -101,12 +101,20 @@ function matchLanguage(tag: string): Lang | null {
 export async function initI18n(preference: Lang | null, surfaces: readonly Surface[]): Promise<void> {
   lang = resolveLanguage(preference);
   document.documentElement.lang = lang;
+  await loadSurfaces(surfaces);
+}
+
+/**
+ * Loads more catalogs in the language `initI18n` chose, for pages loaded
+ * lazily (the template designer loads `designer` before its first `t()`).
+ */
+export async function loadSurfaces(surfaces: readonly Surface[]): Promise<void> {
   await Promise.all(
     surfaces.map(async (surface) => {
       const load = loaders[`./locales/${lang}/${surface}.ts`];
       // Every language in LANGUAGES ships every surface; a gap is a build bug.
       if (!load) throw new Error(`missing catalog locales/${lang}/${surface}.ts`);
-      catalogs[surface] = (await load()).default;
+      catalogs[surface] ??= (await load()).default;
     }),
   );
 }

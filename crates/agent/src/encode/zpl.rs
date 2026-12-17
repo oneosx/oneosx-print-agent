@@ -3,16 +3,20 @@
 //! Labels (CRLF between commands, text in the profile encoding):
 //!
 //! ```text
+//! ~SD<2d>                                (calibration darkness d, two digits)
 //! ^XA
 //! ^CI28                                  (utf-8; ^CI0 otherwise)
 //! ^PW<width dots>
 //! ^LL<height dots>
 //! ^LH0,0
+//! ^PR<s>                                 (calibration speed s)
+//! ^POI                                   (calibration rotate180)
 //! ^FOx,y^A0N,<24m>,<16m>^FH^FD<row>^FS     (per wrapped row)
 //! ^FOx,y^BY<narrow>^BCN,<12 mm>,Y,N,N^FH^FD<value>^FS
 //!   or ^FOx,y^BQN,2,<cell>^FH^FDMA,<value>^FS
 //! ^PQ<copies>
 //! ^XZ
+//! ^XA^PON^XZ                             (after ^POI)
 //! ```
 //!
 //! Field data passes through `^FH`: the bytes `^`, `~` and `_` are written as
@@ -26,15 +30,24 @@
 //! printer with a CJK font assigned to font 0 (`^CW`).
 //!
 //! Pages are `^XA^PW<w>^LL<h>^LH0,0^FO0,0^GFA,<total>,<total>,<row bytes>,<data>^FS^PQ<copies>^XZ`
-//! with the rows in compressed ASCII hex, `1` = black.
+//! with the rows in compressed ASCII hex, `1` = black, preceded by `~SD<2d>`
+//! and with `^PR<s>` after `^XA` when calibrated.
+//!
+//! Calibration: offsets are added to every `^FO` (see
+//! [`super::encode_label`]). `^POI` turns the whole format, so coordinates
+//! stay relative to the content as it is read; the printer keeps `^PO`
+//! until told otherwise, so an empty format (which prints nothing) restores
+//! `^PON` afterwards. `~SD` takes darkness 0..=30, twice the calibration's
+//! 0..=15; `^PR` takes the speed in inches per second (1..=14). The printer
+//! keeps darkness and speed after the job.
 
 use std::io::Write as _;
 use std::ops::Range;
 
-use super::TextEncoding;
 use super::label::{Dialect, GLYPH_DOTS, Geometry};
+use super::{PrintSettings, TextEncoding};
 use crate::error::AgentError;
-use crate::model::LabelTemplate;
+use crate::model::{Calibration, LabelTemplate};
 use crate::raster::Bitmap;
 
 /// Largest `^BQ` magnification.
@@ -49,9 +62,24 @@ pub(super) fn render(
     label: &LabelTemplate,
     copies: u16,
     dpi: u16,
+    calibration: &Calibration,
     text: TextEncoding<'_>,
 ) -> Result<Vec<u8>, AgentError> {
-    super::label::render(label, copies, dpi, text, &mut Zpl { text })
+    super::label::render(label, copies, dpi, calibration, text, &mut Zpl { text })
+}
+
+/// `~SD` before a format: an immediate command, not part of it.
+fn darkness(out: &mut Vec<u8>, settings: PrintSettings, line_end: &str) {
+    if let Some(darkness) = settings.darkness {
+        let _ = write!(out, "~SD{:02}{line_end}", u32::from(darkness) * 2);
+    }
+}
+
+/// `^PR` inside a format.
+fn speed(out: &mut Vec<u8>, settings: PrintSettings, line_end: &str) {
+    if let Some(speed) = settings.speed {
+        let _ = write!(out, "^PR{speed}{line_end}");
+    }
 }
 
 struct Zpl<'a> {
@@ -91,11 +119,17 @@ impl Dialect for Zpl<'_> {
 
     fn begin(&mut self, out: &mut Vec<u8>, geometry: &Geometry) -> Result<(), AgentError> {
         let charset = if self.text.is_utf8() { 28 } else { 0 };
+        let settings = PrintSettings::of(geometry);
+        darkness(out, settings, "\r\n");
         let _ = write!(
             out,
             "^XA\r\n^CI{charset}\r\n^PW{}\r\n^LL{}\r\n^LH0,0\r\n",
             geometry.width_dots, geometry.height_dots
         );
+        speed(out, settings, "\r\n");
+        if geometry.rotate180 {
+            out.extend_from_slice(b"^POI\r\n");
+        }
         Ok(())
     }
 
@@ -141,17 +175,28 @@ impl Dialect for Zpl<'_> {
 
     fn end(&mut self, out: &mut Vec<u8>, geometry: &Geometry) -> Result<(), AgentError> {
         let _ = write!(out, "^PQ{}\r\n^XZ\r\n", geometry.copies);
+        if geometry.rotate180 {
+            out.extend_from_slice(b"^XA^PON^XZ\r\n");
+        }
         Ok(())
     }
 }
 
 /// Appends one label format printing `bitmap` `copies` times; returns where
 /// the count digits are.
-pub(super) fn bitmap_page(out: &mut Vec<u8>, bitmap: &Bitmap, copies: u16) -> Range<usize> {
+pub(super) fn bitmap_page(
+    out: &mut Vec<u8>,
+    bitmap: &Bitmap,
+    settings: PrintSettings,
+    copies: u16,
+) -> Range<usize> {
     let total = bitmap.stride * bitmap.height as usize;
+    darkness(out, settings, "");
+    out.extend_from_slice(b"^XA");
+    speed(out, settings, "");
     let _ = write!(
         out,
-        "^XA^PW{}^LL{}^LH0,0^FO0,0^GFA,{total},{total},{},",
+        "^PW{}^LL{}^LH0,0^FO0,0^GFA,{total},{total},{},",
         bitmap.width, bitmap.height, bitmap.stride
     );
     compress(out, bitmap);
@@ -219,10 +264,12 @@ fn push_count(out: &mut Vec<u8>, mut run: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::encode_label;
+    use super::super::{PrintSettings, encode_label};
     use super::{bitmap_page, compress, push_count};
     use crate::error::ErrorCode;
-    use crate::model::{Barcode, BarcodeKind, CommandLanguage, LabelTemplate, PrinterProfile};
+    use crate::model::{
+        Barcode, BarcodeKind, Calibration, CommandLanguage, LabelTemplate, PrinterProfile,
+    };
     use crate::raster::Bitmap;
 
     fn profile(encoding: &str) -> PrinterProfile {
@@ -315,10 +362,46 @@ mod tests {
             bits: vec![0xF0, 0x10, 0xF0, 0x10],
         };
         let mut out = Vec::new();
-        bitmap_page(&mut out, &bitmap, 2);
+        bitmap_page(&mut out, &bitmap, PrintSettings::default(), 2);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "^XA^PW12^LL2^LH0,0^FO0,0^GFA,4,4,2,F01,:^FS^PQ2^XZ"
+        );
+
+        let mut out = Vec::new();
+        let settings = PrintSettings {
+            darkness: Some(4),
+            speed: Some(3),
+        };
+        bitmap_page(&mut out, &bitmap, settings, 1);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "~SD08^XA^PR3^PW12^LL2^LH0,0^FO0,0^GFA,4,4,2,F01,:^FS^PQ1^XZ"
+        );
+    }
+
+    #[test]
+    fn calibration_moves_turns_and_sets_the_printer() {
+        let mut template = label();
+        template.title = Some("Hello".to_owned());
+        let calibrated = PrinterProfile {
+            calibration: Calibration {
+                // -1 mm = -8 dots, 0.5 mm = 4 dots at 203 dpi.
+                offset_x_mm: -1.0,
+                offset_y_mm: 0.5,
+                rotate180: true,
+                darkness: Some(15),
+                speed: Some(6),
+                ..Calibration::default()
+            },
+            ..profile("gbk")
+        };
+        let bytes = encode_label(&template, 3, &calibrated).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "~SD30\r\n^XA\r\n^CI0\r\n^PW480\r\n^LL320\r\n^LH0,0\r\n^PR6\r\n^POI\r\n\
+             ^FO16,28^A0N,48,32^FH^FDHello^FS\r\n\
+             ^PQ3\r\n^XZ\r\n^XA^PON^XZ\r\n"
         );
     }
 

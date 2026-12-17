@@ -5,6 +5,20 @@
 //!   layout rules are documented on [`encode_label`]; each language module
 //!   (`tspl`, `zpl`, `escpos`, `cpcl`) documents its commands.
 //! - [`BitmapJob`] encodes 1-bit pages for printers fed with commands.
+//!
+//! The profile's [`Calibration`] applies to both. Native labels: offsets
+//! move every element (in dots, relative to the content as it is read),
+//! scale is not applied (fonts and barcode modules come in whole dots), and
+//! the rest maps to commands:
+//!
+//! | | TSPL | ZPL | CPCL | ESC/POS |
+//! | --- | --- | --- | --- | --- |
+//! | rotate180 | `DIRECTION 0` (else `1`) | `^POI`, then `^XA^PON^XZ` | elements mirrored, text `T180` | `ESC { 1` |
+//! | darkness d | `DENSITY d` | `~SD{2d}` | `TONE`, see `cpcl` | ignored |
+//! | speed s | `SPEED s` | `^PR{s}` | `SPEED min(s,6)-1` | ignored |
+//!
+//! Bitmap pages arrive already scaled, shifted and turned by `raster`;
+//! only darkness and speed are written, as above.
 
 mod cpcl;
 mod escpos;
@@ -17,7 +31,7 @@ use std::ops::Range;
 use encoding_rs::{EncoderResult, Encoding, GB18030, GBK, REPLACEMENT, UTF_8, UTF_16BE, UTF_16LE};
 
 use crate::error::{AgentError, ErrorCode};
-use crate::model::{CommandLanguage, LabelTemplate, Media, PrinterProfile};
+use crate::model::{Calibration, CommandLanguage, LabelTemplate, Media, PrinterProfile};
 use crate::raster::Bitmap;
 
 /// Upper bound of the commands produced for one document job.
@@ -78,6 +92,10 @@ pub fn encode_text(text: &str, label: &str) -> Result<Vec<u8>, AgentError> {
 ///
 /// String literals never carry control characters (they become spaces) or
 /// surrounding whitespace; each language escapes its own delimiters.
+///
+/// The profile's calibration applies: offsets shift every element,
+/// `rotate180`, darkness and speed map to the language's commands (see the
+/// module docs); the scale percentages do not apply to native labels.
 pub fn encode_label(
     label: &LabelTemplate,
     copies: u16,
@@ -109,7 +127,33 @@ pub fn encode_label(
         encoding,
         label: &profile.encoding,
     };
-    render(label, copies, profile.dpi, text)
+    render(label, copies, profile.dpi, &profile.calibration, text)
+}
+
+/// Darkness and speed from the calibration, written by each language in
+/// its job or page header. `None` keeps the printer's own setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PrintSettings {
+    /// 0..=15.
+    darkness: Option<u8>,
+    /// Inches per second, 1..=14.
+    speed: Option<u8>,
+}
+
+impl PrintSettings {
+    fn from_calibration(calibration: &Calibration) -> Self {
+        Self {
+            darkness: calibration.darkness,
+            speed: calibration.speed,
+        }
+    }
+
+    fn of(geometry: &label::Geometry) -> Self {
+        Self {
+            darkness: geometry.darkness,
+            speed: geometry.speed,
+        }
+    }
 }
 
 /// The profile's text encoding, for string literals in commands.
@@ -141,10 +185,14 @@ impl TextEncoding<'_> {
 /// copy, each page printed once. A single page uses the printer's own count
 /// where the language has one (`PRINT 1,n`, `^PQn`, the CPCL header);
 /// ESC/POS has none and repeats the page.
+///
+/// Pages must already be placed on the media with the calibration's scale,
+/// offsets and rotation (`raster`); the job adds its darkness and speed.
 pub(crate) struct BitmapJob<'a> {
     language: CommandLanguage,
     dpi: u16,
     media: &'a Media,
+    settings: PrintSettings,
     copies: u16,
     out: Vec<u8>,
     /// Where the first page starts; copies repeat from here.
@@ -160,6 +208,7 @@ impl<'a> BitmapJob<'a> {
         language: CommandLanguage,
         dpi: u16,
         media: &'a Media,
+        calibration: &Calibration,
         copies: u16,
     ) -> Result<Self, AgentError> {
         let mut out = Vec::new();
@@ -178,6 +227,7 @@ impl<'a> BitmapJob<'a> {
             language,
             dpi,
             media,
+            settings: PrintSettings::from_calibration(calibration),
             copies,
             out,
             pages_start,
@@ -190,14 +240,18 @@ impl<'a> BitmapJob<'a> {
     /// job's commands would exceed 512 MiB.
     pub(crate) fn page(&mut self, bitmap: &Bitmap) -> Result<(), AgentError> {
         let out = &mut self.out;
+        let settings = self.settings;
         let count = match self.language {
-            CommandLanguage::Tspl => Some(tspl::bitmap_page(out, bitmap, self.media, self.dpi, 1)),
-            CommandLanguage::Zpl => Some(zpl::bitmap_page(out, bitmap, 1)),
+            CommandLanguage::Tspl => Some(tspl::bitmap_page(
+                out, bitmap, self.media, self.dpi, settings, 1,
+            )),
+            CommandLanguage::Zpl => Some(zpl::bitmap_page(out, bitmap, settings, 1)),
             CommandLanguage::Cpcl => Some(cpcl::bitmap_page(
                 out,
                 bitmap,
                 self.dpi,
                 self.media.height_mm.is_some(),
+                settings,
                 1,
             )),
             CommandLanguage::Escpos => {

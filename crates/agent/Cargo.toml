@@ -19,8 +19,12 @@ httparse = "1.10"
 if-addrs = "0.16"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 mdns-sd = { version = "0.23", default-features = false }
+# 1-bit PNG previews (already built through `image`).
+png = "0.18"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Template barcodes (1D, Data Matrix, PDF417); encoders only, no image I/O.
+rxing = { version = "0.9", default-features = false, features = ["encoders", "oned", "datamatrix", "pdf417", "encoding_rs"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

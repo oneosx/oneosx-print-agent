@@ -6,12 +6,16 @@
 //! languages use the same text metrics: a 24-dot glyph cell at multiplier 1,
 //! 12 dots wide for ASCII and 24 dots for every other character (the
 //! built-in Chinese fonts of TSPL, ESC/POS and CPCL printers).
+//!
+//! Calibration offsets are added here to every coordinate a dialect
+//! receives, so all languages shift identically; rotation, darkness and
+//! speed reach the dialect through [`Geometry`].
 
 use std::fmt;
 
 use super::TextEncoding;
 use crate::error::{AgentError, ErrorCode};
-use crate::model::{BarcodeKind, LabelTemplate};
+use crate::model::{BarcodeKind, Calibration, LabelTemplate};
 
 const MIN_WIDTH_MM: f32 = 10.0;
 const MAX_WIDTH_MM: f32 = 200.0;
@@ -62,6 +66,12 @@ pub(super) struct Geometry {
     pub width_dots: u32,
     pub height_dots: u32,
     pub copies: u16,
+    /// Print upside down (calibration).
+    pub rotate180: bool,
+    /// Darkness 0..=15 and speed 1..=14 ips (calibration); `None` keeps the
+    /// printer's setting.
+    pub darkness: Option<u8>,
+    pub speed: Option<u8>,
 }
 
 /// Writes the commands of one command language. Coordinates are dots from
@@ -117,10 +127,16 @@ pub(super) trait Dialect {
 
 /// Lays out `label` and writes it with `dialect`. `text` encodes string
 /// literals; it also sizes QR codes by their encoded byte length.
+///
+/// `calibration` offsets move every element; an element that would start
+/// before the label edge is placed at the edge (0), since commands cannot
+/// address dots before it. Scale is not applied to native labels: fonts
+/// and barcode modules come in whole dots.
 pub(super) fn render<D: Dialect>(
     label: &LabelTemplate,
     copies: u16,
     dpi: u16,
+    calibration: &Calibration,
     text: TextEncoding<'_>,
     dialect: &mut D,
 ) -> Result<Vec<u8>, AgentError> {
@@ -185,8 +201,11 @@ pub(super) fn render<D: Dialect>(
         width_dots: dots(dpi, width.mm()),
         height_dots: dots(dpi, height.mm()),
         copies,
+        rotate180: calibration.rotate180,
+        darkness: calibration.darkness,
+        speed: calibration.speed,
     };
-    let mut layout = Layout::new(&geometry, dialect);
+    let mut layout = Layout::new(&geometry, calibration, dialect);
     layout
         .out
         .reserve(256 + title.len() + lines.iter().map(|line| line.len() + 48).sum::<usize>());
@@ -343,14 +362,18 @@ struct Layout<'d, D> {
     bottom: u32,
     /// Next free dot row, or `None` before the first block.
     cursor: Option<u32>,
+    /// Calibration offsets in dots.
+    shift_x: i64,
+    shift_y: i64,
     out: Vec<u8>,
 }
 
 impl<'d, D: Dialect> Layout<'d, D> {
-    fn new(geometry: &Geometry, dialect: &'d mut D) -> Self {
+    fn new(geometry: &Geometry, calibration: &Calibration, dialect: &'d mut D) -> Self {
         let dpi = geometry.dpi;
         let multiplier = ((f64::from(dpi) / BASE_DPI).round() as u32).max(1);
         let margin = dots(dpi, MARGIN_MM);
+        let shift = |mm: f32| signed_dots(dpi, f64::from(mm));
         Self {
             dialect,
             dpi,
@@ -361,12 +384,21 @@ impl<'d, D: Dialect> Layout<'d, D> {
             printable_width: geometry.width_dots.saturating_sub(2 * margin),
             bottom: geometry.height_dots.saturating_sub(margin),
             cursor: None,
+            shift_x: shift(calibration.offset_x_mm),
+            shift_y: shift(calibration.offset_y_mm),
             out: Vec::new(),
         }
     }
 
     fn dots(&self, mm: f64) -> u32 {
         dots(self.dpi, mm)
+    }
+
+    /// Where an element laid out at (`x`, `y`) is written: shifted by the
+    /// calibration offsets, never before the label edge.
+    fn at(&self, x: u32, y: u32) -> (u32, u32) {
+        let shifted = |value: u32, shift: i64| (i64::from(value) + shift).max(0) as u32;
+        (shifted(x, self.shift_x), shifted(y, self.shift_y))
     }
 
     /// Top row of the next block.
@@ -439,8 +471,8 @@ impl<'d, D: Dialect> Layout<'d, D> {
                 continue;
             }
             self.ensure_fits(element, top + glyph_height)?;
-            self.dialect
-                .text(&mut self.out, self.left, top, multiplier, row)?;
+            let (x, y) = self.at(self.left, top);
+            self.dialect.text(&mut self.out, x, y, multiplier, row)?;
         }
         self.cursor = Some(top + glyph_height);
         Ok(())
@@ -470,8 +502,9 @@ impl<'d, D: Dialect> Layout<'d, D> {
         let bar_height = self.dots(CODE128_HEIGHT_MM).min(D::MAX_BAR_HEIGHT);
         let bottom = top + bar_height + self.dots(CODE128_TEXT_MM);
         self.ensure_fits(Element::Barcode, bottom)?;
+        let (x, y) = self.at(self.left, top);
         self.dialect
-            .code128(&mut self.out, self.left, top, bar_height, narrow, value)?;
+            .code128(&mut self.out, x, y, bar_height, narrow, value)?;
         self.cursor = Some(bottom);
         Ok(())
     }
@@ -500,8 +533,8 @@ impl<'d, D: Dialect> Layout<'d, D> {
         }
         let top = self.block_top();
         self.ensure_fits(Element::Barcode, top + side)?;
-        self.dialect
-            .qr(&mut self.out, self.left, top, cell, side, value)?;
+        let (x, y) = self.at(self.left, top);
+        self.dialect.qr(&mut self.out, x, y, cell, side, value)?;
         self.cursor = Some(top + side);
         Ok(())
     }
@@ -511,6 +544,11 @@ impl<'d, D: Dialect> Layout<'d, D> {
 pub(super) fn dots(dpi: u16, mm: f64) -> u32 {
     // Inputs are bounded (≤ 2000 mm, ≤ 600 dpi), so the cast cannot truncate.
     (mm * f64::from(dpi) / 25.4).round() as u32
+}
+
+/// Converts a signed distance (calibration offsets, ±20 mm) to dots.
+pub(super) fn signed_dots(dpi: u16, mm: f64) -> i64 {
+    (mm * f64::from(dpi) / 25.4).round() as i64
 }
 
 /// Display width of `c` in dots: ASCII is narrow, everything else is a

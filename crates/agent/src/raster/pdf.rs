@@ -10,7 +10,9 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
 
-use super::{PageRaster, RasterRequest, guarded, invalid_document, luma, place, render_failed};
+use super::{
+    Adjust, PageRaster, RasterRequest, guarded, invalid_document, luma, place, render_failed,
+};
 use crate::error::AgentError;
 
 /// Millimetres per PDF point.
@@ -22,6 +24,7 @@ const BAND_PIXELS: u32 = 1 << 24;
 pub(super) fn render(
     data: &[u8],
     request: &RasterRequest,
+    adjust: &Adjust,
     on_page: &mut dyn FnMut(PageRaster) -> Result<(), AgentError>,
 ) -> Result<u32, AgentError> {
     let pdf = guarded("reading the PDF", || Pdf::new(data.to_vec()))?.map_err(|err| match err {
@@ -50,7 +53,7 @@ pub(super) fn render(
             .get(number as usize - 1)
             .ok_or_else(|| render_failed(format!("PDF page {number} cannot be read")))?;
         // After a panic the renderer is dropped unused: the job fails.
-        let raster = guarded("rendering the PDF", || renderer.page(page, request))??;
+        let raster = guarded("rendering the PDF", || renderer.page(page, request, adjust))??;
         on_page(raster)?;
     }
     Ok(selected.len() as u32)
@@ -71,10 +74,16 @@ impl<'a> Renderer<'a> {
         &mut self,
         page: &'a Page<'a>,
         request: &RasterRequest,
+        adjust: &Adjust,
     ) -> Result<PageRaster, AgentError> {
         let (width_pt, height_pt) = page.render_dimensions();
         let (width_pt, height_pt) = (f64::from(width_pt), f64::from(height_pt));
-        let placement = place(width_pt * MM_PER_POINT, height_pt * MM_PER_POINT, request)?;
+        let placement = place(
+            width_pt * MM_PER_POINT,
+            height_pt * MM_PER_POINT,
+            request,
+            adjust,
+        )?;
 
         // Natural page (points, top-left origin) -> rotated -> page pixels.
         let rotation = if placement.rotate {

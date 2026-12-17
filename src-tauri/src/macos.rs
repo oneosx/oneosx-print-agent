@@ -10,9 +10,9 @@
 // FFI wrappers are the only place unsafe code is allowed (see AGENTS.md).
 #![allow(unsafe_code)]
 
-use objc2::{AllocAnyThread, MainThreadMarker};
+use objc2::{AllocAnyThread, MainThreadMarker, sel};
 use objc2_app_kit::{NSApplication, NSImage};
-use objc2_foundation::NSData;
+use objc2_foundation::{NSData, NSObjectProtocol as _};
 use tauri::{ActivationPolicy, AppHandle};
 
 /// Rounded-plate icon following the macOS icon grid (`icons/icon-macos.svg`).
@@ -36,6 +36,29 @@ pub fn show_in_dock(app: &AppHandle, visible: bool) {
         if let Err(err) = app.run_on_main_thread(set_dock_icon) {
             tracing::warn!(error = %err, "cannot set the dock icon");
         }
+    }
+}
+
+/// Makes the agent the active app, so its window comes in front of the
+/// browser that asked for it (focusing a window alone does not switch apps).
+pub fn activate(app: &AppHandle) {
+    let activated = app.run_on_main_thread(|| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        app.unhide(None);
+        // `activate` exists from macOS 14; older systems only have the
+        // variant deprecated there.
+        if app.respondsToSelector(sel!(activate)) {
+            app.activate();
+        } else {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+    });
+    if let Err(err) = activated {
+        tracing::warn!(error = %err, "cannot activate the app");
     }
 }
 

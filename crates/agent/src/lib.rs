@@ -11,8 +11,10 @@ mod access;
 pub mod admin;
 mod agent;
 pub mod bluetooth;
+mod calibration_page;
 mod clock;
 mod config;
+mod design;
 mod discovery;
 mod document;
 pub mod encode;
@@ -25,12 +27,15 @@ mod job;
 pub mod logging;
 pub mod model;
 mod net;
+mod pdf_post;
+mod preview;
 mod printers;
 mod queue;
 pub mod raster;
 pub mod render;
 mod server;
 pub mod system;
+pub mod template;
 #[cfg(test)]
 mod testing;
 mod update;
@@ -41,9 +46,13 @@ pub use agent::{
     launcher_path, resolve_data_dir,
 };
 pub use bluetooth::BluetoothStatus;
+pub use design::{DesignInput, DesignRequest};
 pub use discovery::DiscoveredPrinter;
 pub use events::Event;
-pub use job::{ContentType, JobContent, JobRecord, JobRequest, JobState, Source};
+pub use job::{
+    ContentType, JobContent, JobRecord, JobRequest, JobState, OutputInfo, OutputKind, Source,
+};
+pub use preview::{Preview, PreviewPage};
 pub use printers::{
     HiddenPrinter, NetworkProtocol, NewNetworkPrinter, Printer, PrinterKind, PrinterUpdate,
 };

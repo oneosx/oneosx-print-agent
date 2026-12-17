@@ -128,7 +128,7 @@ describe("connect", () => {
     const agent = fakeAgent({ "GET /printers": () => Response.json({ printers: [printer] }) });
     const client = await connect({ baseUrl: `${BASE}/`, token: "tok", fetch: agent.fetch });
 
-    expect(client.baseUrl).toBe(BASE);
+    expect(client.endpoint).toBe(BASE);
     expect(client.version).toBe("1.2.3");
     expect(agent.calls.map((call) => `${call.method} ${call.url}`)).toEqual([`GET ${BASE}/api/v1/health`]);
 
@@ -161,7 +161,7 @@ describe("connect", () => {
 
     approval.resolve(Response.json({ authorized: true }));
     const client = await pending;
-    expect(client.baseUrl).toBe(BASE);
+    expect(client.endpoint).toBe(BASE);
     expect(agent.calls.find((call) => call.path === "/authorize")?.headers.has("authorization")).toBe(false);
   });
 
@@ -602,5 +602,336 @@ describe("subscribe", () => {
     expect(agent.count("GET", "/events")).toBe(1);
     expect(errors).toMatchObject([{ code: "unauthorized", status: 401 }]);
     unsubscribe();
+  });
+});
+
+/** Several fake agents told apart by origin; unknown origins refuse the connection. */
+function agentsAt(agents: Record<string, ReturnType<typeof fakeAgent>>): typeof fetch {
+  return (input, init) => {
+    const agent = agents[new URL(String(input)).origin];
+    return agent ? agent.fetch(input, init) : Promise.reject(new TypeError("Failed to fetch"));
+  };
+}
+
+/** Never answers; rejects once the request is aborted. */
+const hang: Handler = (call) =>
+  new Promise((_resolve, reject) => {
+    call.signal?.addEventListener("abort", () => {
+      reject(call.signal?.reason);
+    });
+  });
+
+const PRIMARY = "http://127.0.0.1:19100";
+const BACKUP = "http://192.168.1.50:19100";
+const SPARE = "http://192.168.1.60:19100";
+
+describe("failover", () => {
+  it("uses the first endpoint in order that answers, without waiting for later ones", async () => {
+    const backup = fakeAgent({ "POST /authorize": () => Response.json({ authorized: true }) });
+    const spare = fakeAgent({ "GET /health": hang });
+    const client = await connect({
+      endpoints: [`${PRIMARY}/`, BACKUP, SPARE],
+      timeoutMs: 60_000,
+      fetch: agentsAt({ [BACKUP]: backup, [SPARE]: spare }),
+    });
+
+    expect(client.endpoint).toBe(BACKUP);
+    expect(client.version).toBe("1.2.3");
+    expect(backup.count("POST", "/authorize")).toBe(1);
+    // The spare's check is stopped once the backup won.
+    expect(spare.calls[0]?.signal?.aborted).toBe(true);
+    expect(spare.count("POST", "/authorize")).toBe(0);
+  });
+
+  it("prefers an earlier endpoint that answers within the timeout over a faster later one", async () => {
+    const slow = fakeAgent({
+      "GET /health": async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return Response.json({ name: SERVICE_NAME, version: "2.0.0", api: API_VERSION });
+      },
+    });
+    const fast = fakeAgent({});
+    const client = await connect({
+      endpoints: [PRIMARY, BACKUP],
+      authorize: false,
+      fetch: agentsAt({ [PRIMARY]: slow, [BACKUP]: fast }),
+    });
+    expect(client.endpoint).toBe(PRIMARY);
+    expect(client.version).toBe("2.0.0");
+  });
+
+  it("gives up on an endpoint that does not answer within timeoutMs", async () => {
+    const primary = fakeAgent({ "GET /health": hang });
+    const backup = fakeAgent({});
+    const client = await connect({
+      endpoints: [PRIMARY, BACKUP],
+      timeoutMs: 20,
+      authorize: false,
+      fetch: agentsAt({ [PRIMARY]: primary, [BACKUP]: backup }),
+    });
+    expect(client.endpoint).toBe(BACKUP);
+    expect(primary.calls[0]?.signal?.aborted).toBe(true);
+  });
+
+  it("throws agent_not_found naming every endpoint and rejects ambiguous options", async () => {
+    const notAgent = fakeAgent({ "GET /health": () => new Response("<html></html>") });
+    const error = await connect({ endpoints: [PRIMARY, BACKUP], fetch: agentsAt({ [BACKUP]: notAgent }) }).catch(
+      (err: unknown) => err,
+    );
+    expect(error).toBeInstanceOf(PrintAgentError);
+    expect(error).toMatchObject({ code: "agent_not_found" });
+    expect((error as Error).message).toContain(`${PRIMARY}, ${BACKUP}`);
+
+    await expect(connect({ endpoints: [] })).rejects.toThrow(RangeError);
+    await expect(connect({ baseUrl: PRIMARY, endpoints: [BACKUP] })).rejects.toThrow(TypeError);
+  });
+
+  it("stops connecting when the signal aborts", async () => {
+    const primary = fakeAgent({ "GET /health": hang });
+    const controller = new AbortController();
+    const pending = connect({
+      endpoints: [PRIMARY],
+      timeoutMs: 60_000,
+      signal: controller.signal,
+      fetch: agentsAt({ [PRIMARY]: primary }),
+    });
+    await Promise.resolve();
+    const reason = new Error("page closed");
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(primary.calls[0]?.signal?.aborted).toBe(true);
+  });
+
+  it("reconnect() fails over and back, moves subscriptions and keeps jobs on their agent", async () => {
+    let primaryUp = true;
+    const healthy: Handler = () =>
+      primaryUp
+        ? Response.json({ name: SERVICE_NAME, version: "1.2.3", api: API_VERSION })
+        : Promise.reject(new TypeError("Failed to fetch"));
+    const streams: Record<string, AbortSignal[]> = { [PRIMARY]: [], [BACKUP]: [] };
+    const events =
+      (origin: string): Handler =>
+      (call) => {
+        if (call.signal) streams[origin]?.push(call.signal);
+        return sseResponse(call.signal).response;
+      };
+    const routes = (origin: string): Record<string, Handler> => ({
+      "POST /authorize": () => Response.json({ authorized: true }),
+      "GET /events": events(origin),
+      "POST /jobs": () => Response.json(jobRecord("queued"), { status: 201 }),
+      "DELETE /jobs/job_1": () => Response.json(jobRecord("canceled")),
+    });
+    const primary = fakeAgent({ ...routes(PRIMARY), "GET /health": healthy });
+    const backup = fakeAgent({
+      ...routes(BACKUP),
+      "GET /health": () => Response.json({ name: SERVICE_NAME, version: "9.9.9", api: API_VERSION }),
+    });
+    const client = await connect({
+      endpoints: [PRIMARY, BACKUP],
+      fetch: agentsAt({ [PRIMARY]: primary, [BACKUP]: backup }),
+    });
+    expect(client.endpoint).toBe(PRIMARY);
+    expect(backup.count("POST", "/authorize")).toBe(0);
+
+    const unsubscribe = client.subscribe({});
+    const job = await client.print({ idempotencyKey: "order-1", content: { type: "html", html: "<p>1</p>" } });
+    await vi.waitFor(() => {
+      expect(streams[PRIMARY]).toHaveLength(1);
+    });
+
+    primaryUp = false;
+    await client.reconnect();
+    expect(client.endpoint).toBe(BACKUP);
+    expect(client.version).toBe("9.9.9");
+    expect(backup.count("POST", "/authorize")).toBe(1);
+    // The live stream moved; nothing was resubmitted.
+    expect(streams[PRIMARY]?.[0]?.aborted).toBe(true);
+    await vi.waitFor(() => {
+      expect(streams[BACKUP]).toHaveLength(1);
+    });
+    expect(backup.count("POST", "/jobs")).toBe(0);
+    // A job stays with the agent that has it.
+    await job.cancel();
+    expect(primary.count("DELETE", "/jobs/job_1")).toBe(1);
+    expect(backup.count("DELETE", "/jobs/job_1")).toBe(0);
+
+    // Still the best choice: kept as is, no new authorization, the stream stays open.
+    await client.reconnect();
+    expect(client.endpoint).toBe(BACKUP);
+    expect(backup.count("POST", "/authorize")).toBe(1);
+    expect(streams[BACKUP]?.[0]?.aborted).toBe(false);
+
+    primaryUp = true;
+    await client.reconnect();
+    expect(client.endpoint).toBe(PRIMARY);
+    expect(streams[BACKUP]?.[0]?.aborted).toBe(true);
+    await vi.waitFor(() => {
+      expect(streams[PRIMARY]).toHaveLength(2);
+    });
+
+    unsubscribe();
+    expect(streams[PRIMARY]?.[1]?.aborted).toBe(true);
+  });
+
+  it("reconnect() keeps the current agent when none answers", async () => {
+    let up = true;
+    const agent = fakeAgent({
+      "GET /health": () =>
+        up
+          ? Response.json({ name: SERVICE_NAME, version: "1.2.3", api: API_VERSION })
+          : Promise.reject(new TypeError("Failed to fetch")),
+    });
+    const client = await connect({ endpoints: [BASE], token: "tok", fetch: agent.fetch });
+    up = false;
+    await expect(client.reconnect()).rejects.toMatchObject({ code: "agent_not_found" });
+    expect(client.endpoint).toBe(BASE);
+  });
+});
+
+describe("preview", () => {
+  const preview = {
+    pages: [{ widthPx: 800, heightPx: 1200, widthMm: 100, heightMm: 150, png: "iVBORw0KGgo=" }],
+    totalPages: 3,
+    dpi: 203,
+    exact: true,
+  };
+
+  it("posts the job without idempotencyKey, with maxPages, and returns the pages", async () => {
+    const agent = fakeAgent({ "POST /preview": () => Response.json(preview) });
+    const client = await connect({ baseUrl: BASE, token: "tok", fetch: agent.fetch });
+    const template = {
+      version: 1 as const,
+      page: { widthMm: 100, heightMm: 150 },
+      elements: [{ type: "text" as const, id: "t1", xMm: 5, yMm: 5, widthMm: 90, heightMm: 10, text: "{{name}}" }],
+    };
+    const controller = new AbortController();
+    await expect(
+      client.preview(
+        {
+          printer: printer.id,
+          idempotencyKey: "order-1",
+          content: { type: "template", template, data: [{ name: "张三" }] },
+        },
+        { maxPages: 2, signal: controller.signal },
+      ),
+    ).resolves.toEqual(preview);
+
+    const call = agent.calls.find((c) => c.path === "/preview");
+    expect(call?.method).toBe("POST");
+    expect(call?.body).toEqual({
+      printer: printer.id,
+      content: { type: "template", template, data: [{ name: "张三" }] },
+      maxPages: 2,
+    });
+    expect(call?.signal).toBe(controller.signal);
+    expect(agent.count("POST", "/jobs")).toBe(0);
+
+    await client.preview({ content: { type: "pdf", data: new Uint8Array([0x25, 0x50]) } });
+    expect(agent.calls.at(-1)?.body).toEqual({ content: { type: "pdf", data: "JVA=" } });
+  });
+
+  it("surfaces preview_unavailable", async () => {
+    const agent = fakeAgent({ "POST /preview": () => agentError(400, "preview_unavailable") });
+    const client = await connect({ baseUrl: BASE, token: "tok", fetch: agent.fetch });
+    await expect(client.preview({ content: { type: "raw", data: "AA==" } })).rejects.toMatchObject({
+      code: "preview_unavailable",
+      status: 400,
+    });
+  });
+});
+
+describe("job thumbnail and output", () => {
+  it("downloads both as blobs with their content type", async () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const commands = new TextEncoder().encode("SIZE 100 mm,150 mm\r\nPRINT 1\r\n");
+    const agent = fakeAgent({
+      "GET /jobs/job%2F1/thumbnail": () => new Response(png, { headers: { "content-type": "image/png" } }),
+      "GET /jobs/job%2F1/output": () =>
+        new Response(commands, {
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-disposition": 'attachment; filename="job/1.prn"',
+          },
+        }),
+    });
+    const client = await connect({ baseUrl: BASE, token: "tok", fetch: agent.fetch });
+
+    const thumbnail = await client.jobThumbnail("job/1");
+    expect(thumbnail.type).toBe("image/png");
+    expect(new Uint8Array(await thumbnail.arrayBuffer())).toEqual(png);
+    expect(agent.calls.at(-1)?.headers.get("accept")).toBe("image/png");
+    expect(agent.calls.at(-1)?.headers.get("authorization")).toBe("Bearer tok");
+
+    const output = await client.jobOutput("job/1");
+    expect(output.type).toBe("application/octet-stream");
+    expect(new Uint8Array(await output.arrayBuffer())).toEqual(commands);
+  });
+
+  it("throws output_unavailable when nothing is kept", async () => {
+    const agent = fakeAgent({
+      "GET /jobs/job_1/thumbnail": () => agentError(404, "output_unavailable"),
+      "GET /jobs/job_1/output": () => agentError(404, "output_unavailable"),
+    });
+    const client = await connect({ baseUrl: BASE, token: "tok", fetch: agent.fetch });
+    await expect(client.jobThumbnail("job_1")).rejects.toMatchObject({ code: "output_unavailable", status: 404 });
+    await expect(client.jobOutput("job_1")).rejects.toMatchObject({ code: "output_unavailable", status: 404 });
+    await expect(client.jobOutput("job_9")).rejects.toMatchObject({ code: "not_found", status: 404 });
+  });
+});
+
+describe("design", () => {
+  const template = { version: 1 as const, page: { widthMm: 60, heightMm: 40 }, elements: [] };
+
+  it("waits for the operator and returns the saved template", async () => {
+    vi.useFakeTimers();
+    const saved = Promise.withResolvers<Response>();
+    const agent = fakeAgent({ "POST /design": () => saved.promise });
+    const client = await connect({ baseUrl: BASE, authorize: false, fetch: agent.fetch });
+    const result = capture(client.design({ template, data: { sku: "A-1" }, title: "商品标签" }));
+
+    // The request stays open while the operator works.
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(agent.calls.find((call) => call.path === "/design")?.body).toEqual({
+      template,
+      data: { sku: "A-1" },
+      title: "商品标签",
+    });
+
+    const edited = { ...template, name: "商品标签" };
+    saved.resolve(Response.json({ template: edited }));
+    expect(await result).toEqual({ value: edited });
+
+    await capture(client.design());
+    expect(agent.calls.filter((call) => call.path === "/design").at(-1)?.body).toEqual({});
+  });
+
+  it("maps the agent's refusals to their codes", async () => {
+    for (const [status, code] of [
+      [409, "design_canceled"],
+      [409, "design_busy"],
+      [503, "design_unavailable"],
+      [408, "wait_timeout"],
+      [403, "origin_not_authorized"],
+    ] as const) {
+      const agent = fakeAgent({ "POST /design": () => agentError(status, code) });
+      const client = await connect({ baseUrl: BASE, authorize: false, fetch: agent.fetch });
+      const error = await client.design({ template }).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(PrintAgentError);
+      expect(error).toMatchObject({ code, status });
+    }
+  });
+
+  it("closes the designer by aborting the request", async () => {
+    const agent = fakeAgent({ "POST /design": hang });
+    const client = await connect({ baseUrl: BASE, authorize: false, fetch: agent.fetch });
+    const controller = new AbortController();
+    const pending = client.design({ signal: controller.signal });
+    await vi.waitFor(() => {
+      expect(agent.count("POST", "/design")).toBe(1);
+    });
+    const reason = new DOMException("Closed", "AbortError");
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(agent.calls.find((call) => call.path === "/design")?.signal?.aborted).toBe(true);
   });
 });

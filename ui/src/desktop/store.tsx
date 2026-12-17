@@ -309,6 +309,7 @@ export interface Actions {
   restorePrinter: (id: string) => Promise<void>;
   setDefaultPrinter: (id: string | null) => Promise<void>;
   testPrint: (id: string) => Promise<JobRecord>;
+  printCalibrationPage: (id: string) => Promise<JobRecord>;
   cancelJob: (id: string) => Promise<JobRecord>;
   revokeOrigin: (origin: string) => Promise<void>;
   answerOriginRequest: (id: string, allow: boolean) => Promise<void>;
@@ -342,6 +343,11 @@ function createActions(dispatch: Dispatch<Action>): Actions {
     },
     async testPrint(id) {
       const job = await api.testPrint(id);
+      dispatch({ type: "jobUpserted", job });
+      return job;
+    },
+    async printCalibrationPage(id) {
+      const job = await api.printCalibrationPage(id);
       dispatch({ type: "jobUpserted", job });
       return job;
     },

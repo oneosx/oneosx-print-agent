@@ -1,5 +1,6 @@
 import {
   ChevronDown,
+  Crosshair,
   EyeOff,
   FileOutput,
   Network,
@@ -31,6 +32,7 @@ import {
 } from "../api";
 import { t } from "../i18n/desktop";
 import { errorText } from "../i18n/errors";
+import { CalibrationDialog, isCalibrated } from "./CalibrationDialog";
 import { useAction } from "./hooks";
 import { PrinterStateBadge, formatMm, mediaSummary, printerProtocol, profileSummary } from "./status";
 import { useStore } from "./store";
@@ -71,13 +73,16 @@ function mediaKindOf(media: Media | undefined): MediaKind {
   return media.heightMm === undefined ? "roll" : "label";
 }
 
-type DialogState = { kind: "add" } | { kind: "edit" | "remove"; printer: Printer } | null;
+type DialogState = { kind: "add" } | { kind: "edit" | "remove" | "calibrate"; printer: Printer } | null;
 
 export function PrintersPage() {
   const { state, actions } = useStore();
   const [dialog, setDialog] = useState<DialogState>(null);
   // Kept after closing so the confirmation keeps its copy while it fades out.
   const [removing, setRemoving] = useState<Printer | null>(null);
+  // The live record, so the dialog follows profile changes from events.
+  const calibrating =
+    dialog?.kind === "calibrate" ? (state.printers.find((p) => p.id === dialog.printer.id) ?? null) : null;
   const hidden = useHiddenPrinters(state.printers);
   const close = () => {
     setDialog(null);
@@ -134,6 +139,9 @@ export function PrintersPage() {
               onEdit={() => {
                 setDialog({ kind: "edit", printer });
               }}
+              onCalibrate={() => {
+                setDialog({ kind: "calibrate", printer });
+              }}
               onRemove={() => {
                 setRemoving(printer);
                 setDialog({ kind: "remove", printer });
@@ -149,6 +157,7 @@ export function PrintersPage() {
         printer={dialog?.kind === "edit" ? dialog.printer : null}
         onClose={close}
       />
+      <CalibrationDialog open={calibrating !== null} printer={calibrating} onClose={close} />
       <ConfirmDialog
         open={dialog?.kind === "remove"}
         icon={hiding ? EyeOff : Trash2}
@@ -259,12 +268,14 @@ function PrinterCard({
   printer,
   userDefault,
   onEdit,
+  onCalibrate,
   onRemove,
 }: {
   printer: Printer;
   /** Chosen by the user (rather than the OS default), so it can be unset. */
   userDefault: boolean;
   onEdit: () => void;
+  onCalibrate: () => void;
   onRemove: () => void;
 }) {
   const { actions } = useStore();
@@ -308,6 +319,12 @@ function PrinterCard({
                 <Badge tone="accent">
                   <Star className="size-3 fill-current" aria-hidden />
                   {t("defaultPrinter")}
+                </Badge>
+              )}
+              {isCalibrated(profile.calibration) && (
+                <Badge tone="neutral">
+                  <Crosshair className="size-3" aria-hidden />
+                  {t("calibrated")}
                 </Badge>
               )}
             </div>
@@ -400,6 +417,9 @@ function PrinterCard({
           )}
           <Button size="sm" variant="ghost" icon={Pencil} onClick={onEdit}>
             {t("edit")}
+          </Button>
+          <Button size="sm" variant="ghost" icon={Crosshair} onClick={onCalibrate}>
+            {t("calibrate")}
           </Button>
           <Button size="sm" variant="dangerGhost" icon={Trash2} onClick={onRemove}>
             {t("remove")}
@@ -686,6 +706,8 @@ function PrinterForm({
       dpi: parseInteger(dpi, 100, 600) ?? profile.dpi,
       encoding: encoding.trim().toLowerCase(),
       ...(nextMedia ? { media: nextMedia } : {}),
+      // Edited in the calibration dialog; the update replaces the whole profile.
+      ...(profile.calibration ? { calibration: profile.calibration } : {}),
     };
     const nextPort = parseInteger(port, 1, 65535) ?? DEFAULT_PORTS[protocol];
     if (!printer) {

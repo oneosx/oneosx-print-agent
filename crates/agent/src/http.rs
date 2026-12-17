@@ -12,8 +12,8 @@ use axum::extract::{
 };
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, CACHE_CONTROL, CONTENT_TYPE, LOCATION,
-    ORIGIN, VARY, X_CONTENT_TYPE_OPTIONS,
+    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, CACHE_CONTROL, CONTENT_DISPOSITION,
+    CONTENT_TYPE, LOCATION, ORIGIN, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -76,7 +76,17 @@ pub(crate) fn router(
                 .layer(DefaultBodyLimit::max(MAX_JOB_BODY_BYTES)),
         )
         .route("/api/v1/jobs/{id}", get(get_job).delete(cancel_job))
-        .route("/api/v1/events", get(events));
+        .route("/api/v1/jobs/{id}/thumbnail", get(job_thumbnail))
+        .route("/api/v1/jobs/{id}/output", get(job_output))
+        .route(
+            "/api/v1/preview",
+            post(preview).layer(DefaultBodyLimit::max(MAX_JOB_BODY_BYTES)),
+        )
+        .route("/api/v1/events", get(events))
+        .route(
+            "/api/v1/design",
+            post(design).layer(DefaultBodyLimit::max(MAX_JOB_BODY_BYTES)),
+        );
     if extra.is_none() {
         router = router.route("/", get(root));
     }
@@ -161,7 +171,8 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
-        let limit = if request.uri().path() == "/api/v1/jobs" {
+        let path = request.uri().path();
+        let limit = if matches!(path, "/api/v1/jobs" | "/api/v1/design" | "/api/v1/preview") {
             MAX_JOB_BODY_BYTES
         } else {
             MAX_BODY_BYTES
@@ -605,16 +616,20 @@ fn route_access(path: &str) -> Option<RouteAccess> {
     let rest = path.strip_prefix("/api/v1/")?;
     match rest {
         "health" | "authorize" | "pair" => Some(RouteAccess::Public),
-        "printers" | "jobs" | "events" => Some(RouteAccess::Protected),
+        "printers" | "jobs" | "events" | "design" | "preview" => Some(RouteAccess::Protected),
         _ => {
-            let job = rest
-                .strip_prefix("jobs/")
-                .filter(|id| !id.is_empty() && !id.contains('/'));
+            let job = rest.strip_prefix("jobs/").is_some_and(|tail| {
+                let (id, rest) = match tail.split_once('/') {
+                    Some((id, rest)) => (id, Some(rest)),
+                    None => (tail, None),
+                };
+                !id.is_empty() && matches!(rest, None | Some("thumbnail") | Some("output"))
+            });
             let capabilities = rest
                 .strip_prefix("printers/")
                 .and_then(|tail| tail.strip_suffix("/capabilities"))
                 .filter(|id| !id.is_empty() && !id.contains('/'));
-            (job.is_some() || capabilities.is_some()).then_some(RouteAccess::Protected)
+            (job || capabilities.is_some()).then_some(RouteAccess::Protected)
         }
     }
 }
@@ -663,6 +678,114 @@ async fn cors(State(state): State<AppState>, request: Request, next: Next) -> Re
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewBody {
+    #[serde(default)]
+    printer: Option<String>,
+    content: JobContent,
+    #[serde(default)]
+    copies: Option<u16>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    document_name: Option<String>,
+    #[serde(default, alias = "printOptions")]
+    options: Option<PrintOptions>,
+    #[serde(default)]
+    max_pages: Option<u8>,
+}
+
+/// Page images of a job without printing it.
+async fn preview(
+    State(state): State<AppState>,
+    Caller(_source): Caller,
+    JsonBody(body): JsonBody<PreviewBody>,
+) -> Result<Json<crate::Preview>, ApiError> {
+    let request = JobRequest {
+        printer: body.printer,
+        content: body.content,
+        copies: body.copies,
+        idempotency_key: body.idempotency_key,
+        document_name: body.document_name,
+        options: body.options,
+    };
+    Ok(Json(state.inner.preview(request, body.max_pages).await?))
+}
+
+/// The caller's job id from the path; malformed ids do not exist.
+fn job_id_from_path(id: Result<Path<String>, PathRejection>) -> Result<String, ApiError> {
+    id.map(|Path(id)| id)
+        .map_err(|_| ApiError(AgentError::new(ErrorCode::JobNotFound, "no such job")))
+}
+
+/// Page-1 thumbnail of the caller's job as PNG.
+async fn job_thumbnail(
+    State(state): State<AppState>,
+    Caller(source): Caller,
+    id: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let id = job_id_from_path(id)?;
+    let png = state.inner.job_thumbnail(&id, Some(&source))?;
+    Ok((
+        [
+            (CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        Body::from(Bytes::from_owner(png)),
+    )
+        .into_response())
+}
+
+/// What the caller's job sent to its printer.
+async fn job_output(
+    State(state): State<AppState>,
+    Caller(source): Caller,
+    id: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let id = job_id_from_path(id)?;
+    let (info, bytes) = state.inner.job_output(&id, Some(&source))?;
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{id}.{}\"",
+        info.kind.extension(&bytes)
+    ))
+    .map_err(|_| internal("cannot address the output"))?;
+    Ok((
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static(info.kind.mime(&bytes)),
+            ),
+            (CONTENT_DISPOSITION, disposition),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        Body::from(Bytes::from_owner(bytes)),
+    )
+        .into_response())
+}
+
+#[derive(Serialize)]
+struct Designed {
+    template: crate::template::PrintTemplate,
+}
+
+/// Opens the designer for the calling page and holds the request until the
+/// user saves (`{"template": …}`), cancels (`design_canceled`) or two
+/// hours pass (`wait_timeout`). A client that disconnects ends the session.
+async fn design(
+    State(state): State<AppState>,
+    Caller(source): Caller,
+    JsonBody(body): JsonBody<crate::design::DesignInput>,
+) -> Result<Json<Designed>, ApiError> {
+    let template = state
+        .inner
+        .design(source, body, crate::design::DESIGN_TIMEOUT)
+        .await?;
+    Ok(Json(Designed { template }))
 }
 
 #[cfg(test)]

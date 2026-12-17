@@ -608,6 +608,7 @@ impl TestAgent {
                 assets: Some(Arc::new(FakeAssets)),
                 html,
                 server: None,
+                design: true,
             },
             vec![0],
             Backends {

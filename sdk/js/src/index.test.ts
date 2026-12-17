@@ -24,7 +24,7 @@ describe("connect", () => {
       authorize: false,
       fetch: fakeFetch({ 2: agentAt("0.1.0"), 3: agentAt("0.2.0") }),
     });
-    expect(agent).toEqual({ baseUrl: "http://127.0.0.1:2", version: "0.1.0" });
+    expect([agent.endpoint, agent.version]).toEqual(["http://127.0.0.1:2", "0.1.0"]);
   });
 
   it("skips services that are not the agent", async () => {
@@ -37,7 +37,7 @@ describe("connect", () => {
         3: agentAt("0.1.0"),
       }),
     });
-    expect(agent.baseUrl).toBe("http://127.0.0.1:3");
+    expect(agent.endpoint).toBe("http://127.0.0.1:3");
   });
 
   it("skips an agent speaking another API version", async () => {
@@ -64,7 +64,7 @@ describe("connect", () => {
       authorize: false,
       fetch: fakeFetch({ 1: hang, 2: agentAt("0.1.0") }),
     });
-    expect(agent.baseUrl).toBe("http://127.0.0.1:2");
+    expect(agent.endpoint).toBe("http://127.0.0.1:2");
   });
 
   it("throws agent_not_found when nothing answers", async () => {

@@ -16,8 +16,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::rejection::PathRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, REFERRER_POLICY,
-    SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION,
+    REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -39,6 +39,10 @@ pub const COOKIE_NAME: &str = "oneosx_admin";
 pub const CSRF_HEADER: HeaderName = HeaderName::from_static("x-oneosx-admin");
 /// Admin requests are small JSON documents.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Except commands that carry print content (`submit_job`, `preview_job`,
+/// `finish_design`): same as the agent's `POST /api/v1/jobs`
+/// (`MAX_JOB_BODY_BYTES` in `crates/agent/src/http.rs`).
+const MAX_INVOKE_BODY_BYTES: usize = 48 * 1024 * 1024;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 /// How often an idle event stream checks that its session still exists.
 const SESSION_CHECK: Duration = Duration::from_secs(30);
@@ -64,7 +68,11 @@ pub fn router(state: AdminState) -> Router {
         .route("/admin/api/setup", post(setup))
         .route("/admin/api/login", post(login))
         .route("/admin/api/logout", post(logout))
-        .route("/admin/api/invoke/{command}", post(invoke))
+        .route(
+            "/admin/api/invoke/{command}",
+            post(invoke).layer(DefaultBodyLimit::max(MAX_INVOKE_BODY_BYTES)),
+        )
+        .route("/admin/api/jobs/{id}/output", get(job_output))
         .route("/admin/api/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -332,6 +340,41 @@ async fn invoke(
             (CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
         Json(result),
+    )
+        .into_response())
+}
+
+/// What a job sent to its printer, as a download (`saveJobOutput` in
+/// `ui/src/api.ts`; the desktop saves it through a dialog instead). A plain
+/// GET so a link can start it: the session cookie authenticates, and being
+/// `SameSite=Strict` it never comes with another site's request.
+async fn job_output(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    id: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let token = session_token(&state, &headers).ok_or_else(unauthorized)?;
+    let Path(id) =
+        id.map_err(|_| ApiError(AgentError::new(ErrorCode::JobNotFound, "no such job")))?;
+    let (info, bytes) = state.agent.job_output(&id, None)?;
+    // Job ids are `job_` + Crockford base32, safe inside the quotes.
+    let disposition = format!(
+        "attachment; filename=\"{id}.{}\"",
+        info.kind.extension(&bytes)
+    );
+    let disposition = HeaderValue::from_str(&disposition).map_err(internal)?;
+    Ok((
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static(info.kind.mime(&bytes)),
+            ),
+            (CONTENT_DISPOSITION, disposition),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (SET_COOKIE, session_cookie(&state, token)),
+        ],
+        Body::from(Bytes::from_owner(bytes)),
     )
         .into_response())
 }

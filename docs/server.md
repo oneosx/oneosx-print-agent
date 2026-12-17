@@ -64,6 +64,8 @@ journalctl -u oneosx-print-server | grep 'setup code'
 - 没有开机启动、托盘这类桌面功能；服务由 systemd 管理。
 - 局域网访问不能关闭。
 - 测试标签的标题是 `oneosx`，不随界面语言变化。
+- 模板设计器可以用，但网页不能请求设计（`POST /api/v1/design` 返回 `design_unavailable`）：服务器上没有人在设计器前等着。
+- 任务的发送内容和导出的模板由浏览器直接下载，不弹保存对话框。
 
 手机配对页仍在 `/m/`。
 

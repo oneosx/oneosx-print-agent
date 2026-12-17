@@ -33,6 +33,16 @@
     "allow-revoke-device",
     "allow-get-settings",
     "allow-update-settings",
-    "allow-get-logs"
+    "allow-get-logs",
+    "allow-submit-job",
+    "allow-preview-job",
+    "allow-job-thumbnail",
+    "allow-job-output",
+    "allow-save-job-output",
+    "allow-save-text-file",
+    "allow-render-barcode",
+    "allow-print-calibration-page",
+    "allow-get-design-request",
+    "allow-finish-design"
   ]
 }

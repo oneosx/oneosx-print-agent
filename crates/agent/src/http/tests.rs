@@ -1082,3 +1082,398 @@ async fn phones_pair_and_print_over_bluetooth_without_lan() {
     assert_eq!(record["source"]["deviceName"], "Android");
     assert_eq!(t.fake.sent()[0].data, b"over the air");
 }
+
+fn design_template() -> Value {
+    json!({
+        "version": 1,
+        "page": {"widthMm": 60, "heightMm": 40},
+        "elements": [{
+            "type": "text", "id": "t", "xMm": 1, "yMm": 1,
+            "widthMm": 20, "heightMm": 5, "text": "{{name}}"
+        }]
+    })
+}
+
+#[tokio::test]
+async fn design_is_for_approved_pages_only() {
+    let t = agent().await;
+    approve(&t, APPROVED);
+    let router = t.router();
+    let body = json!({});
+
+    let stranger = local(Method::POST, "/api/v1/design").header(header::ORIGIN, "https://evil.com");
+    let (status, headers, error) = send(&router, json_body(stranger, &body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error["error"]["code"], "origin_not_authorized");
+    assert!(!headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+
+    // Paired devices have a token but are not web pages.
+    let (token, _) = pair(&t, "Phone");
+    let device = local(Method::POST, "/api/v1/design")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let (status, _, error) = send(&router, json_body(device, &body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error["error"]["code"], "origin_not_authorized");
+
+    let bad = local(Method::POST, "/api/v1/design").header(header::ORIGIN, APPROVED);
+    let (status, _, error) = send(&router, json_body(bad, &json!({"page": 1}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "bad_request");
+    assert_eq!(t.agent.design_request(), None);
+
+    for (origin, allowed) in [(APPROVED, true), ("https://evil.com", false)] {
+        let preflight = local(Method::OPTIONS, "/api/v1/design")
+            .header(header::ORIGIN, origin)
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "POST");
+        let (status, headers, _) = send(&router, empty(preflight)).await;
+        assert!(status.is_success());
+        assert_eq!(
+            headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN),
+            allowed,
+            "{origin}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn design_waits_for_the_saved_template() {
+    let t = agent().await;
+    approve(&t, APPROVED);
+    let router = t.router();
+    let post = local(Method::POST, "/api/v1/design").header(header::ORIGIN, APPROVED);
+    let body = json!({"template": design_template(), "data": {"name": "A"}, "title": "Label"});
+    let waiting = tokio::spawn(async move { send(&router, json_body(post, &body)).await });
+    eventually("the design request", || t.agent.design_request().is_some()).await;
+    let request = t.agent.design_request().unwrap();
+    assert_eq!(request.origin, APPROVED);
+    assert_eq!(request.title.as_deref(), Some("Label"));
+
+    // A second page meanwhile is told the designer is busy.
+    let other = local(Method::POST, "/api/v1/design").header(header::ORIGIN, APPROVED);
+    let (status, _, error) = send(&t.router(), json_body(other, &json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"]["code"], "design_busy");
+
+    let mut saved = design_template();
+    saved["name"] = json!("Saved");
+    t.agent
+        .finish_design(&request.id, Some(serde_json::from_value(saved).unwrap()))
+        .unwrap();
+    let (status, headers, reply) = within(waiting).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[ACCESS_CONTROL_ALLOW_ORIGIN], APPROVED);
+    assert_eq!(reply["template"]["name"], "Saved");
+    assert_eq!(reply["template"]["page"]["widthMm"], 60.0);
+
+    // Canceling in the designer.
+    let router = t.router();
+    let post = local(Method::POST, "/api/v1/design").header(header::ORIGIN, APPROVED);
+    let waiting = tokio::spawn(async move { send(&router, json_body(post, &json!({}))).await });
+    eventually("the design request", || t.agent.design_request().is_some()).await;
+    let id = t.agent.design_request().unwrap().id;
+    t.agent.finish_design(&id, None).unwrap();
+    let (status, _, error) = within(waiting).await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"]["code"], "design_canceled");
+}
+
+#[tokio::test]
+async fn closing_the_socket_ends_the_design_request() {
+    let t = agent().await;
+    approve(&t, APPROVED);
+    let ServiceStatus::Running { port, .. } = t.agent.service() else {
+        panic!("service not running")
+    };
+    let mut events = t.agent.subscribe();
+    let body = "{}";
+    let request = format!(
+        "POST /api/v1/design HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {APPROVED}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes())
+        .await
+        .unwrap();
+    eventually("the design request", || t.agent.design_request().is_some()).await;
+    let id = t.agent.design_request().unwrap().id;
+    drop(stream);
+
+    eventually("the session to end", || t.agent.design_request().is_none()).await;
+    let ended = std::iter::from_fn(|| events.try_recv().ok())
+        .any(|event| event == Event::DesignEnded { id: id.clone() });
+    assert!(ended);
+    assert_eq!(
+        t.agent.finish_design(&id, None).unwrap_err().code,
+        ErrorCode::DesignCanceled
+    );
+}
+
+#[tokio::test]
+async fn preview_endpoint_returns_pages_without_queueing() {
+    use base64::Engine as _;
+    let t = agent().await;
+    approve(&t, APPROVED);
+    let router = t.router();
+    let post = || local(Method::POST, "/api/v1/preview").header(header::ORIGIN, APPROVED);
+    let pdf = crate::document::test_page_pdf();
+    let body = json!({
+        "content": {
+            "type": "pdf",
+            "data": base64::engine::general_purpose::STANDARD.encode(&pdf),
+        },
+        "maxPages": 5,
+    });
+    let (status, _, preview) = send(&router, json_body(post(), &body)).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["exact"], false);
+    assert_eq!(preview["dpi"], 150);
+    assert_eq!(preview["totalPages"], 1);
+    assert_eq!(preview["pages"][0]["widthPx"], 1240);
+    assert_eq!(preview["pages"][0]["heightPx"], 1754);
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(preview["pages"][0]["png"].as_str().unwrap())
+        .unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(t.agent.jobs().is_empty());
+
+    // maxPages must be 1..=50.
+    let mut bad = body.clone();
+    bad["maxPages"] = json!(0);
+    let (status, _, error) = send(&router, json_body(post(), &bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "bad_request");
+
+    // Content without pages.
+    let raw = json!({"content": {"type": "raw", "data": "QQ=="}});
+    let (status, _, error) = send(&router, json_body(post(), &raw)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "preview_unavailable");
+
+    // Validated like submitting.
+    let mut unsupported = body.clone();
+    unsupported["options"] = json!({"paper": "a3"});
+    let (status, _, error) = send(&router, json_body(post(), &unsupported)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "unsupported_option");
+
+    // Protected like the job routes: an unapproved origin is refused, an
+    // approved one is mirrored on preflight.
+    let evil = local(Method::POST, "/api/v1/preview").header(header::ORIGIN, "https://evil.com");
+    let (status, headers, _) = send(&router, json_body(evil, &body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+    let preflight = local(Method::OPTIONS, "/api/v1/preview")
+        .header(header::ORIGIN, APPROVED)
+        .header(ACCESS_CONTROL_REQUEST_METHOD, "POST");
+    let (status, headers, _) = send(&router, empty(preflight)).await;
+    assert!(status.is_success());
+    assert_eq!(headers[ACCESS_CONTROL_ALLOW_ORIGIN], APPROVED);
+}
+
+#[tokio::test]
+async fn thumbnail_and_output_routes_serve_the_kept_bytes() {
+    use base64::Engine as _;
+    let t = agent().await;
+    approve(&t, APPROVED);
+    let (token, _) = pair(&t, "Phone");
+    let (other, _) = pair(&t, "Other");
+    let router = t.router();
+    let auth = format!("Bearer {token}");
+    let post = || local(Method::POST, "/api/v1/jobs").header(header::AUTHORIZATION, &auth);
+    let get = |uri: String, bearer: &str| {
+        local(Method::GET, &uri).header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+    };
+    async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    }
+
+    // A PDF document: the PDF is kept as sent, page 1 as a thumbnail.
+    let pdf = crate::document::test_page_pdf();
+    let body = json!({
+        "content": {
+            "type": "pdf",
+            "data": base64::engine::general_purpose::STANDARD.encode(&pdf),
+        },
+        "wait": true,
+    });
+    let (status, _, record) = send(&router, json_body(post(), &body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(record["state"], "printed");
+    assert_eq!(record["thumbnail"], true);
+    assert_eq!(record["output"]["kind"], "pdf");
+    assert_eq!(record["output"]["size"], pdf.len());
+    let id = record["id"].as_str().unwrap().to_owned();
+
+    let response = router
+        .clone()
+        .oneshot(empty(get(format!("/api/v1/jobs/{id}/thumbnail"), &token)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let png = body_bytes(response).await;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let response = router
+        .clone()
+        .oneshot(empty(get(format!("/api/v1/jobs/{id}/output"), &token)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/pdf");
+    assert_eq!(
+        response.headers()[header::CONTENT_DISPOSITION],
+        format!("attachment; filename=\"{id}.pdf\"")
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(body_bytes(response).await, pdf);
+
+    // Another device cannot see the job's thumbnail or output.
+    for suffix in ["thumbnail", "output"] {
+        let response = router
+            .clone()
+            .oneshot(empty(get(format!("/api/v1/jobs/{id}/{suffix}"), &other)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(body["error"]["code"], "job_not_found");
+    }
+
+    // Raw jobs keep their command bytes, with no thumbnail.
+    let (status, _, record) = send(
+        &router,
+        json_body(
+            post(),
+            &json!({"content": {"type": "raw", "data": "U0laRQ=="}, "wait": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert!(record.get("thumbnail").is_none(), "{record}");
+    assert_eq!(record["output"]["kind"], "commands");
+    let raw_id = record["id"].as_str().unwrap().to_owned();
+    let response = router
+        .clone()
+        .oneshot(empty(get(format!("/api/v1/jobs/{raw_id}/output"), &token)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        response.headers()[header::CONTENT_DISPOSITION],
+        format!("attachment; filename=\"{raw_id}.prn\"")
+    );
+    assert_eq!(body_bytes(response).await, b"SIZE");
+    let response = router
+        .clone()
+        .oneshot(empty(get(
+            format!("/api/v1/jobs/{raw_id}/thumbnail"),
+            &token,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(body["error"]["code"], "output_unavailable");
+
+    // Images are kept as sent: PNG and JPEG keep their own type and name.
+    let mut png_bytes = Vec::new();
+    image::RgbImage::from_pixel(4, 3, image::Rgb([10, 20, 30]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let mut jpeg_bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg_bytes)
+        .encode_image(&image::RgbImage::from_pixel(4, 3, image::Rgb([10, 20, 30])))
+        .unwrap();
+    for (bytes, mime, extension) in [
+        (&png_bytes, "image/png", "png"),
+        (&jpeg_bytes, "image/jpeg", "jpg"),
+    ] {
+        let body = json!({
+            "content": {
+                "type": "image",
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+            },
+            "wait": true,
+        });
+        let (status, _, record) = send(&router, json_body(post(), &body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{record}");
+        assert_eq!(record["output"]["kind"], "image");
+        let image_id = record["id"].as_str().unwrap().to_owned();
+        let response = router
+            .clone()
+            .oneshot(empty(get(
+                format!("/api/v1/jobs/{image_id}/output"),
+                &token,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            format!("attachment; filename=\"{image_id}.{extension}\"")
+        );
+        assert_eq!(&body_bytes(response).await, bytes);
+        let response = router
+            .clone()
+            .oneshot(empty(get(
+                format!("/api/v1/jobs/{image_id}/thumbnail"),
+                &token,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    }
+
+    // Unknown jobs do not exist.
+    for suffix in ["thumbnail", "output"] {
+        let response = router
+            .clone()
+            .oneshot(empty(get(
+                format!("/api/v1/jobs/job_missing/{suffix}"),
+                &token,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(body["error"]["code"], "job_not_found");
+    }
+
+    // The new routes are protected like GET /jobs/{id}: CORS only for
+    // approved origins, and a token is needed from other computers.
+    for suffix in ["thumbnail", "output"] {
+        let uri = format!("/api/v1/jobs/{id}/{suffix}");
+        let preflight = local(Method::OPTIONS, &uri)
+            .header(header::ORIGIN, APPROVED)
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "GET");
+        let (status, headers, _) = send(&router, empty(preflight)).await;
+        assert!(status.is_success());
+        assert_eq!(headers[ACCESS_CONTROL_ALLOW_ORIGIN], APPROVED);
+        let unapproved = local(Method::GET, &uri).header(header::ORIGIN, "https://evil.com");
+        let (status, headers, _) = send(&router, empty(unapproved)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+        let from_lan = from(Method::GET, &uri, Ipv4Addr::new(192, 168, 1, 20));
+        let (status, _, body) = send(&router, empty(from_lan)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+}

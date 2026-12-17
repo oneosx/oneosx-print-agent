@@ -143,6 +143,8 @@ async fn serve(options: RunOptions, data_dir: PathBuf, logs: LogTail) -> Result<
             tls,
             routes,
         }),
+        // No designer window to show a page's design request in.
+        design: false,
     })
     .await
     .map_err(|err| err.message)?;

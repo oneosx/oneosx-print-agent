@@ -33,7 +33,7 @@ import {
   encodeFrames,
 } from "./framing";
 import { PrintAgentError } from "./errors";
-import type { Health, PairResult } from "./types";
+import type { Health, PairResult, Preview, PrintTemplate } from "./types";
 
 // The structural subset of the Web Bluetooth API this SDK uses. A real `BluetoothDevice` (or
 // `navigator.bluetooth`) fits these types; so do test fakes.
@@ -179,9 +179,8 @@ function linkSettings(options: BluetoothConnectOptions): LinkSettings {
   return { frameSize, timeoutMs };
 }
 
-class BluetoothAgentClient extends AgentClient implements BluetoothAgent {
+class BluetoothAgentClient extends AgentClient<BluetoothTransport> implements BluetoothAgent {
   readonly device: BluetoothDeviceLike;
-  readonly #transport: BluetoothTransport;
 
   constructor(transport: BluetoothTransport, version: string) {
     super(
@@ -191,12 +190,42 @@ class BluetoothAgentClient extends AgentClient implements BluetoothAgent {
       new PollingHub(transport, BLUETOOTH_POLL_INTERVAL_MS),
     );
     this.device = transport.device;
-    this.#transport = transport;
+  }
+
+  /** Re-establishes the link to the same device (if it dropped) and re-reads the agent's version. */
+  async reconnect(): Promise<void> {
+    this.use(this.endpoint, await this.transport.version());
+  }
+
+  preview(): Promise<Preview> {
+    return httpOnly("preview");
+  }
+
+  jobThumbnail(): Promise<Blob> {
+    return httpOnly("jobThumbnail");
+  }
+
+  jobOutput(): Promise<Blob> {
+    return httpOnly("jobOutput");
+  }
+
+  design(): Promise<PrintTemplate> {
+    return httpOnly("design");
   }
 
   disconnect(): void {
-    this.#transport.close();
+    this.transport.close();
   }
+}
+
+/**
+ * Methods whose endpoints the agent does not serve over Bluetooth (large or binary answers, or
+ * web pages only). Rejected here with the code the agent would answer, without sending anything.
+ */
+function httpOnly(method: string): Promise<never> {
+  return Promise.reject(
+    new PrintAgentError("not_found", `${method}() is not available over Bluetooth; connect over the network.`),
+  );
 }
 
 /** Finds the device, connects, and checks that it is a compatible agent. */

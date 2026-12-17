@@ -8,8 +8,12 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::error::{AgentError, ErrorCode};
 use crate::job::JobContent;
-use crate::model::{Capabilities, ColorMode, Duplex, Halftone, Orientation, Paper, PrintOptions};
-use crate::render::HtmlPage;
+use crate::model::{
+    Capabilities, ColorMode, Duplex, Halftone, Margins, Orientation, Paper, PrintOptions,
+};
+use crate::pdf_post;
+use crate::raster::TargetPage;
+use crate::render::{HtmlPage, HtmlRenderer};
 use crate::system::{Document, DocumentSettings, PaperChoice};
 
 /// Maximum number of pages selected or sent per copy.
@@ -21,9 +25,45 @@ const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 /// Driver papers within this distance of a requested size are considered equal.
 const PAPER_TOLERANCE_MM: f32 = 1.0;
 const DEFAULT_PAGE_MM: (f32, f32) = (210.0, 297.0);
-/// Page length HTML is laid out on for continuous rolls when the job gives
-/// no `paperSize`; each page becomes one piece of the roll.
-pub(crate) const CONTINUOUS_HTML_PAGE_MM: f32 = 297.0;
+/// Page length HTML and templates are laid out on for continuous rolls;
+/// trailing blank space is trimmed after rendering.
+pub(crate) const CONTINUOUS_HTML_PAGE_MM: f32 = 1000.0;
+/// Largest `options.header` and `options.footer`, in bytes.
+pub(crate) const MAX_CHROME_BYTES: usize = 64 * 1024;
+/// Smallest body area left by the margins, in millimetres.
+const MIN_BODY_MM: f32 = 10.0;
+/// Default top and bottom margin with a header or a footer, in millimetres.
+const DEFAULT_CHROME_MARGIN_MM: f32 = 15.0;
+/// Extra page height, as a fraction of the page, that template HTML is
+/// rendered on: WebKit engines lay out a page box slightly smaller than the
+/// requested height, so a `.page` div of exactly that height would spill
+/// onto a blank page after every record.
+const TEMPLATE_PAD_FRACTION: f32 = 0.005;
+
+/// Extra height in millimetres templates are rendered on below the page:
+/// 0.5 % of the page height, rounded up to a whole millimetre.
+pub(crate) fn template_pad_mm(height_mm: f32) -> f32 {
+    (height_mm * TEMPLATE_PAD_FRACTION).ceil()
+}
+
+/// Header and footer bands drawn in the page margins of HTML jobs, and the
+/// margins the body is laid out inside.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HtmlChrome {
+    pub header: Option<String>,
+    pub footer: Option<String>,
+    pub margins: Margins,
+}
+
+impl HtmlChrome {
+    /// The page the body HTML is laid out on: the page minus the margins.
+    pub(crate) fn body_page(&self, page: HtmlPage) -> HtmlPage {
+        HtmlPage {
+            width_mm: page.width_mm - self.margins.left - self.margins.right,
+            height_mm: page.height_mm - self.margins.top - self.margins.bottom,
+        }
+    }
+}
 
 /// A document job ready to enter the queue.
 #[derive(Debug, Clone)]
@@ -37,20 +77,44 @@ pub(crate) enum PreparedDocument {
     },
     Html {
         html: String,
+        /// The full page; with `chrome` the body is laid out on
+        /// [`HtmlChrome::body_page`] of it.
         page: HtmlPage,
         settings: DocumentSettings,
         halftone: Halftone,
+        /// Header, footer and margins; `None` when the job sets none.
+        chrome: Option<HtmlChrome>,
+        /// Laid out on a continuous roll: trailing blank space is trimmed
+        /// (and PDF output cropped to its content).
+        continuous: bool,
+        /// Height the page is rendered taller by before being cropped back
+        /// to `page` (templates; see [`template_pad_mm`]).
+        pad_mm: f32,
     },
 }
 
 /// Validates document content and resolves `options` against `capabilities`.
+/// `raster_dpi` is the resolution the agent rasterizes pages at for this
+/// printer (RAW command-language printers), when it does.
 pub(crate) fn prepare(
     content: JobContent,
     options: Option<PrintOptions>,
     capabilities: &Capabilities,
     copies: u16,
+    raster_dpi: Option<u16>,
 ) -> Result<PreparedDocument, AgentError> {
+    if let JobContent::Template { template, data } = content {
+        return prepare_template(&template, data, options, capabilities, copies, raster_dpi);
+    }
     let options = options.unwrap_or_default();
+    let html_content = matches!(content, JobContent::Html { .. });
+    if !html_content
+        && (options.header.is_some() || options.footer.is_some() || options.margins_mm.is_some())
+    {
+        return Err(bad_request(
+            "options.header, options.footer and options.marginsMm are only supported for html jobs",
+        ));
+    }
     let settings = resolve_settings(&options, capabilities, copies)?;
     let halftone = options.halftone.unwrap_or_default();
     match content {
@@ -86,11 +150,16 @@ pub(crate) fn prepare(
             }
             crate::job::check_size(html.len())?;
             let page = html_page(&settings, capabilities);
+            let continuous = continuous_paper(&settings, capabilities);
+            let chrome = html_chrome(&options, &page, continuous)?;
             Ok(PreparedDocument::Html {
                 html,
                 page,
                 settings,
                 halftone,
+                chrome,
+                continuous,
+                pad_mm: 0.0,
             })
         }
         _ => Err(AgentError::new(
@@ -98,6 +167,218 @@ pub(crate) fn prepare(
             "document content expected",
         )),
     }
+}
+
+/// Template jobs become HTML laid out on the template's page and print like
+/// HTML. Without `paper`/`paperSize` the template's page size is the paper
+/// (a continuous template takes the printer's roll). With `raster_dpi`,
+/// barcode modules are whole printer dots.
+fn prepare_template(
+    template: &crate::template::PrintTemplate,
+    data: Option<serde_json::Value>,
+    options: Option<PrintOptions>,
+    capabilities: &Capabilities,
+    copies: u16,
+    raster_dpi: Option<u16>,
+) -> Result<PreparedDocument, AgentError> {
+    let mut options = options.unwrap_or_default();
+    if options.header.is_some() || options.footer.is_some() || options.margins_mm.is_some() {
+        return Err(bad_request(
+            "options.header, options.footer and options.marginsMm are only supported for html jobs",
+        ));
+    }
+    crate::template::validate(template)?;
+    if options.paper.is_none() && options.paper_size.is_none() {
+        let width_mm = template.page.width_mm as f32;
+        match template.page.height_mm {
+            Some(height_mm) => {
+                options.paper_size = Some(crate::model::PaperSize {
+                    width_mm,
+                    height_mm: height_mm as f32,
+                });
+            }
+            None => {
+                let rolls = || capabilities.papers.iter().filter(|p| is_continuous(p));
+                let roll = rolls()
+                    .find(|p| (p.width_mm - width_mm).abs() <= PAPER_TOLERANCE_MM)
+                    .or_else(|| rolls().next())
+                    .ok_or_else(|| {
+                        unsupported_option(
+                            "the template is for a continuous roll but this printer has no roll paper; \
+                             give the template a page height or set options.paperSize",
+                        )
+                    })?;
+                options.paper = Some(roll.id.clone());
+            }
+        }
+    }
+    let settings = resolve_settings(&options, capabilities, copies)?;
+    let page = html_page(&settings, capabilities);
+    let html = crate::template::render_html(template, data.as_ref(), page, raster_dpi)?;
+    crate::job::check_size(html.len())?;
+    let continuous = continuous_paper(&settings, capabilities);
+    let pad_mm = template_pad_mm(page.height_mm);
+    Ok(PreparedDocument::Html {
+        html,
+        page,
+        settings,
+        halftone: options.halftone.unwrap_or_default(),
+        chrome: None,
+        continuous,
+        pad_mm,
+    })
+}
+
+/// Validates `options.header`, `options.footer` and `options.marginsMm` for
+/// an HTML page of `page` (the full page, orientation applied).
+///
+/// Errors: `bad_request` for snippets over [`MAX_CHROME_BYTES`] or margins
+/// outside 0..=100 mm or leaving less than 10 mm of body;
+/// `unsupported_option` for a header or footer on a continuous roll, which
+/// has no fixed page bottom.
+fn html_chrome(
+    options: &PrintOptions,
+    page: &HtmlPage,
+    continuous: bool,
+) -> Result<Option<HtmlChrome>, AgentError> {
+    let snippet = |value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let header = snippet(&options.header);
+    let footer = snippet(&options.footer);
+    for (name, snippet) in [("header", &header), ("footer", &footer)] {
+        if snippet
+            .as_ref()
+            .is_some_and(|text| text.len() > MAX_CHROME_BYTES)
+        {
+            return Err(bad_request(format!(
+                "options.{name} must be at most {} KiB",
+                MAX_CHROME_BYTES / 1024
+            )));
+        }
+    }
+    if header.is_none() && footer.is_none() && options.margins_mm.is_none() {
+        return Ok(None);
+    }
+    if continuous && (header.is_some() || footer.is_some()) {
+        return Err(unsupported_option(
+            "options.header and options.footer need a page with a fixed height; \
+             this printer prints on a continuous roll",
+        ));
+    }
+    let margins = options.margins_mm.unwrap_or(Margins {
+        top: if header.is_some() {
+            DEFAULT_CHROME_MARGIN_MM
+        } else {
+            0.0
+        },
+        right: 0.0,
+        bottom: if footer.is_some() {
+            DEFAULT_CHROME_MARGIN_MM
+        } else {
+            0.0
+        },
+        left: 0.0,
+    });
+    for (name, value) in [
+        ("top", margins.top),
+        ("right", margins.right),
+        ("bottom", margins.bottom),
+        ("left", margins.left),
+    ] {
+        if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+            return Err(bad_request(format!(
+                "options.marginsMm.{name} must be 0 to 100 mm (got {value})"
+            )));
+        }
+    }
+    let body_width = page.width_mm - margins.left - margins.right;
+    let body_height = page.height_mm - margins.top - margins.bottom;
+    if body_width < MIN_BODY_MM || body_height < MIN_BODY_MM {
+        return Err(bad_request(format!(
+            "options.marginsMm leaves a {body_width} x {body_height} mm body; at least {MIN_BODY_MM} mm are needed on each side"
+        )));
+    }
+    Ok(Some(HtmlChrome {
+        header,
+        footer,
+        margins,
+    }))
+}
+
+/// Renders prepared HTML to PDF: the body on the page minus the margins,
+/// the header and footer overlaid in the margin bands, and continuous pages
+/// cropped to their content.
+///
+/// Errors: `html_unavailable` without a renderer, `render_failed` when the
+/// renderer fails or returns something other than a PDF.
+pub(crate) fn render_html(
+    renderer: Option<&dyn HtmlRenderer>,
+    source: &str,
+    page: HtmlPage,
+    chrome: Option<&HtmlChrome>,
+    continuous: bool,
+    pad_mm: f32,
+) -> Result<Vec<u8>, AgentError> {
+    let renderer = renderer.ok_or_else(html_unavailable)?;
+    // Templates render on a slightly taller page so that a `.page` block of
+    // exactly the page height does not spill a blank page in WebKit.
+    let render_page = HtmlPage {
+        width_mm: page.width_mm,
+        height_mm: page.height_mm + pad_mm,
+    };
+    let render = |html: &str, page: HtmlPage| -> Result<Vec<u8>, AgentError> {
+        let pdf = renderer
+            .render(html, page, crate::queue::HTML_RENDER_TIMEOUT)
+            .map_err(|err| {
+                if err.code == ErrorCode::RenderFailed {
+                    err
+                } else {
+                    AgentError::new(ErrorCode::RenderFailed, err.message)
+                }
+            })?;
+        if !pdf.starts_with(b"%PDF-") {
+            return Err(AgentError::new(
+                ErrorCode::RenderFailed,
+                "the HTML renderer did not return a PDF document",
+            ));
+        }
+        Ok(pdf)
+    };
+    let pdf = match chrome {
+        Some(chrome) => {
+            let body = render(source, chrome.body_page(render_page))?;
+            let pages = pdf_post::page_count(&body)?;
+            let overlay = render(
+                &pdf_post::chrome_html(render_page, chrome, pages),
+                render_page,
+            )?;
+            pdf_post::compose_chrome(&body, &overlay, &chrome.margins)?
+        }
+        None => render(source, render_page)?,
+    };
+    let pdf = if pad_mm > 0.0 {
+        pdf_post::crop_top(&pdf, f64::from(page.height_mm))?
+    } else {
+        pdf
+    };
+    if continuous {
+        // Cropping also drops trailing blank pages, which WebKit engines
+        // add after a block that fills a page exactly.
+        pdf_post::crop_continuous(&pdf)
+    } else {
+        pdf_post::trim_trailing_blank_pages(&pdf)
+    }
+}
+
+pub(crate) fn html_unavailable() -> AgentError {
+    AgentError::new(
+        ErrorCode::HtmlUnavailable,
+        "HTML rendering is not available on this computer",
+    )
 }
 
 /// Resolves print options against the printer's capabilities.
@@ -273,33 +554,67 @@ fn parse_page_number(raw: &str) -> Result<u32, AgentError> {
     Ok(page)
 }
 
-fn html_page(settings: &DocumentSettings, capabilities: &Capabilities) -> HtmlPage {
-    let size = |p: &Paper| {
-        if is_continuous(p) {
-            (p.width_mm, CONTINUOUS_HTML_PAGE_MM)
-        } else {
-            (p.width_mm, p.height_mm)
-        }
-    };
-    let dimensions = match &settings.paper {
+/// The resolved paper in millimetres; `None` for a continuous roll, whose
+/// length follows the content.
+fn resolved_paper_dims(
+    settings: &DocumentSettings,
+    capabilities: &Capabilities,
+) -> (f32, Option<f32>) {
+    let paper = |p: &Paper| (p.width_mm, (!is_continuous(p)).then_some(p.height_mm));
+    let fallback = (DEFAULT_PAGE_MM.0, Some(DEFAULT_PAGE_MM.1));
+    match &settings.paper {
         PaperChoice::Custom {
             width_mm,
             height_mm,
-        } => (*width_mm, *height_mm),
+        } => (*width_mm, Some(*height_mm)),
         PaperChoice::Id(id) => capabilities
             .papers
             .iter()
             .find(|p| &p.id == id)
-            .map(size)
-            .unwrap_or(DEFAULT_PAGE_MM),
+            .map(paper)
+            .unwrap_or(fallback),
         PaperChoice::DriverDefault => capabilities
             .default_paper
             .as_ref()
             .and_then(|id| capabilities.papers.iter().find(|p| &p.id == id))
             .or_else(|| capabilities.papers.first())
-            .map(size)
-            .unwrap_or(DEFAULT_PAGE_MM),
-    };
+            .map(paper)
+            .unwrap_or(fallback),
+    }
+}
+
+/// Whether the resolved paper is a continuous roll (no page height).
+pub(crate) fn continuous_paper(settings: &DocumentSettings, capabilities: &Capabilities) -> bool {
+    resolved_paper_dims(settings, capabilities).1.is_none()
+}
+
+/// The page a preview or thumbnail is drawn on: the resolved paper with
+/// `orientation` applied (a landscape page is wider than tall); a
+/// continuous roll takes its content's height.
+pub(crate) fn preview_page(settings: &DocumentSettings, capabilities: &Capabilities) -> TargetPage {
+    let (width_mm, height_mm) = resolved_paper_dims(settings, capabilities);
+    match height_mm {
+        Some(height_mm) => {
+            let (width_mm, height_mm) = if settings.orientation == Some(Orientation::Landscape) {
+                (height_mm, width_mm)
+            } else {
+                (width_mm, height_mm)
+            };
+            TargetPage {
+                width_mm,
+                height_mm: Some(height_mm),
+            }
+        }
+        None => TargetPage {
+            width_mm,
+            height_mm: None,
+        },
+    }
+}
+
+fn html_page(settings: &DocumentSettings, capabilities: &Capabilities) -> HtmlPage {
+    let (width_mm, height_mm) = resolved_paper_dims(settings, capabilities);
+    let dimensions = (width_mm, height_mm.unwrap_or(CONTINUOUS_HTML_PAGE_MM));
     let (width_mm, height_mm) = if settings.orientation == Some(Orientation::Landscape) {
         (dimensions.1, dimensions.0)
     } else {
@@ -596,6 +911,7 @@ mod tests {
             None,
             &capabilities(),
             1,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -613,6 +929,7 @@ mod tests {
             None,
             &capabilities(),
             1,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidDocument);
@@ -624,6 +941,7 @@ mod tests {
             None,
             &capabilities(),
             1,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidDocument);
@@ -635,6 +953,7 @@ mod tests {
             None,
             &capabilities(),
             1,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::EmptyContent);
@@ -743,6 +1062,7 @@ mod tests {
             Some(options),
             &roll,
             1,
+            None,
         )
         .unwrap()
         {
@@ -765,6 +1085,7 @@ mod tests {
             options,
             &capabilities(),
             1,
+            None,
         )
         .unwrap()
         {
@@ -794,6 +1115,7 @@ mod tests {
             }),
             &capabilities(),
             1,
+            None,
         )
         .unwrap();
         let PreparedDocument::Html { page, .. } = prepared else {
@@ -801,5 +1123,313 @@ mod tests {
         };
         assert_eq!(page.width_mm, 297.0);
         assert_eq!(page.height_mm, 210.0);
+    }
+
+    fn margins(top: f32, right: f32, bottom: f32, left: f32) -> Margins {
+        Margins {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+
+    fn html_with(options: PrintOptions) -> Result<PreparedDocument, AgentError> {
+        prepare(
+            JobContent::Html {
+                html: "<p>hi</p>".to_owned(),
+            },
+            Some(options),
+            &capabilities(),
+            1,
+            None,
+        )
+    }
+
+    #[test]
+    fn header_and_footer_are_only_for_html() {
+        let err = prepare(
+            JobContent::Pdf {
+                data: STANDARD.encode(test_page_pdf()),
+            },
+            Some(PrintOptions {
+                header: Some("<b>h</b>".to_owned()),
+                ..Default::default()
+            }),
+            &capabilities(),
+            1,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        let err = prepare(
+            JobContent::Image {
+                data: STANDARD.encode(b"not an image"),
+            },
+            Some(PrintOptions {
+                margins_mm: Some(margins(5.0, 5.0, 5.0, 5.0)),
+                ..Default::default()
+            }),
+            &capabilities(),
+            1,
+            None,
+        )
+        .unwrap_err();
+        // Validated before the image is decoded.
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn html_chrome_defaults_and_margins_are_validated() {
+        // No header, footer or margins: no chrome.
+        let PreparedDocument::Html { chrome, .. } = html_with(PrintOptions::default()).unwrap()
+        else {
+            panic!("expected html");
+        };
+        assert!(chrome.is_none());
+
+        // A header defaults to a 15 mm top margin, a footer to 15 mm at
+        // the bottom; the body is laid out inside.
+        let PreparedDocument::Html { page, chrome, .. } = html_with(PrintOptions {
+            header: Some("<b>head</b>".to_owned()),
+            footer: Some("<i>foot</i>".to_owned()),
+            ..Default::default()
+        })
+        .unwrap() else {
+            panic!("expected html");
+        };
+        let chrome = chrome.unwrap();
+        assert_eq!(chrome.header.as_deref(), Some("<b>head</b>"));
+        assert_eq!(chrome.footer.as_deref(), Some("<i>foot</i>"));
+        assert_eq!(chrome.margins, margins(15.0, 0.0, 15.0, 0.0));
+        assert_eq!(
+            chrome.body_page(page),
+            HtmlPage {
+                width_mm: 210.0,
+                height_mm: 267.0
+            }
+        );
+
+        // Explicit margins win.
+        let PreparedDocument::Html { page, chrome, .. } = html_with(PrintOptions {
+            header: Some("<b>head</b>".to_owned()),
+            margins_mm: Some(margins(20.0, 10.0, 5.0, 15.0)),
+            ..Default::default()
+        })
+        .unwrap() else {
+            panic!("expected html");
+        };
+        let chrome = chrome.unwrap();
+        assert_eq!(chrome.margins, margins(20.0, 10.0, 5.0, 15.0));
+        assert_eq!(chrome.body_page(page).width_mm, 185.0);
+        assert_eq!(chrome.body_page(page).height_mm, 272.0);
+
+        // A blank header counts as none.
+        let PreparedDocument::Html { chrome, .. } = html_with(PrintOptions {
+            header: Some("  ".to_owned()),
+            ..Default::default()
+        })
+        .unwrap() else {
+            panic!("expected html");
+        };
+        assert!(chrome.is_none());
+
+        // Snippets over 64 KiB are refused.
+        let long = "x".repeat(MAX_CHROME_BYTES + 1);
+        for options in [
+            PrintOptions {
+                header: Some(long.clone()),
+                ..Default::default()
+            },
+            PrintOptions {
+                footer: Some(long),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(html_with(options).unwrap_err().code, ErrorCode::BadRequest);
+        }
+        // Margins must be 0..=100 mm and finite.
+        for bad in [
+            margins(101.0, 0.0, 0.0, 0.0),
+            margins(0.0, -1.0, 0.0, 0.0),
+            margins(0.0, 0.0, f32::NAN, 0.0),
+        ] {
+            let err = html_with(PrintOptions {
+                margins_mm: Some(bad),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadRequest, "{bad:?}");
+        }
+        // The body must keep at least 10 mm on each side.
+        let err = html_with(PrintOptions {
+            margins_mm: Some(margins(0.0, 105.0, 0.0, 105.0)),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(err.message.contains("10"), "{}", err.message);
+    }
+
+    #[test]
+    fn headers_need_a_fixed_page_height() {
+        let roll = raw(None);
+        let err = prepare(
+            JobContent::Html {
+                html: "<p>receipt</p>".to_owned(),
+            },
+            Some(PrintOptions {
+                header: Some("<b>head</b>".to_owned()),
+                ..Default::default()
+            }),
+            &roll,
+            1,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedOption);
+
+        // Margins alone are fine on a roll.
+        let PreparedDocument::Html {
+            page,
+            chrome,
+            continuous,
+            ..
+        } = prepare(
+            JobContent::Html {
+                html: "<p>receipt</p>".to_owned(),
+            },
+            Some(PrintOptions {
+                margins_mm: Some(margins(5.0, 5.0, 5.0, 5.0)),
+                ..Default::default()
+            }),
+            &roll,
+            1,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected html");
+        };
+        assert!(continuous);
+        assert_eq!(page.height_mm, CONTINUOUS_HTML_PAGE_MM);
+        assert_eq!(page.height_mm, 1000.0);
+        let body = chrome.unwrap().body_page(page);
+        assert_eq!(body.width_mm, 90.0);
+        assert_eq!(body.height_mm, 990.0);
+    }
+
+    #[test]
+    fn html_on_a_continuous_roll_is_cropped_to_its_content() {
+        use crate::pdf_post::testing::{page_pdf, rect};
+        use std::time::Duration;
+        struct RollHtml;
+        impl HtmlRenderer for RollHtml {
+            fn render(
+                &self,
+                _html: &str,
+                page: HtmlPage,
+                _timeout: Duration,
+            ) -> Result<Vec<u8>, AgentError> {
+                Ok(page_pdf(
+                    f64::from(page.width_mm),
+                    f64::from(page.height_mm),
+                    &rect(10.0, 10.0, 10.0, 10.0, f64::from(page.height_mm)),
+                ))
+            }
+        }
+        let page = HtmlPage {
+            width_mm: 80.0,
+            height_mm: CONTINUOUS_HTML_PAGE_MM,
+        };
+        let pdf = render_html(Some(&RollHtml), "<p>receipt</p>", page, None, true, 0.0).unwrap();
+        let document = lopdf::Document::load_mem(&pdf).unwrap();
+        let page_id = *document.get_pages().values().next().unwrap();
+        let media = document
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let height_mm =
+            (media[3].as_float_f64().unwrap() - media[1].as_float_f64().unwrap()) * 25.4 / 72.0;
+        assert!((height_mm - 22.0).abs() < 0.8, "{height_mm}");
+
+        // Fixed pages are not cropped.
+        let page = HtmlPage {
+            width_mm: 210.0,
+            height_mm: 297.0,
+        };
+        let pdf = render_html(Some(&RollHtml), "<p>page</p>", page, None, false, 0.0).unwrap();
+        let document = lopdf::Document::load_mem(&pdf).unwrap();
+        let page_id = *document.get_pages().values().next().unwrap();
+        let media = document
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let height_mm =
+            (media[3].as_float_f64().unwrap() - media[1].as_float_f64().unwrap()) * 25.4 / 72.0;
+        assert!((height_mm - 297.0).abs() < 0.01, "{height_mm}");
+    }
+
+    #[test]
+    fn templates_render_on_a_taller_page_and_are_cropped_back() {
+        use crate::pdf_post::testing::{page_pdf, rect};
+        use std::sync::Mutex;
+        use std::time::Duration;
+        struct PaddedHtml {
+            seen: Mutex<Vec<HtmlPage>>,
+        }
+        impl HtmlRenderer for PaddedHtml {
+            fn render(
+                &self,
+                _html: &str,
+                page: HtmlPage,
+                _timeout: Duration,
+            ) -> Result<Vec<u8>, AgentError> {
+                self.seen.lock().unwrap().push(page);
+                Ok(page_pdf(
+                    f64::from(page.width_mm),
+                    f64::from(page.height_mm),
+                    &rect(5.0, 5.0, 10.0, 10.0, f64::from(page.height_mm)),
+                ))
+            }
+        }
+        assert_eq!(template_pad_mm(40.0), 1.0);
+        assert_eq!(template_pad_mm(297.0), 2.0);
+        assert_eq!(template_pad_mm(1000.0), 5.0);
+
+        let renderer = PaddedHtml {
+            seen: Mutex::new(Vec::new()),
+        };
+        let page = HtmlPage {
+            width_mm: 60.0,
+            height_mm: 40.0,
+        };
+        let pdf = render_html(Some(&renderer), "<p>x</p>", page, None, false, 1.0).unwrap();
+        // The renderer got the taller page.
+        let seen = renderer.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].width_mm, 60.0);
+        assert_eq!(seen[0].height_mm, 41.0);
+        // The PDF is cropped back to the template's height, top-aligned.
+        let document = lopdf::Document::load_mem(&pdf).unwrap();
+        let page_id = *document.get_pages().values().next().unwrap();
+        let media = document
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let top = media[3].as_float_f64().unwrap() * 25.4 / 72.0;
+        let height_mm =
+            (media[3].as_float_f64().unwrap() - media[1].as_float_f64().unwrap()) * 25.4 / 72.0;
+        assert!((height_mm - 40.0).abs() < 0.01, "{height_mm}");
+        assert!((top - 41.0).abs() < 0.01, "{top}");
     }
 }

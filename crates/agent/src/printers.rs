@@ -16,8 +16,8 @@ use crate::events::Event;
 use crate::ids;
 use crate::ipp::{self, IppPrinterInfo, IppTarget};
 use crate::model::{
-    Capabilities, CommandLanguage, Media, Paper, PrinterProfile, PrinterState, PrinterStatus,
-    StatusDetail,
+    Calibration, Capabilities, CommandLanguage, Media, Paper, PrinterProfile, PrinterState,
+    PrinterStatus, StatusDetail,
 };
 use crate::net;
 use crate::system::{Document, DocumentSettings, SpoolerJob, SystemPrinter};
@@ -34,6 +34,11 @@ const MAX_PATH_CHARS: usize = 255;
 const MEDIA_WIDTH_MM: RangeInclusive<f32> = 10.0..=300.0;
 const MEDIA_HEIGHT_MM: RangeInclusive<f32> = 10.0..=2000.0;
 const MEDIA_GAP_MM: RangeInclusive<f32> = 0.0..=20.0;
+/// Calibration ranges, mirrored by the `Calibration` doc in `model.rs`.
+const CALIBRATION_OFFSET_MM: RangeInclusive<f32> = -20.0..=20.0;
+const CALIBRATION_SCALE_PERCENT: RangeInclusive<f32> = 90.0..=110.0;
+const CALIBRATION_DARKNESS: RangeInclusive<u8> = 0..=15;
+const CALIBRATION_SPEED: RangeInclusive<u8> = 1..=14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -378,10 +383,69 @@ pub(crate) fn validate_profile(profile: &PrinterProfile) -> Result<(), AgentErro
             )));
         }
     }
-    match &profile.media {
-        Some(media) => validate_media(media),
-        None => Ok(()),
+    if let Some(media) = &profile.media {
+        validate_media(media)?;
     }
+    validate_calibration(&profile.calibration)
+}
+
+fn validate_calibration(calibration: &Calibration) -> Result<(), AgentError> {
+    let fields = [
+        (
+            "offsetXMm",
+            calibration.offset_x_mm,
+            &CALIBRATION_OFFSET_MM,
+            "mm",
+        ),
+        (
+            "offsetYMm",
+            calibration.offset_y_mm,
+            &CALIBRATION_OFFSET_MM,
+            "mm",
+        ),
+        (
+            "scaleXPercent",
+            calibration.scale_x_percent,
+            &CALIBRATION_SCALE_PERCENT,
+            "%",
+        ),
+        (
+            "scaleYPercent",
+            calibration.scale_y_percent,
+            &CALIBRATION_SCALE_PERCENT,
+            "%",
+        ),
+    ];
+    for (field, value, range, unit) in fields {
+        if !value.is_finite() || !range.contains(&value) {
+            return Err(invalid_config(format!(
+                "profile.calibration.{field} must be {} to {} {unit} (got {value})",
+                range.start(),
+                range.end()
+            )));
+        }
+    }
+    if let Some(darkness) = calibration.darkness
+        && !CALIBRATION_DARKNESS.contains(&darkness)
+    {
+        return Err(invalid_config(format!(
+            "profile.calibration.darkness must be 0 to 15 (got {darkness})"
+        )));
+    }
+    if let Some(speed) = calibration.speed
+        && !CALIBRATION_SPEED.contains(&speed)
+    {
+        return Err(invalid_config(format!(
+            "profile.calibration.speed must be 1 to 14 inches per second (got {speed})"
+        )));
+    }
+    Ok(())
+}
+
+/// Rounds to 0.1; adding 0 turns -0.0 into 0.0, so a rounded-away offset
+/// compares equal to the identity.
+fn round_tenth(value: f32) -> f32 {
+    ((f64::from(value) * 10.0).round() / 10.0) as f32 + 0.0
 }
 
 fn validate_media(media: &Media) -> Result<(), AgentError> {
@@ -414,6 +478,15 @@ fn normalize_profile(mut profile: PrinterProfile) -> Result<PrinterProfile, Agen
         };
     }
     validate_profile(&profile)?;
+    let calibration = &mut profile.calibration;
+    for value in [
+        &mut calibration.offset_x_mm,
+        &mut calibration.offset_y_mm,
+        &mut calibration.scale_x_percent,
+        &mut calibration.scale_y_percent,
+    ] {
+        *value = round_tenth(*value);
+    }
     Ok(profile)
 }
 
@@ -1297,6 +1370,115 @@ mod tests {
         );
         let negative_zero = normalize_profile(tspl(label(60.0, Some(40.0), -0.0))).unwrap();
         assert!(negative_zero.media.unwrap().gap_mm.is_sign_positive());
+    }
+
+    fn calibrated(calibration: Calibration) -> PrinterProfile {
+        PrinterProfile {
+            calibration,
+            ..PrinterProfile::default()
+        }
+    }
+
+    #[test]
+    fn calibration_is_validated_and_rounded() {
+        let edges = Calibration {
+            offset_x_mm: -20.0,
+            offset_y_mm: 20.0,
+            scale_x_percent: 90.0,
+            scale_y_percent: 110.0,
+            rotate180: true,
+            darkness: Some(15),
+            speed: Some(14),
+        };
+        assert_eq!(
+            normalize_profile(calibrated(edges)).unwrap().calibration,
+            edges
+        );
+        let low = Calibration {
+            darkness: Some(0),
+            speed: Some(1),
+            ..Calibration::default()
+        };
+        assert_eq!(normalize_profile(calibrated(low)).unwrap().calibration, low);
+
+        let rounded = normalize_profile(calibrated(Calibration {
+            offset_x_mm: 1.26,
+            offset_y_mm: -0.04,
+            scale_x_percent: 99.96,
+            scale_y_percent: 100.04,
+            ..Calibration::default()
+        }))
+        .unwrap()
+        .calibration;
+        assert_eq!(rounded.offset_x_mm, 1.3);
+        assert_eq!(rounded.scale_x_percent, 100.0);
+        // Values that round to the identity are the identity (no -0.0).
+        assert!(rounded.offset_y_mm.is_sign_positive());
+        assert!(
+            Calibration {
+                offset_x_mm: 0.0,
+                scale_x_percent: 100.0,
+                ..rounded
+            }
+            .is_identity()
+        );
+
+        let invalid = [
+            (
+                "offsetXMm",
+                Calibration {
+                    offset_x_mm: -20.01,
+                    ..Calibration::default()
+                },
+            ),
+            (
+                "offsetYMm",
+                Calibration {
+                    offset_y_mm: f32::NAN,
+                    ..Calibration::default()
+                },
+            ),
+            (
+                "scaleXPercent",
+                Calibration {
+                    scale_x_percent: 89.9,
+                    ..Calibration::default()
+                },
+            ),
+            (
+                "scaleYPercent",
+                Calibration {
+                    scale_y_percent: f32::INFINITY,
+                    ..Calibration::default()
+                },
+            ),
+            (
+                "darkness",
+                Calibration {
+                    darkness: Some(16),
+                    ..Calibration::default()
+                },
+            ),
+            (
+                "speed",
+                Calibration {
+                    speed: Some(0),
+                    ..Calibration::default()
+                },
+            ),
+            (
+                "speed",
+                Calibration {
+                    speed: Some(15),
+                    ..Calibration::default()
+                },
+            ),
+        ];
+        for (field, calibration) in invalid {
+            let err = normalize_profile(calibrated(calibration)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidPrinterConfig, "{calibration:?}");
+            assert!(err.message.contains(field), "{}", err.message);
+        }
     }
 
     #[test]

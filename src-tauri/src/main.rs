@@ -62,6 +62,9 @@ fn main() {
         // External links (About page) open in the system browser; the
         // capability limits it to the project's own https URLs.
         .plugin(tauri_plugin_opener::init())
+        // Save dialogs, opened by commands only: no capability grants the
+        // web UI the plugin's own commands.
+        .plugin(tauri_plugin_dialog::init())
         .manage(log_tail.clone())
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -71,6 +74,8 @@ fn main() {
                 assets: Some(Arc::new(assets::EmbeddedAssets(handle.clone()))),
                 html: Some(Arc::new(render::HtmlRenderer::new(&handle))),
                 server: None,
+                // Web pages may open the designer; see `forward_agent_events`.
+                design: true,
             }))
             .inspect_err(|err| {
                 tracing::error!(error = %err, "agent failed to start");
@@ -135,6 +140,16 @@ fn main() {
             commands::get_settings,
             commands::update_settings,
             commands::get_logs,
+            commands::submit_job,
+            commands::preview_job,
+            commands::job_thumbnail,
+            commands::job_output,
+            commands::save_job_output,
+            commands::save_text_file,
+            commands::render_barcode,
+            commands::print_calibration_page,
+            commands::get_design_request,
+            commands::finish_design,
         ])
         .run(tauri::generate_context!());
 
@@ -178,7 +193,11 @@ fn forward_agent_events(app: &AppHandle, agent: &Agent) {
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    if matches!(event, Event::OriginRequested { .. }) {
+                    // Both need the user: the approval prompt, the designer.
+                    if matches!(
+                        event,
+                        Event::OriginRequested { .. } | Event::DesignRequested { .. }
+                    ) {
                         show_main_window(&app);
                     }
                     if let Err(err) = app.emit("agent-event", &event) {
@@ -227,4 +246,7 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     if let Err(err) = shown {
         tracing::warn!(error = %err, "cannot show window");
     }
+    // After the Dock policy change above: an accessory app cannot activate.
+    #[cfg(target_os = "macos")]
+    macos::activate(app);
 }

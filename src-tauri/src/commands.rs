@@ -3,17 +3,24 @@
 //! too. Shapes are mirrored in `ui/src/api.ts`. Rejections serialize as
 //! `{code, message}` (`AgentError`).
 
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use oneosx_print_agent::admin::{self, Overview};
 use oneosx_print_agent::error::{AgentError, ErrorCode};
 use oneosx_print_agent::logging::{LogLine, LogTail};
 use oneosx_print_agent::model::{Capabilities, UiLanguage, deserialize_nullable};
+use oneosx_print_agent::template::{BarcodeRequest, PrintTemplate};
 use oneosx_print_agent::{
-    Agent, ApprovedOrigin, Device, DiscoveredPrinter, HiddenPrinter, JobRecord, NewNetworkPrinter,
-    OriginRequest, Pairing, Printer, PrinterUpdate, Settings, SettingsUpdate, UpdateStatus,
+    Agent, ApprovedOrigin, DesignRequest, Device, DiscoveredPrinter, HiddenPrinter, JobRecord,
+    JobRequest, NewNetworkPrinter, OriginRequest, Pairing, Printer, PrinterUpdate, Settings,
+    SettingsUpdate, Source, UpdateStatus,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _, State};
 use tauri_plugin_autostart::ManagerExt as _;
+use tauri_plugin_dialog::DialogExt as _;
 
 use crate::i18n::{Lang, Text};
 
@@ -96,6 +103,138 @@ pub fn test_print(agent: State<'_, Agent>, id: String) -> Result<JobRecord> {
 #[tauri::command]
 pub fn list_jobs(agent: State<'_, Agent>) -> Vec<JobRecord> {
     agent.jobs()
+}
+
+/// Queues a job from this window (source `local`).
+#[tauri::command]
+pub async fn submit_job(agent: State<'_, Agent>, request: JobRequest) -> Result<JobRecord> {
+    let agent = agent.inner().clone();
+    // Validating content (template images, PDFs) is CPU work.
+    blocking(move || agent.submit(request, Source::Local)).await
+}
+
+#[tauri::command]
+pub async fn preview_job(
+    agent: State<'_, Agent>,
+    request: JobRequest,
+    max_pages: Option<u8>,
+) -> Result<oneosx_print_agent::Preview> {
+    agent.preview(request, Source::Local, max_pages).await
+}
+
+/// Page 1 of the job as a `data:image/png;base64,…` URL.
+#[tauri::command]
+pub fn job_thumbnail(agent: State<'_, Agent>, id: String) -> Result<String> {
+    let png = agent.job_thumbnail(&id, None)?;
+    Ok(format!("data:image/png;base64,{}", STANDARD.encode(png)))
+}
+
+#[tauri::command]
+pub fn job_output(agent: State<'_, Agent>, id: String) -> Result<admin::JobOutputView> {
+    admin::job_output_view(&agent, &id)
+}
+
+/// Saves what was sent to the printer where the user picks, `<id>.<ext>`
+/// by default. `false` when the dialog was canceled.
+#[tauri::command]
+pub async fn save_job_output(app: AppHandle, agent: State<'_, Agent>, id: String) -> Result<bool> {
+    let (info, bytes) = agent.job_output(&id, None)?;
+    let name = format!("{id}.{}", info.kind.extension(&bytes));
+    let Some(path) = ask_save_path(&app, &name).await? else {
+        return Ok(false);
+    };
+    write_file(path, bytes).await?;
+    Ok(true)
+}
+
+/// Saves `contents` (UTF-8) where the user picks, `name` by default.
+/// `false` when the dialog was canceled.
+#[tauri::command]
+pub async fn save_text_file(app: AppHandle, name: String, contents: String) -> Result<bool> {
+    // A suggested name only, never a path.
+    let name = Path::new(&name)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(path) = ask_save_path(&app, &name).await? else {
+        return Ok(false);
+    };
+    write_file(path, contents.into_bytes()).await?;
+    Ok(true)
+}
+
+/// Asks where to save a file, in a native dialog attached to the main
+/// window. `None` when the user cancels.
+async fn ask_save_path(app: &AppHandle, name: &str) -> Result<Option<PathBuf>> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file().set_file_name(name);
+    if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.save_file(move |path| {
+        let _ = sender.send(path);
+    });
+    let picked = receiver
+        .await
+        .map_err(|_| AgentError::new(ErrorCode::Internal, "the save dialog could not be shown"))?;
+    picked
+        .map(|path| {
+            path.into_path().map_err(|err| {
+                AgentError::new(ErrorCode::Internal, format!("unusable file path: {err}"))
+            })
+        })
+        .transpose()
+}
+
+async fn write_file(path: PathBuf, contents: impl AsRef<[u8]> + Send + 'static) -> Result<()> {
+    blocking(move || {
+        std::fs::write(&path, contents).map_err(|err| {
+            AgentError::new(
+                ErrorCode::Internal,
+                format!("cannot write {}: {err}", path.display()),
+            )
+        })?;
+        tracing::info!(path = %path.display(), "file saved");
+        Ok(())
+    })
+    .await
+}
+
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(call)
+        .await
+        .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))?
+}
+
+/// One barcode as a standalone SVG, exactly as templates print it.
+#[tauri::command]
+pub fn render_barcode(agent: State<'_, Agent>, barcode: BarcodeRequest) -> Result<String> {
+    agent.render_barcode(&barcode)
+}
+
+#[tauri::command]
+pub async fn print_calibration_page(agent: State<'_, Agent>, id: String) -> Result<JobRecord> {
+    admin::print_calibration_page(&agent, id).await
+}
+
+/// The design request the designer should show, if a page opened one.
+#[tauri::command]
+pub fn get_design_request(agent: State<'_, Agent>) -> Option<DesignRequest> {
+    agent.design_request()
+}
+
+/// Answers the design request: the saved template, or `None` to cancel. An
+/// invalid template is refused and the request stays open.
+#[tauri::command]
+pub async fn finish_design(
+    agent: State<'_, Agent>,
+    id: String,
+    template: Option<PrintTemplate>,
+) -> Result<()> {
+    let agent = agent.inner().clone();
+    blocking(move || agent.finish_design(&id, template)).await
 }
 
 #[tauri::command]

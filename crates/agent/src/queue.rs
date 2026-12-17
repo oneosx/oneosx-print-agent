@@ -15,16 +15,19 @@ use tokio::time::Instant;
 
 use crate::agent::{Inner, lock};
 use crate::clock;
-use crate::document::{self, PreparedDocument};
+use crate::document::{self, HtmlChrome, PreparedDocument};
+use crate::encode;
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
 use crate::ids;
 use crate::ipp::IppTarget;
-use crate::job::{self, JobRecord, JobRequest, JobState, Source};
-use crate::model::{Halftone, PrinterProfile};
+use crate::job::{self, JobRecord, JobRequest, JobState, OutputInfo, OutputKind, Source};
+use crate::model::{Calibration, Halftone, PrinterProfile};
 use crate::net;
+use crate::pdf_post;
+use crate::preview;
 use crate::printers::{self, IppClient, NetworkProtocol, Target};
-use crate::raster;
+use crate::raster::{self, Bitmap, MediaRender, TargetPage};
 use crate::render::{HtmlPage, HtmlRenderer};
 use crate::system::{Document, DocumentSettings, SpoolerJob, SystemPrinters};
 
@@ -40,6 +43,10 @@ pub(crate) const TRACK_LIMIT: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAX_TRACK_ERRORS: u32 = 5;
 /// HTML rendering limit handed to the platform renderer.
 pub(crate) const HTML_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Kept outputs: the latest jobs that have one.
+pub(crate) const MAX_OUTPUTS: usize = 20;
+/// Largest kept output, in bytes; bigger outputs are not kept.
+pub(crate) const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Content waiting in the queue.
 #[derive(Debug, Clone)]
@@ -49,13 +56,26 @@ enum Payload {
         document: Document,
         settings: DocumentSettings,
         halftone: Halftone,
+        /// Page a thumbnail is drawn on: the resolved paper.
+        target: TargetPage,
     },
     Html {
         html: String,
         page: HtmlPage,
         settings: DocumentSettings,
         halftone: Halftone,
+        chrome: Option<HtmlChrome>,
+        continuous: bool,
+        /// Height the page is rendered taller by before being cropped back.
+        pad_mm: f32,
+        target: TargetPage,
     },
+}
+
+/// What a job sent to its printer: the bytes and their kind.
+struct SentOutput {
+    kind: OutputKind,
+    bytes: Vec<u8>,
 }
 
 /// (source principal, idempotency key)
@@ -86,6 +106,13 @@ pub(crate) struct JobStore {
     idempotency: HashMap<IdempotencyKey, Remembered>,
     /// Keys in insertion order, for expiry and the size cap.
     idempotency_order: VecDeque<IdempotencyKey>,
+    /// Output bytes by job id, for the latest [`MAX_OUTPUTS`] jobs that
+    /// have one.
+    outputs: HashMap<String, Arc<[u8]>>,
+    /// Job ids with a kept output, oldest first.
+    output_order: VecDeque<String>,
+    /// Page-1 thumbnails by job id.
+    thumbnails: HashMap<String, Arc<[u8]>>,
 }
 
 impl JobStore {
@@ -128,11 +155,56 @@ impl JobStore {
             if terminal {
                 if let Some(id) = self.order.remove(index) {
                     self.entries.remove(&id);
+                    self.outputs.remove(&id);
+                    self.thumbnails.remove(&id);
+                    self.output_order.retain(|queued| *queued != id);
                 }
             } else {
                 index += 1;
             }
         }
+    }
+
+    /// Keeps what a finished job sent and its thumbnail. Returns the info
+    /// recorded on the job, whether a thumbnail is kept, and the records
+    /// whose output was dropped to stay within [`MAX_OUTPUTS`].
+    fn keep_output(
+        &mut self,
+        id: &str,
+        output: Option<SentOutput>,
+        thumbnail: Option<Vec<u8>>,
+    ) -> (Option<OutputInfo>, bool, Vec<JobRecord>) {
+        let mut dropped = Vec::new();
+        let thumbnail = match thumbnail {
+            Some(bytes) => {
+                self.thumbnails.insert(id.to_owned(), Arc::from(bytes));
+                true
+            }
+            None => false,
+        };
+        let Some(SentOutput { kind, bytes }) =
+            output.filter(|out| out.bytes.len() <= MAX_OUTPUT_BYTES)
+        else {
+            return (None, thumbnail, dropped);
+        };
+        let info = OutputInfo {
+            kind,
+            size: bytes.len() as u64,
+        };
+        while self.output_order.len() >= MAX_OUTPUTS {
+            let Some(oldest) = self.output_order.pop_front() else {
+                break;
+            };
+            if self.outputs.remove(&oldest).is_some()
+                && let Some(entry) = self.entries.get(&oldest)
+            {
+                entry.record.send_modify(|record| record.output = None);
+                dropped.push(entry.record.borrow().clone());
+            }
+        }
+        self.outputs.insert(id.to_owned(), Arc::from(bytes));
+        self.output_order.push_back(id.to_owned());
+        (Some(info), thumbnail, dropped)
     }
 
     fn records(&self) -> impl Iterator<Item = JobRecord> + '_ {
@@ -169,15 +241,25 @@ struct DeliveryOutcome {
     pages: Option<u32>,
     /// Present when the job's real outcome can be followed.
     poll: Option<JobStatePoll>,
+    /// The bytes sent, kept for inspection when small enough.
+    output: Option<SentOutput>,
+    /// Page-1 thumbnail (PNG), when the content has pages.
+    thumbnail: Option<Vec<u8>>,
 }
 
 impl DeliveryOutcome {
     /// Sent to a transport that cannot report the outcome.
-    fn untracked(pages: Option<u32>) -> Self {
+    fn untracked(
+        pages: Option<u32>,
+        output: Option<SentOutput>,
+        thumbnail: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             system_job_id: None,
             pages,
             poll: None,
+            output,
+            thumbnail,
         }
     }
 }
@@ -238,34 +320,47 @@ impl Inner {
                     format!("{} does not accept document jobs", printer.name),
                 ));
             }
+            // RAW printers rasterize the HTML at the profile's resolution;
+            // barcodes snap their modules to those dots.
+            let raster_dpi =
+                (printer.protocol == Some(NetworkProtocol::Raw)).then_some(printer.profile.dpi);
             match document::prepare(
                 request.content,
                 request.options,
                 &capabilities,
                 request.copies,
+                raster_dpi,
             )? {
                 PreparedDocument::Document {
                     document,
                     settings,
                     halftone,
                 } => Payload::Document {
+                    target: document::preview_page(&settings, &capabilities),
                     document,
                     settings,
                     halftone,
                 },
                 PreparedDocument::Html { .. } if self.html.is_none() => {
-                    return Err(html_unavailable());
+                    return Err(document::html_unavailable());
                 }
                 PreparedDocument::Html {
                     html,
                     page,
                     settings,
                     halftone,
+                    chrome,
+                    continuous,
+                    pad_mm,
                 } => Payload::Html {
+                    target: document::preview_page(&settings, &capabilities),
                     html,
                     page,
                     settings,
                     halftone,
+                    chrome,
+                    continuous,
+                    pad_mm,
                 },
             }
         } else {
@@ -289,6 +384,8 @@ impl Inner {
             pages: None,
             tracking: false,
             spooler: None,
+            thumbnail: false,
+            output: None,
             source,
             created_at: now.clone(),
             updated_at: now,
@@ -427,22 +524,37 @@ impl Inner {
                 "the printer was removed before the job was sent",
             )
         })?;
+        // The printer's calibration, as it is when the job is sent.
+        let calibration = self
+            .resolve_printer(Some(printer_id))
+            .map(|printer| printer.profile.calibration)
+            .unwrap_or_default();
         let system = Arc::clone(&self.system);
         let ipp = Arc::clone(&self.ipp);
         let html = self.html.clone();
         // The payload moves to the blocking thread and is freed after sending.
         tokio::task::spawn_blocking(move || match target {
-            Target::System { name } => {
-                send_to_system(system, html.as_deref(), name, &document_name, payload)
-            }
+            Target::System { name } => send_to_system(
+                system,
+                html.as_deref(),
+                name,
+                &document_name,
+                payload,
+                &calibration,
+            ),
             Target::Raw {
                 host,
                 port,
                 profile,
             } => send_to_raw(html.as_deref(), &host, port, &profile, payload),
-            Target::Ipp(target) => {
-                send_to_ipp(ipp, html.as_deref(), target, &document_name, payload)
-            }
+            Target::Ipp(target) => send_to_ipp(
+                ipp,
+                html.as_deref(),
+                target,
+                &document_name,
+                payload,
+                &calibration,
+            ),
         })
         .await
         .map_err(|err| AgentError::new(ErrorCode::Internal, format!("print task failed: {err}")))?
@@ -454,32 +566,54 @@ impl Inner {
         printer_name: String,
         result: Result<DeliveryOutcome, AgentError>,
     ) {
-        let store = lock(&self.jobs);
-        let Some(entry) = store.entries.get(id) else {
-            return;
-        };
         let mut poll = None;
-        entry.record.send_modify(|r| match result {
-            Ok(outcome) => {
-                r.system_job_id = outcome.system_job_id;
-                if let Some(pages) = outcome.pages {
-                    r.pages = Some(pages);
+        let mut dropped: Vec<JobRecord> = Vec::new();
+        let updated;
+        {
+            let mut store = lock(&self.jobs);
+            let outcome = match result {
+                Ok(outcome) => {
+                    let (output, thumbnail, records) =
+                        store.keep_output(id, outcome.output, outcome.thumbnail);
+                    dropped = records;
+                    Ok((
+                        outcome.system_job_id,
+                        outcome.pages,
+                        outcome.poll,
+                        output,
+                        thumbnail,
+                    ))
                 }
-                r.tracking = outcome.poll.is_some();
-                r.spooler = None;
-                update(r, JobState::Submitted, None);
-                poll = outcome.poll;
-            }
-            Err(err) => {
-                r.tracking = false;
-                r.spooler = None;
-                update(r, JobState::Failed, Some(err));
-            }
-        });
-        self.emit(Event::Job {
-            job: entry.record.borrow().clone(),
-        });
-        drop(store);
+                Err(err) => Err(err),
+            };
+            let Some(entry) = store.entries.get(id) else {
+                return;
+            };
+            entry.record.send_modify(|r| match outcome {
+                Ok((system_job_id, pages, outcome_poll, output, thumbnail)) => {
+                    r.system_job_id = system_job_id;
+                    if let Some(pages) = pages {
+                        r.pages = Some(pages);
+                    }
+                    r.tracking = outcome_poll.is_some();
+                    r.spooler = None;
+                    r.thumbnail = thumbnail;
+                    r.output = output;
+                    update(r, JobState::Submitted, None);
+                    poll = outcome_poll;
+                }
+                Err(err) => {
+                    r.tracking = false;
+                    r.spooler = None;
+                    update(r, JobState::Failed, Some(err));
+                }
+            });
+            updated = entry.record.borrow().clone();
+        }
+        for job in dropped {
+            self.emit(Event::Job { job });
+        }
+        self.emit(Event::Job { job: updated });
         if let Some(poll) = poll {
             let inner = Arc::clone(self);
             let id = id.to_owned();
@@ -685,44 +819,74 @@ impl Inner {
             .filter(|r| source.is_none_or(|s| r.source.same_principal(s)))
             .collect()
     }
-}
 
-/// Converts HTML to PDF with the configured renderer.
-fn render_html(
-    renderer: Option<&dyn HtmlRenderer>,
-    source: &str,
-    page: HtmlPage,
-) -> Result<Document, AgentError> {
-    let renderer = renderer.ok_or_else(html_unavailable)?;
-    let pdf = renderer
-        .render(source, page, HTML_RENDER_TIMEOUT)
-        .map_err(|err| {
-            if err.code == ErrorCode::RenderFailed {
-                err
-            } else {
-                AgentError::new(ErrorCode::RenderFailed, err.message)
-            }
-        })?;
-    if !pdf.starts_with(b"%PDF-") {
-        return Err(AgentError::new(
-            ErrorCode::RenderFailed,
-            "the HTML renderer did not return a PDF document",
-        ));
+    /// Page-1 thumbnail (PNG) of a job, visible like [`Self::job`]. Errors:
+    /// `job_not_found` (also for another source's job), `output_unavailable`
+    /// when none is kept.
+    pub(crate) fn job_thumbnail(
+        &self,
+        id: &str,
+        source: Option<&Source>,
+    ) -> Result<Arc<[u8]>, AgentError> {
+        let store = lock(&self.jobs);
+        let visible = store.entries.get(id).is_some_and(|entry| {
+            let record = entry.record.borrow();
+            source.is_none_or(|s| record.source.same_principal(s))
+        });
+        if !visible {
+            return Err(job_not_found(id));
+        }
+        store
+            .thumbnails
+            .get(id)
+            .cloned()
+            .ok_or_else(|| output_unavailable("the job has no thumbnail"))
     }
-    Ok(Document::Pdf(pdf))
+
+    /// What the job sent to its printer and the bytes, visible like
+    /// [`Self::job`]. Errors: `job_not_found` (also for another source's
+    /// job), `output_unavailable` when none is kept.
+    pub(crate) fn job_output(
+        &self,
+        id: &str,
+        source: Option<&Source>,
+    ) -> Result<(OutputInfo, Arc<[u8]>), AgentError> {
+        let store = lock(&self.jobs);
+        let Some(entry) = store.entries.get(id) else {
+            return Err(job_not_found(id));
+        };
+        let info = {
+            let record = entry.record.borrow();
+            if source.is_some_and(|s| !record.source.same_principal(s)) {
+                return Err(job_not_found(id));
+            }
+            record.output
+        };
+        let info = info.ok_or_else(|| output_unavailable("the job output is not kept"))?;
+        let bytes = store
+            .outputs
+            .get(id)
+            .cloned()
+            .ok_or_else(|| output_unavailable("the job output is not kept"))?;
+        Ok((info, bytes))
+    }
 }
 
-fn html_unavailable() -> AgentError {
-    AgentError::new(
-        ErrorCode::HtmlUnavailable,
-        "HTML rendering is not available on this computer",
-    )
+fn output_unavailable(message: &str) -> AgentError {
+    AgentError::new(ErrorCode::OutputUnavailable, message)
 }
 
-/// A payload ready for a transport: HTML is rendered to PDF.
+/// A payload ready for a transport: HTML is rendered to PDF, with the
+/// header and footer composed in and continuous pages cropped.
 enum Content {
     Bytes(Vec<u8>),
-    Document(Document, DocumentSettings, Halftone),
+    Document {
+        document: Document,
+        settings: DocumentSettings,
+        halftone: Halftone,
+        /// Page a thumbnail is drawn on.
+        target: TargetPage,
+    },
 }
 
 fn into_content(html: Option<&dyn HtmlRenderer>, payload: Payload) -> Result<Content, AgentError> {
@@ -732,14 +896,82 @@ fn into_content(html: Option<&dyn HtmlRenderer>, payload: Payload) -> Result<Con
             document,
             settings,
             halftone,
-        } => Content::Document(document, settings, halftone),
+            target,
+        } => Content::Document {
+            document,
+            settings,
+            halftone,
+            target,
+        },
         Payload::Html {
             html: source,
             page,
             settings,
             halftone,
-        } => Content::Document(render_html(html, &source, page)?, settings, halftone),
+            chrome,
+            continuous,
+            pad_mm,
+            target,
+        } => {
+            let pdf =
+                document::render_html(html, &source, page, chrome.as_ref(), continuous, pad_mm)?;
+            Content::Document {
+                document: Document::Pdf(pdf),
+                settings,
+                halftone,
+                target,
+            }
+        }
     })
+}
+
+/// Applies the printer's calibration to a document a PDF printer receives:
+/// PDFs get a content transform, images become a one-page PDF first. Only
+/// calibrations that move content change anything.
+fn calibrate_document(
+    document: Document,
+    calibration: &Calibration,
+) -> Result<Document, AgentError> {
+    if !calibration.moves_content() {
+        return Ok(document);
+    }
+    match document {
+        Document::Pdf(bytes) => Ok(Document::Pdf(pdf_post::calibrate_pdf(&bytes, calibration)?)),
+        Document::Image(bytes) => Ok(Document::Pdf(pdf_post::image_to_pdf(&bytes, calibration)?)),
+    }
+}
+
+/// The bytes sent and their kind, for keeping.
+fn sent_output(document: Document) -> SentOutput {
+    match document {
+        Document::Pdf(bytes) => SentOutput {
+            kind: OutputKind::Pdf,
+            bytes,
+        },
+        Document::Image(bytes) => SentOutput {
+            kind: OutputKind::Image,
+            bytes,
+        },
+    }
+}
+
+/// Page-1 thumbnail of `document`; a failure only loses the thumbnail.
+fn thumbnail_of(
+    document: &Document,
+    target: &TargetPage,
+    settings: &DocumentSettings,
+) -> Option<Vec<u8>> {
+    match preview::thumbnail_of_document(document, target, settings) {
+        Ok(png) => Some(png),
+        Err(err) => {
+            tracing::debug!(
+                code = ?err.code,
+                error = %err.message,
+                "no thumbnail for the job"
+            );
+            None
+        }
+    }
 }
 
 /// Reads the printer's status first: the spooler would accept a job for an
@@ -750,6 +982,7 @@ fn send_to_system(
     name: String,
     document_name: &str,
     payload: Payload,
+    calibration: &Calibration,
 ) -> Result<DeliveryOutcome, AgentError> {
     let listed = system.list()?;
     let printer = listed.iter().find(|p| p.name == name).ok_or_else(|| {
@@ -761,12 +994,35 @@ fn send_to_system(
     if let Some(err) = printers::readiness_error(&printer.status) {
         return Err(err);
     }
-    let (system_job_id, pages) = match into_content(html, payload)? {
-        Content::Bytes(bytes) => (system.send_raw(&name, document_name, &bytes)?, None),
+    let (system_job_id, pages, output, thumbnail) = match into_content(html, payload)? {
+        Content::Bytes(bytes) => {
+            let job_id = system.send_raw(&name, document_name, &bytes)?;
+            (
+                job_id,
+                None,
+                Some(SentOutput {
+                    kind: OutputKind::Commands,
+                    bytes,
+                }),
+                None,
+            )
+        }
         // Drivers handle grays themselves; the halftone does not apply.
-        Content::Document(document, settings, _) => {
+        Content::Document {
+            document,
+            settings,
+            target,
+            ..
+        } => {
+            let document = calibrate_document(document, calibration)?;
             let outcome = system.print_document(&name, document_name, &document, &settings)?;
-            (outcome.job_id, outcome.pages)
+            let thumbnail = thumbnail_of(&document, &target, &settings);
+            (
+                outcome.job_id,
+                outcome.pages,
+                Some(sent_output(document)),
+                thumbnail,
+            )
         }
     };
     let poll = system_job_id
@@ -775,6 +1031,8 @@ fn send_to_system(
         system_job_id,
         pages,
         poll,
+        output,
+        thumbnail,
     })
 }
 
@@ -790,24 +1048,86 @@ fn send_to_raw(
     match into_content(html, payload)? {
         Content::Bytes(bytes) => {
             net::send(host, port, &bytes)?;
-            Ok(DeliveryOutcome::untracked(None))
+            Ok(DeliveryOutcome::untracked(
+                None,
+                Some(SentOutput {
+                    kind: OutputKind::Commands,
+                    bytes,
+                }),
+                None,
+            ))
         }
-        Content::Document(document, settings, halftone) => {
-            let (bytes, pages) = raster::document_to_commands(
-                &document,
-                profile,
-                settings.orientation,
-                settings.scale,
-                settings.pages.as_deref(),
-                halftone,
-                settings.copies,
-            )?;
+        Content::Document {
+            document,
+            settings,
+            halftone,
+            ..
+        } => {
+            let (bytes, pages, first) =
+                document_to_commands(&document, profile, &settings, halftone)?;
             drop(document);
             job::check_size(bytes.len())?;
             net::send(host, port, &bytes)?;
-            Ok(DeliveryOutcome::untracked(Some(pages)))
+            let thumbnail = first.as_ref().and_then(|bitmap| {
+                preview::thumbnail_of_bitmap(bitmap)
+                    .map_err(|err| {
+                        tracing::debug!(
+                            code = ?err.code,
+                            error = %err.message,
+                            "no thumbnail for the job"
+                        );
+                    })
+                    .ok()
+            });
+            Ok(DeliveryOutcome::untracked(
+                Some(pages),
+                Some(SentOutput {
+                    kind: OutputKind::Commands,
+                    bytes,
+                }),
+                thumbnail,
+            ))
         }
     }
+}
+
+/// Encodes a document for a command-language printer: the 1-bit pages are
+/// placed on the profile's media with the calibration, and page 1 is also
+/// returned for the thumbnail.
+fn document_to_commands(
+    document: &Document,
+    profile: &PrinterProfile,
+    settings: &DocumentSettings,
+    halftone: Halftone,
+) -> Result<(Vec<u8>, u32, Option<Bitmap>), AgentError> {
+    let media = profile.media.as_ref().ok_or_else(|| {
+        AgentError::new(
+            ErrorCode::MediaRequired,
+            "set the loaded label or receipt size in the printer profile to print documents",
+        )
+    })?;
+    let mut job = encode::BitmapJob::new(
+        profile.language,
+        profile.dpi,
+        media,
+        &profile.calibration,
+        settings.copies,
+    )?;
+    let render = MediaRender {
+        orientation: settings.orientation,
+        scale: settings.scale,
+        pages: settings.pages.as_deref(),
+        halftone,
+        calibrate: true,
+    };
+    let mut first = None;
+    let pages = raster::media_bitmaps(document, profile, &render, &mut |bitmap| {
+        if first.is_none() {
+            first = Some(bitmap.clone());
+        }
+        job.page(&bitmap)
+    })?;
+    Ok((job.finish(), pages, first))
 }
 
 /// IPP: documents go to the printer as PDF, JPEG or PWG raster (the client
@@ -818,18 +1138,41 @@ fn send_to_ipp(
     target: IppTarget,
     document_name: &str,
     payload: Payload,
+    calibration: &Calibration,
 ) -> Result<DeliveryOutcome, AgentError> {
-    let (job_id, pages) = match into_content(html, payload)? {
-        Content::Bytes(bytes) => (ipp.print_raw(&target, document_name, &bytes)?, None),
+    let (job_id, pages, output, thumbnail) = match into_content(html, payload)? {
+        Content::Bytes(bytes) => {
+            let job_id = ipp.print_raw(&target, document_name, &bytes)?;
+            (
+                job_id,
+                None,
+                Some(SentOutput {
+                    kind: OutputKind::Commands,
+                    bytes,
+                }),
+                None,
+            )
+        }
         // The printer handles grays itself; the halftone does not apply.
-        Content::Document(document, settings, _) => {
-            ipp.print_document(&target, document_name, &document, &settings)?
+        Content::Document {
+            document,
+            settings,
+            target: page,
+            ..
+        } => {
+            let document = calibrate_document(document, calibration)?;
+            let (job_id, pages) =
+                ipp.print_document(&target, document_name, &document, &settings)?;
+            let thumbnail = thumbnail_of(&document, &page, &settings);
+            (job_id, pages, Some(sent_output(document)), thumbnail)
         }
     };
     Ok(DeliveryOutcome {
         system_job_id: Some(job_id),
         pages,
         poll: Some(Arc::new(move || ipp.job_state(&target, job_id))),
+        output,
+        thumbnail,
     })
 }
 
@@ -2033,5 +2376,432 @@ mod tests {
             t.agent.test_page("sys-missing").unwrap_err().code,
             ErrorCode::PrinterNotFound
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Kept output and thumbnails
+
+    fn kept_record(id: &str) -> JobRecord {
+        JobRecord {
+            id: id.to_owned(),
+            printer: "sys-1".to_owned(),
+            printer_name: "Printer A".to_owned(),
+            content_type: crate::job::ContentType::Raw,
+            document_name: "job".to_owned(),
+            copies: 1,
+            state: JobState::Printed,
+            error: None,
+            system_job_id: None,
+            pages: None,
+            tracking: false,
+            spooler: None,
+            thumbnail: false,
+            output: None,
+            source: Source::Local,
+            created_at: "2026-12-17T00:00:00.000Z".to_owned(),
+            updated_at: "2026-12-17T00:00:00.000Z".to_owned(),
+        }
+    }
+
+    /// A store holding `count` finished records `job_0`, `job_1`, …
+    fn store_with_records(count: usize) -> (JobStore, Vec<String>) {
+        let mut store = JobStore::default();
+        let mut ids = Vec::new();
+        for index in 0..count {
+            let id = format!("job_{index}");
+            let (sender, _watch) = watch::channel(kept_record(&id));
+            store.entries.insert(
+                id.clone(),
+                JobEntry {
+                    record: sender,
+                    payload: None,
+                },
+            );
+            store.order.push_back(id.clone());
+            ids.push(id);
+        }
+        (store, ids)
+    }
+
+    #[test]
+    fn only_the_latest_twenty_outputs_are_kept() {
+        let (mut store, ids) = store_with_records(MAX_OUTPUTS + 2);
+        for (index, id) in ids.iter().enumerate() {
+            let (info, thumbnail, dropped) = store.keep_output(
+                id,
+                Some(SentOutput {
+                    kind: OutputKind::Commands,
+                    bytes: vec![index as u8; 4],
+                }),
+                None,
+            );
+            assert!(info.is_some());
+            assert!(!thumbnail);
+            store.entries[id].record.send_modify(|r| r.output = info);
+            if index < MAX_OUTPUTS {
+                assert!(dropped.is_empty(), "{index}");
+            } else {
+                let dropped_id = &ids[index - MAX_OUTPUTS];
+                assert_eq!(dropped.len(), 1);
+                assert_eq!(&dropped[0].id, dropped_id);
+                assert_eq!(dropped[0].output, None);
+                assert_eq!(store.entries[dropped_id].record.borrow().output, None);
+            }
+        }
+        assert_eq!(store.outputs.len(), MAX_OUTPUTS);
+        assert!(!store.outputs.contains_key(&ids[0]));
+        assert!(!store.outputs.contains_key(&ids[1]));
+        assert!(store.outputs.contains_key(&ids[2]));
+        assert_eq!(store.entries[&ids[0]].record.borrow().output, None);
+        assert!(store.entries[&ids[2]].record.borrow().output.is_some());
+    }
+
+    #[test]
+    fn outputs_over_32_mib_are_not_kept() {
+        let (mut store, ids) = store_with_records(1);
+        let id = &ids[0];
+        let (info, thumbnail, dropped) = store.keep_output(
+            id,
+            Some(SentOutput {
+                kind: OutputKind::Pdf,
+                bytes: vec![0; MAX_OUTPUT_BYTES + 1],
+            }),
+            Some(vec![1, 2, 3]),
+        );
+        assert!(info.is_none());
+        assert!(thumbnail);
+        assert!(dropped.is_empty());
+        assert!(store.outputs.is_empty());
+        assert!(store.output_order.is_empty());
+        assert_eq!(store.thumbnails.get(id).map(|png| png.len()), Some(3));
+
+        // One byte less is kept.
+        let (info, _, _) = store.keep_output(
+            id,
+            Some(SentOutput {
+                kind: OutputKind::Pdf,
+                bytes: vec![0; MAX_OUTPUT_BYTES],
+            }),
+            None,
+        );
+        assert_eq!(
+            info,
+            Some(OutputInfo {
+                kind: OutputKind::Pdf,
+                size: MAX_OUTPUT_BYTES as u64
+            })
+        );
+    }
+
+    #[test]
+    fn dropped_records_drop_their_outputs_and_thumbnails() {
+        let (mut store, ids) = store_with_records(MAX_RECORDS + 1);
+        store.keep_output(
+            &ids[0],
+            Some(SentOutput {
+                kind: OutputKind::Commands,
+                bytes: vec![7; 8],
+            }),
+            Some(vec![1, 2, 3]),
+        );
+        store.evict_records();
+        assert_eq!(store.entries.len(), MAX_RECORDS);
+        assert!(!store.entries.contains_key(&ids[0]));
+        assert!(!store.outputs.contains_key(&ids[0]));
+        assert!(!store.thumbnails.contains_key(&ids[0]));
+        assert!(store.output_order.iter().all(|id| id != &ids[0]));
+    }
+
+    #[tokio::test]
+    async fn document_jobs_keep_their_output_and_thumbnail() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let record = t
+            .agent
+            .submit(document(pdf(), None), Source::Local)
+            .unwrap();
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
+        let Document::Pdf(bytes) = &t.fake.documents()[0].2 else {
+            panic!("expected a PDF");
+        };
+        let output = done.output.expect("the output is kept");
+        assert_eq!(output.kind, OutputKind::Pdf);
+        assert_eq!(output.size, bytes.len() as u64);
+        assert!(done.thumbnail);
+        let (info, kept) = t.agent.job_output(&record.id, None).unwrap();
+        assert_eq!(info, output);
+        assert_eq!(&*kept, bytes.as_slice());
+
+        let png = t.agent.job_thumbnail(&record.id, None).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let image = image::load_from_memory(&png).unwrap();
+        assert_eq!(image.width().max(image.height()), 320);
+        assert!(image.to_luma8().pixels().any(|pixel| pixel[0] < 128));
+
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["thumbnail"], true);
+        assert_eq!(json["output"]["kind"], "pdf");
+        assert_eq!(json["output"]["size"], bytes.len());
+    }
+
+    #[tokio::test]
+    async fn raw_jobs_keep_the_commands_sent_without_a_thumbnail() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let record = t.agent.submit(raw(b"PRINT 1\r\n"), Source::Local).unwrap();
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
+        assert_eq!(
+            done.output,
+            Some(OutputInfo {
+                kind: OutputKind::Commands,
+                size: 9
+            })
+        );
+        assert!(!done.thumbnail);
+        let (info, bytes) = t.agent.job_output(&record.id, None).unwrap();
+        assert_eq!(info.kind, OutputKind::Commands);
+        assert_eq!(&*bytes, b"PRINT 1\r\n");
+        assert_eq!(
+            t.agent.job_thumbnail(&record.id, None).unwrap_err().code,
+            ErrorCode::OutputUnavailable
+        );
+        let json = serde_json::to_value(&done).unwrap();
+        assert!(json.get("thumbnail").is_none(), "{json}");
+        assert_eq!(json["output"]["kind"], "commands");
+    }
+
+    #[tokio::test]
+    async fn raw_printers_keep_the_commands_a_document_was_rasterized_into() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiver = std::thread::spawn(move || {
+            loop {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut received = Vec::new();
+                socket.read_to_end(&mut received).unwrap();
+                if !received.is_empty() {
+                    return received;
+                }
+            }
+        });
+        let printer = raw_printer(
+            &t,
+            port,
+            PrinterProfile {
+                media: media(60.0, Some(40.0)),
+                ..PrinterProfile::default()
+            },
+        );
+        let record = t
+            .agent
+            .submit(document_to(&printer, None), Source::Local)
+            .unwrap();
+        let done = wait_state(&t, &record.id, JobState::Submitted).await;
+        let bytes = receiver.join().unwrap();
+        let output = done.output.expect("the output is kept");
+        assert_eq!(output.kind, OutputKind::Commands);
+        assert_eq!(output.size, bytes.len() as u64);
+        let (_, kept) = t.agent.job_output(&record.id, None).unwrap();
+        assert_eq!(&*kept, bytes.as_slice());
+        // The thumbnail is the first 1-bit page as sent.
+        assert!(done.thumbnail);
+        let png = t.agent.job_thumbnail(&record.id, None).unwrap();
+        let image = image::load_from_memory(&png).unwrap();
+        assert!(image.width().max(image.height()) <= 320);
+    }
+
+    #[tokio::test]
+    async fn output_and_thumbnail_are_visible_like_the_job() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let owner = device("phone");
+        let other = device("tablet");
+        let record = t
+            .agent
+            .submit(document(pdf(), None), owner.clone())
+            .unwrap();
+        wait_state(&t, &record.id, JobState::Printed).await;
+
+        assert!(t.agent.job_output(&record.id, Some(&owner)).is_ok());
+        assert!(t.agent.job_thumbnail(&record.id, Some(&owner)).is_ok());
+        for (result, expected) in [
+            (
+                t.agent
+                    .job_output(&record.id, Some(&other))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::JobNotFound,
+            ),
+            (
+                t.agent
+                    .job_thumbnail(&record.id, Some(&other))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::JobNotFound,
+            ),
+            (
+                t.agent.job_output("job_missing", None).unwrap_err().code,
+                ErrorCode::JobNotFound,
+            ),
+            (
+                t.agent.job_thumbnail("job_missing", None).unwrap_err().code,
+                ErrorCode::JobNotFound,
+            ),
+        ] {
+            assert_eq!(result, expected);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Post-processing in the delivery pipeline
+
+    /// Answers every HTML render with a PDF of the requested page size: two
+    /// pages when the HTML says "two pages", else one, each with a black
+    /// square at 5..15 mm of its top-left corner.
+    #[derive(Default)]
+    struct SizedHtml {
+        calls: std::sync::Mutex<Vec<crate::testing::HtmlCall>>,
+    }
+
+    impl SizedHtml {
+        fn calls(&self) -> Vec<crate::testing::HtmlCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl HtmlRenderer for SizedHtml {
+        fn render(
+            &self,
+            html: &str,
+            page: HtmlPage,
+            timeout: Duration,
+        ) -> Result<Vec<u8>, AgentError> {
+            self.calls.lock().unwrap().push(crate::testing::HtmlCall {
+                html: html.to_owned(),
+                page,
+                timeout,
+            });
+            let pages = if html.contains("two pages") { 2 } else { 1 };
+            let contents: Vec<String> = (0..pages)
+                .map(|_| {
+                    crate::pdf_post::testing::rect(5.0, 5.0, 10.0, 10.0, f64::from(page.height_mm))
+                })
+                .collect();
+            let contents: Vec<&str> = contents.iter().map(String::as_str).collect();
+            Ok(crate::pdf_post::testing::pages_pdf(
+                f64::from(page.width_mm),
+                f64::from(page.height_mm),
+                &contents,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn html_headers_and_footers_are_composed_around_the_body() {
+        let renderer = Arc::new(SizedHtml::default());
+        let t = TestAgent::start_with_html(
+            FakeSystem::new(&[(A, PrinterState::Ready)]),
+            renderer.clone(),
+        )
+        .await;
+        let request = document(
+            JobContent::Html {
+                html: "<p>two pages</p>".to_owned(),
+            },
+            Some(PrintOptions {
+                paper: Some("a4".to_owned()),
+                header: Some("<b>Header {{page}}</b>".to_owned()),
+                footer: Some("<i>Page {{page}} of {{pages}}</i>".to_owned()),
+                margins_mm: Some(crate::model::Margins {
+                    top: 15.0,
+                    right: 20.0,
+                    bottom: 15.0,
+                    left: 20.0,
+                }),
+                ..Default::default()
+            }),
+        );
+        let record = t.agent.submit(request, Source::Local).unwrap();
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
+        assert!(done.output.is_some());
+        assert!(done.thumbnail);
+
+        let calls = renderer.calls();
+        assert_eq!(calls.len(), 2, "body and overlay");
+        // The body is laid out on the page minus the margins.
+        assert_eq!(calls[0].html, "<p>two pages</p>");
+        assert_eq!(calls[0].page.width_mm, 170.0);
+        assert_eq!(calls[0].page.height_mm, 267.0);
+        // The overlay is laid out on the full page.
+        assert_eq!(calls[1].page.width_mm, 210.0);
+        assert_eq!(calls[1].page.height_mm, 297.0);
+        assert!(
+            calls[1].html.contains("Header {{page}}"),
+            "{}",
+            calls[1].html
+        );
+        assert!(
+            calls[1].html.contains("Page {{page}} of {{pages}}"),
+            "{}",
+            calls[1].html
+        );
+        assert!(calls[1].html.contains("pages=2"), "{}", calls[1].html);
+
+        let Document::Pdf(bytes) = &t.fake.documents()[0].2 else {
+            panic!("expected a PDF");
+        };
+        let document = lopdf::Document::load_mem(bytes).unwrap();
+        assert_eq!(document.get_pages().len(), 2);
+        let page_id = *document.get_pages().values().next().unwrap();
+        let content = String::from_utf8_lossy(&document.get_page_content(page_id)).into_owned();
+        assert!(content.contains("/Body Do"), "{content}");
+        assert!(content.contains("/Overlay Do"), "{content}");
+        // The body's square (5..15 mm of the body page) moved into the
+        // margins: 25..35 x 20..30 mm of the full page.
+        let raster = crate::pdf_post::testing::rasterize_page(bytes, 1, 254);
+        assert!(crate::pdf_post::testing::dark(&raster, 30.0, 25.0, 254));
+        assert!(!crate::pdf_post::testing::dark(&raster, 10.0, 25.0, 254));
+        // The overlay's own square is drawn at 5..15 x 5..15 mm.
+        assert!(crate::pdf_post::testing::dark(&raster, 10.0, 10.0, 254));
+        assert!(!crate::pdf_post::testing::dark(&raster, 30.0, 40.0, 254));
+    }
+
+    #[tokio::test]
+    async fn system_printers_get_calibrated_pdfs() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let id = ids::system_printer_id(A);
+        t.agent
+            .update_printer(
+                &id,
+                PrinterUpdate {
+                    profile: Some(PrinterProfile {
+                        calibration: Calibration {
+                            offset_x_mm: 10.0,
+                            offset_y_mm: 5.0,
+                            ..Calibration::default()
+                        },
+                        ..PrinterProfile::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let content = JobContent::Pdf {
+            data: STANDARD.encode(crate::pdf_post::testing::page_pdf(
+                210.0,
+                297.0,
+                &crate::pdf_post::testing::rect(10.0, 10.0, 10.0, 10.0, 297.0),
+            )),
+        };
+        let record = t
+            .agent
+            .submit(document(content, None), Source::Local)
+            .unwrap();
+        wait_state(&t, &record.id, JobState::Printed).await;
+        let Document::Pdf(bytes) = &t.fake.documents()[0].2 else {
+            panic!("expected a PDF");
+        };
+        let raster = crate::pdf_post::testing::rasterize_page(bytes, 1, 254);
+        // The square moved right 10 mm and down 5 mm: 20..30 x 15..25 mm.
+        assert!(crate::pdf_post::testing::dark(&raster, 25.0, 20.0, 254));
+        assert!(!crate::pdf_post::testing::dark(&raster, 15.0, 15.0, 254));
     }
 }

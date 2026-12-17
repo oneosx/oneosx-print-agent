@@ -5,7 +5,9 @@
 //! ```text
 //! SIZE <w> mm,<h> mm
 //! GAP <g> mm,0 mm
-//! DIRECTION 1
+//! SPEED <s>                                               (calibration speed)
+//! DENSITY <d>                                             (calibration darkness)
+//! DIRECTION 1                                             (DIRECTION 0 upside down)
 //! REFERENCE 0,0
 //! CLS
 //! TEXT x,y,"TSS24.BF2",0,<2m>,<2m>,"<title row>"          (per wrapped row)
@@ -17,7 +19,15 @@
 //!
 //! Pages are the same frame around one `BITMAP 0,0,<width bytes>,<height>,0,`
 //! command followed by the raw rows, where a `0` bit prints. Continuous
-//! media use `GAP 0,0` and the page height.
+//! media use `GAP 0,0` and the page height. Pages are always `DIRECTION 1`:
+//! the bitmap itself is already turned for upside-down printing.
+//!
+//! Calibration: offsets are added to every label coordinate (see
+//! [`super::encode_label`]); `rotate180` prints with `DIRECTION 0`, which
+//! turns the whole label frame, so coordinates and offsets stay relative to
+//! the content as it is read. `DENSITY` takes the darkness 0..=15 as is and
+//! `SPEED` the speed in inches per second; printers clamp it to their model
+//! range. Both are printer settings that stay in effect after the job.
 //!
 //! Millimetre values are written as integers when whole and with one
 //! decimal otherwise. Every coordinate is computed from millimetres and the
@@ -26,10 +36,10 @@
 use std::io::Write as _;
 use std::ops::Range;
 
-use super::TextEncoding;
 use super::label::{Dialect, Geometry, Tenths};
+use super::{PrintSettings, TextEncoding};
 use crate::error::AgentError;
-use crate::model::{LabelTemplate, Media};
+use crate::model::{Calibration, LabelTemplate, Media};
 use crate::raster::Bitmap;
 
 /// Built-in simplified Chinese font, GBK encoded.
@@ -40,9 +50,23 @@ pub(super) fn render(
     label: &LabelTemplate,
     copies: u16,
     dpi: u16,
+    calibration: &Calibration,
     text: TextEncoding<'_>,
 ) -> Result<Vec<u8>, AgentError> {
-    super::label::render(label, copies, dpi, text, &mut Tspl { text })
+    super::label::render(label, copies, dpi, calibration, text, &mut Tspl { text })
+}
+
+/// Writes the settings, orientation and reference point, then clears the
+/// image buffer.
+fn setup(out: &mut Vec<u8>, settings: PrintSettings, rotate180: bool) {
+    if let Some(speed) = settings.speed {
+        let _ = write!(out, "SPEED {speed}\r\n");
+    }
+    if let Some(darkness) = settings.darkness {
+        let _ = write!(out, "DENSITY {darkness}\r\n");
+    }
+    let direction = if rotate180 { 0 } else { 1 };
+    let _ = write!(out, "DIRECTION {direction}\r\nREFERENCE 0,0\r\nCLS\r\n");
 }
 
 struct Tspl<'a> {
@@ -64,10 +88,8 @@ impl Dialect for Tspl<'_> {
         let Geometry {
             width, height, gap, ..
         } = geometry;
-        let _ = write!(
-            out,
-            "SIZE {width} mm,{height} mm\r\nGAP {gap} mm,0 mm\r\nDIRECTION 1\r\nREFERENCE 0,0\r\nCLS\r\n"
-        );
+        let _ = write!(out, "SIZE {width} mm,{height} mm\r\nGAP {gap} mm,0 mm\r\n");
+        setup(out, PrintSettings::of(geometry), geometry.rotate180);
         Ok(())
     }
 
@@ -126,6 +148,7 @@ pub(super) fn bitmap_page(
     bitmap: &Bitmap,
     media: &Media,
     dpi: u16,
+    settings: PrintSettings,
     copies: u16,
 ) -> Range<usize> {
     let width = Tenths::round(f64::from(media.width_mm));
@@ -142,11 +165,8 @@ pub(super) fn bitmap_page(
             Tenths::ceil(f64::from(bitmap.height) * 25.4 / f64::from(dpi))
         ),
     };
-    let _ = write!(
-        out,
-        "DIRECTION 1\r\nREFERENCE 0,0\r\nCLS\r\nBITMAP 0,0,{},{},0,",
-        bitmap.stride, bitmap.height
-    );
+    setup(out, settings, false);
+    let _ = write!(out, "BITMAP 0,0,{},{},0,", bitmap.stride, bitmap.height);
     // TSPL bitmaps print `0` bits.
     out.extend(bitmap.bits.iter().map(|byte| !byte));
     out.extend_from_slice(b"\r\nPRINT 1,");
@@ -177,11 +197,11 @@ fn push_literal(out: &mut String, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::encode_label;
+    use super::super::{PrintSettings, encode_label};
     use super::bitmap_page;
     use crate::error::ErrorCode;
     use crate::model::{
-        Barcode, BarcodeKind, CommandLanguage, LabelTemplate, Media, PrinterProfile,
+        Barcode, BarcodeKind, Calibration, CommandLanguage, LabelTemplate, Media, PrinterProfile,
     };
     use crate::raster::Bitmap;
 
@@ -615,7 +635,7 @@ mod tests {
         };
         let page = bitmap(10, &[&[0x80, 0x40], &[0x00, 0xC0]]);
         let mut out = Vec::new();
-        bitmap_page(&mut out, &page, &media, 203, 3);
+        bitmap_page(&mut out, &page, &media, 203, PrintSettings::default(), 3);
         let mut expected = b"SIZE 76.2 mm,50 mm\r\nGAP 2 mm,0 mm\r\nDIRECTION 1\r\nREFERENCE 0,0\r\nCLS\r\nBITMAP 0,0,2,2,0,".to_vec();
         expected.extend_from_slice(&[0x7F, 0xBF, 0xFF, 0x3F]);
         expected.extend_from_slice(b"\r\nPRINT 1,3\r\n");
@@ -637,7 +657,7 @@ mod tests {
             bits: vec![0xFF; 400],
         };
         let mut out = Vec::new();
-        bitmap_page(&mut out, &page, &media, 203, 1);
+        bitmap_page(&mut out, &page, &media, 203, PrintSettings::default(), 1);
         let header = b"SIZE 80 mm,50.1 mm\r\nGAP 0,0\r\nDIRECTION 1\r\nREFERENCE 0,0\r\nCLS\r\nBITMAP 0,0,1,400,0,";
         assert!(out.starts_with(header));
         assert!(
@@ -646,6 +666,75 @@ mod tests {
                 .all(|&b| b == 0)
         );
         assert_eq!(&out[header.len() + 400..], b"\r\nPRINT 1,1\r\n");
+    }
+
+    #[test]
+    fn calibration_moves_turns_and_sets_the_printer() {
+        let mut template = label(60.0, 40.0);
+        template.title = Some("Hello".to_owned());
+        template.lines = lines(&["World"]);
+        let calibrated = PrinterProfile {
+            calibration: Calibration {
+                // 2 mm = 16 dots, -1.5 mm = -12 dots at 203 dpi.
+                offset_x_mm: 2.0,
+                offset_y_mm: -1.5,
+                // Scale never applies to native labels.
+                scale_x_percent: 105.0,
+                scale_y_percent: 95.0,
+                rotate180: true,
+                darkness: Some(12),
+                speed: Some(4),
+            },
+            ..profile(203)
+        };
+        let expected = "SIZE 60 mm,40 mm\r\nGAP 3 mm,0 mm\r\n\
+             SPEED 4\r\nDENSITY 12\r\nDIRECTION 0\r\nREFERENCE 0,0\r\nCLS\r\n\
+             TEXT 40,12,\"TSS24.BF2\",0,2,2,\"Hello\"\r\n\
+             TEXT 40,76,\"TSS24.BF2\",0,1,1,\"World\"\r\n\
+             PRINT 1,1\r\n";
+        let bytes = encode_label(&template, 1, &calibrated).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+
+        // Negative offsets stop at the label edge; elements keep their
+        // spacing.
+        let past_edge = PrinterProfile {
+            calibration: Calibration {
+                offset_x_mm: -20.0,
+                offset_y_mm: -4.0,
+                ..Calibration::default()
+            },
+            ..profile(203)
+        };
+        let text = String::from_utf8(encode_label(&template, 1, &past_edge).unwrap()).unwrap();
+        assert!(text.starts_with(HEADER_60X40), "{text}");
+        assert!(
+            text.contains("TEXT 0,0,\"TSS24.BF2\",0,2,2,\"Hello\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("TEXT 0,56,\"TSS24.BF2\",0,1,1,\"World\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn bitmap_page_carries_darkness_and_speed() {
+        let media = Media {
+            width_mm: 40.0,
+            height_mm: Some(30.0),
+            gap_mm: 2.0,
+        };
+        let page = bitmap(8, &[&[0xFF]]);
+        let mut out = Vec::new();
+        let settings = PrintSettings {
+            darkness: Some(0),
+            speed: Some(14),
+        };
+        bitmap_page(&mut out, &page, &media, 203, settings, 1);
+        assert_eq!(
+            out,
+            b"SIZE 40 mm,30 mm\r\nGAP 2 mm,0 mm\r\nSPEED 14\r\nDENSITY 0\r\nDIRECTION 1\r\nREFERENCE 0,0\r\nCLS\r\nBITMAP 0,0,1,1,0,\x00\r\nPRINT 1,1\r\n"
+        );
     }
 
     #[test]

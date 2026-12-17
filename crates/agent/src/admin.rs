@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::bluetooth::BluetoothStatus;
 use crate::discovery::DiscoveredPrinter;
 use crate::error::{AgentError, ErrorCode};
-use crate::job::{JobContent, JobRecord, JobRequest, Source};
+use crate::job::{JobContent, JobRecord, JobRequest, OutputKind, Source};
 use crate::model::{Barcode, BarcodeKind, Capabilities, CommandLanguage, LabelTemplate};
 use crate::printers::{NewNetworkPrinter, Printer, PrinterUpdate};
 use crate::{Agent, ServiceStatus, UpdateStatus};
@@ -58,6 +58,97 @@ pub async fn add_network_printer(agent: &Agent, printer: NewNetworkPrinter) -> R
 pub async fn update_printer(agent: &Agent, id: String, update: PrinterUpdate) -> Result<Printer> {
     let agent = agent.clone();
     blocking(move || agent.update_printer(&id, update)).await
+}
+
+/// Prints the calibration page ([`Agent::print_calibration_page`]). Reading
+/// the default paper can call the OS spooler, so it runs on the blocking
+/// pool.
+pub async fn print_calibration_page(agent: &Agent, id: String) -> Result<JobRecord> {
+    let agent = agent.clone();
+    blocking(move || agent.print_calibration_page(&id)).await
+}
+
+/// Bytes of a command output shown as text by [`job_output_view`].
+const OUTPUT_TEXT_BYTES: usize = 64 * 1024;
+
+/// Mirrored by `JobOutput` in `ui/src/api.ts`: what `job_output` returns.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobOutputView {
+    pub kind: OutputKind,
+    pub size: u64,
+    /// `commands` only: the first 64 KiB as text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `text` stops before the end of the output.
+    pub truncated: bool,
+}
+
+/// What a job sent to its printer, with the start of command-language
+/// output as readable text: valid UTF-8 runs are kept, other bytes and
+/// control characters (except `\n`, `\r`, `\t`) are written as `\xNN`.
+///
+/// Errors: `job_not_found`, `output_unavailable` when none is kept.
+pub fn job_output_view(agent: &Agent, id: &str) -> Result<JobOutputView> {
+    let (info, bytes) = agent.job_output(id, None)?;
+    let (text, truncated) = match info.kind {
+        OutputKind::Commands => {
+            let shown = &bytes[..bytes.len().min(OUTPUT_TEXT_BYTES)];
+            (Some(command_text(shown)), bytes.len() > OUTPUT_TEXT_BYTES)
+        }
+        OutputKind::Pdf | OutputKind::Image => (None, false),
+    };
+    Ok(JobOutputView {
+        kind: info.kind,
+        size: info.size,
+        text,
+        truncated,
+    })
+}
+
+/// `bytes` as text: valid UTF-8 runs are kept, other bytes and control
+/// characters (except `\n`, `\r`, `\t`) are written as `\xNN`.
+fn command_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                push_readable(&mut out, valid);
+                break;
+            }
+            Err(err) => {
+                let (valid, after) = rest.split_at(err.valid_up_to());
+                if let Ok(valid) = std::str::from_utf8(valid) {
+                    push_readable(&mut out, valid);
+                }
+                let invalid = err.error_len().unwrap_or(after.len());
+                for &byte in &after[..invalid] {
+                    push_escape(&mut out, byte);
+                }
+                rest = &after[invalid..];
+            }
+        }
+    }
+    out
+}
+
+fn push_readable(out: &mut String, valid: &str) {
+    for ch in valid.chars() {
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            let mut buffer = [0u8; 4];
+            for &byte in ch.encode_utf8(&mut buffer).as_bytes() {
+                push_escape(out, byte);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+fn push_escape(out: &mut String, byte: u8) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "\\x{byte:02X}");
 }
 
 /// Default and bounds of the `seconds` argument of [`discover_printers`].
@@ -153,4 +244,110 @@ pub fn test_print(agent: &Agent, id: &str, title: &str) -> Result<JobRecord> {
         },
         Source::Local,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    use super::*;
+    use crate::job::JobState;
+    use crate::model::PrinterState;
+    use crate::testing::{FakeSystem, TestAgent, eventually};
+
+    #[test]
+    fn command_text_keeps_utf8_and_escapes_other_bytes() {
+        let mut bytes = b"TEXT hello\r\n\t".to_vec();
+        bytes.extend_from_slice("中文".as_bytes());
+        // NUL, ESC, DEL, an invalid byte and a truncated UTF-8 sequence.
+        bytes.extend_from_slice(&[0x00, 0x1b, 0x7f, 0xff, 0xc3]);
+        let text = command_text(&bytes);
+        assert!(text.starts_with("TEXT hello\r\n\t中文"), "{text}");
+        assert!(text.ends_with("\\x00\\x1B\\x7F\\xFF\\xC3"), "{text}");
+        // Other printable Unicode stays as it is.
+        assert_eq!(command_text("é→".as_bytes()), "é→");
+    }
+
+    #[tokio::test]
+    async fn output_view_shows_command_text_and_truncation() {
+        let t = TestAgent::start(FakeSystem::new(&[("A", PrinterState::Ready)])).await;
+        let submit = |data: Vec<u8>| {
+            let request = JobRequest {
+                printer: None,
+                content: JobContent::Raw {
+                    data: STANDARD.encode(&data),
+                },
+                copies: None,
+                idempotency_key: None,
+                document_name: None,
+                options: None,
+            };
+            t.agent.submit(request, Source::Local).unwrap()
+        };
+
+        // 100 KiB of commands: the first 64 KiB are shown as text.
+        let record = submit(vec![b'A'; 100 * 1024]);
+        eventually("the long job to print", || {
+            t.agent
+                .jobs()
+                .iter()
+                .any(|r| r.id == record.id && r.state == JobState::Printed)
+        })
+        .await;
+        let view = job_output_view(&t.agent, &record.id).unwrap();
+        assert_eq!(view.kind, OutputKind::Commands);
+        assert_eq!(view.size, 100 * 1024);
+        assert!(view.truncated);
+        let text = view.text.as_deref().unwrap();
+        assert_eq!(text.len(), 64 * 1024);
+        assert!(text.bytes().all(|byte| byte == b'A'));
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "commands",
+                "size": 100 * 1024,
+                "text": text,
+                "truncated": true,
+            })
+        );
+
+        // A short command output is shown whole.
+        let record = submit(b"\x1b@hi\r\n".to_vec());
+        eventually("the short job to print", || {
+            t.agent
+                .jobs()
+                .iter()
+                .any(|r| r.id == record.id && r.state == JobState::Printed)
+        })
+        .await;
+        let view = job_output_view(&t.agent, &record.id).unwrap();
+        assert!(!view.truncated);
+        assert_eq!(view.text.as_deref(), Some("\\x1B@hi\r\n"));
+
+        // A PDF has no text preview.
+        let record = t
+            .agent
+            .test_page(&crate::ids::system_printer_id("A"))
+            .unwrap();
+        eventually("the PDF job to print", || {
+            t.agent
+                .jobs()
+                .iter()
+                .any(|r| r.id == record.id && r.state == JobState::Printed)
+        })
+        .await;
+        let view = job_output_view(&t.agent, &record.id).unwrap();
+        assert_eq!(view.kind, OutputKind::Pdf);
+        assert_eq!(view.text, None);
+        assert!(!view.truncated);
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("text").is_none(), "{json}");
+
+        assert_eq!(
+            job_output_view(&t.agent, "job_missing").unwrap_err().code,
+            ErrorCode::JobNotFound
+        );
+    }
 }

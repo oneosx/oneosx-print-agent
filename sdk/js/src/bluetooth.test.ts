@@ -254,7 +254,7 @@ describe("connectBluetooth", () => {
     const agent = await connectBluetooth({ token: "tok", bluetooth });
     expect(bluetooth.filters).toEqual([{ filters: [{ services: [BLUETOOTH_SERVICE_UUID] }] }]);
     expect(agent.version).toBe("0.3.0");
-    expect(agent.baseUrl).toBe("bluetooth:dev-1");
+    expect(agent.endpoint).toBe("bluetooth:dev-1");
     expect(agent.device).toBe(fake.device);
   });
 
@@ -331,6 +331,35 @@ describe("connectBluetooth", () => {
     await expect(pending).rejects.toMatchObject({ code: "network_error" });
 
     fake.handler = handler;
+    await expect(agent.printers()).resolves.toEqual([PRINTER]);
+    expect(fake.connects).toBe(2);
+  });
+
+  it("refuses HTTP-only methods without sending anything", async () => {
+    const fake = new FakeAgent(standardHandler(new Map()));
+    const agent = await connectBluetooth({ token: "tok", bluetooth: chooser(fake) });
+    const template = { version: 1 as const, page: { widthMm: 60, heightMm: 40 }, elements: [] };
+    for (const call of [
+      () => agent.preview({ content: { type: "template", template } }),
+      () => agent.jobThumbnail("job-1"),
+      () => agent.jobOutput("job-1"),
+      () => agent.design({ template }),
+    ]) {
+      const error = await call().catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(PrintAgentError);
+      expect(error).toMatchObject({ code: "not_found" });
+    }
+    expect(fake.requests).toEqual([]);
+  });
+
+  it("reconnect() re-establishes a dropped link to the same device", async () => {
+    const fake = new FakeAgent(standardHandler(new Map()));
+    const agent = await connectBluetooth({ token: "tok", bluetooth: chooser(fake) });
+    fake.drop();
+    await agent.reconnect();
+    expect(fake.connects).toBe(2);
+    expect(agent.endpoint).toBe("bluetooth:dev-1");
+    expect(agent.version).toBe("0.3.0");
     await expect(agent.printers()).resolves.toEqual([PRINTER]);
     expect(fake.connects).toBe(2);
   });

@@ -5,6 +5,7 @@ use serde::Serialize;
 use crate::access::{ApprovedOrigin, Device, OriginRequest};
 use crate::agent::{ServiceStatus, Settings};
 use crate::bluetooth::BluetoothStatus;
+use crate::design::DesignRequest;
 use crate::job::JobRecord;
 use crate::printers::Printer;
 use crate::update::UpdateStatus;
@@ -48,6 +49,16 @@ pub enum Event {
     /// An update check found a different answer than the last one.
     Update {
         update: UpdateStatus,
+    },
+    /// A web page asks the user to design a template; the shell should
+    /// show the designer.
+    DesignRequested {
+        request: DesignRequest,
+    },
+    /// The design request ended (saved, canceled, timed out or the page
+    /// went away).
+    DesignEnded {
+        id: String,
     },
 }
 

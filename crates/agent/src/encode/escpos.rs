@@ -17,11 +17,22 @@
 //!
 //! Pages: `ESC @`, then each page as `GS v 0` raster bands of at most 256
 //! rows (`1` = black), `ESC d 3` and `GS V 66 0`; copies repeat the pages.
+//! `GS V 66` feeds the last printed row past the cutter before cutting, so
+//! nothing printed stays behind the cutter.
+//!
+//! Calibration: offsets are added to every element (see
+//! [`super::encode_label`]); the left margin carries the horizontal offset
+//! and the feed the vertical one. Upside-down labels switch on `ESC { 1`
+//! (cleared by the `ESC @` of the next job), which turns each line in
+//! place, and send the elements bottom first, each at the mirrored height,
+//! so the label reads correctly when turned. Barcodes and QR codes turn as
+//! far as the printer applies upside-down mode to them. ESC/POS has no
+//! portable darkness or speed command: both are ignored.
 
 use super::TextEncoding;
 use super::label::{Dialect, GLYPH_DOTS, Geometry};
 use crate::error::AgentError;
-use crate::model::LabelTemplate;
+use crate::model::{Calibration, LabelTemplate};
 use crate::raster::Bitmap;
 
 const ESC: u8 = 0x1B;
@@ -41,6 +52,7 @@ pub(super) fn render(
     label: &LabelTemplate,
     copies: u16,
     dpi: u16,
+    calibration: &Calibration,
     text: TextEncoding<'_>,
 ) -> Result<Vec<u8>, AgentError> {
     let mut dialect = EscPos {
@@ -49,8 +61,9 @@ pub(super) fn render(
         left: None,
         line_spacing: None,
         size: None,
+        upside_down: calibration.rotate180.then(Vec::new),
     };
-    super::label::render(label, copies, dpi, text, &mut dialect)
+    super::label::render(label, copies, dpi, calibration, text, &mut dialect)
 }
 
 struct EscPos<'a> {
@@ -60,9 +73,114 @@ struct EscPos<'a> {
     left: Option<u32>,
     line_spacing: Option<u32>,
     size: Option<u8>,
+    /// Elements of an upside-down label, written in reverse by `end`.
+    upside_down: Option<Vec<Element>>,
+}
+
+/// One label element with its encoded data, top-left at (`x`, `y`).
+struct Element {
+    x: u32,
+    y: u32,
+    kind: Kind,
+}
+
+enum Kind {
+    Text {
+        multiplier: u32,
+        data: Vec<u8>,
+    },
+    Code128 {
+        bar_height: u32,
+        narrow: u32,
+        data: Vec<u8>,
+    },
+    Qr {
+        cell: u32,
+        side: u32,
+        data: Vec<u8>,
+    },
+}
+
+impl Element {
+    fn bottom(&self) -> u32 {
+        self.y
+            + match &self.kind {
+                Kind::Text { multiplier, .. } => GLYPH_DOTS * multiplier,
+                Kind::Code128 { bar_height, .. } => bar_height + HRI_DOTS,
+                Kind::Qr { side, .. } => *side,
+            }
+    }
 }
 
 impl EscPos<'_> {
+    /// Writes `element` now, or keeps it for `end` on upside-down labels.
+    fn place(&mut self, out: &mut Vec<u8>, element: Element) {
+        match &mut self.upside_down {
+            Some(elements) => elements.push(element),
+            None => self.write(out, &element),
+        }
+    }
+
+    fn write(&mut self, out: &mut Vec<u8>, element: &Element) {
+        let Element { x, y, kind } = element;
+        self.move_to(out, *x, *y);
+        match kind {
+            Kind::Text { multiplier, data } => {
+                // Width and height magnification share the multiplier (1..=8).
+                let factor = ((*multiplier).clamp(1, 8) - 1) as u8;
+                let size = factor << 4 | factor;
+                if self.size != Some(size) {
+                    out.extend_from_slice(&[GS, b'!', size]);
+                    self.size = Some(size);
+                }
+                let height = GLYPH_DOTS * multiplier;
+                if self.line_spacing != Some(height) {
+                    out.extend_from_slice(&[ESC, b'3', height.min(255) as u8]);
+                    self.line_spacing = Some(height);
+                }
+                out.extend_from_slice(data);
+                out.push(LF);
+            }
+            Kind::Code128 {
+                bar_height,
+                narrow,
+                data,
+            } => {
+                // Bounded by `Dialect` limits and the 64 character value limit.
+                out.extend_from_slice(&[
+                    GS,
+                    b'h',
+                    *bar_height as u8,
+                    GS,
+                    b'w',
+                    *narrow as u8,
+                    GS,
+                    b'H',
+                    2,
+                    GS,
+                    b'f',
+                    0,
+                    GS,
+                    b'k',
+                    73,
+                    data.len() as u8,
+                ]);
+                out.extend_from_slice(data);
+            }
+            Kind::Qr { cell, data, .. } => {
+                // At most 500 characters of at most 4 bytes: fits the u16 length.
+                let stored = u16_le((data.len() + 3) as u32);
+                out.extend_from_slice(&[GS, b'(', b'k', 4, 0, 49, 65, 50, 0]);
+                out.extend_from_slice(&[GS, b'(', b'k', 3, 0, 49, 67, *cell as u8]);
+                out.extend_from_slice(&[GS, b'(', b'k', 3, 0, 49, 69, 49]);
+                out.extend_from_slice(&[GS, b'(', b'k', stored[0], stored[1], 49, 80, 48]);
+                out.extend_from_slice(data);
+                out.extend_from_slice(&[GS, b'(', b'k', 3, 0, 49, 81, 48]);
+            }
+        }
+        self.position = element.bottom();
+    }
+
     /// Feeds the paper to dot row `y` and moves the left margin to `x`.
     fn move_to(&mut self, out: &mut Vec<u8>, x: u32, y: u32) {
         while self.position < y {
@@ -89,6 +207,9 @@ impl Dialect for EscPos<'_> {
         if self.text.is_gbk() {
             out.extend_from_slice(&[FS, b'&']);
         }
+        if self.upside_down.is_some() {
+            out.extend_from_slice(&[ESC, b'{', 1]);
+        }
         Ok(())
     }
 
@@ -100,22 +221,9 @@ impl Dialect for EscPos<'_> {
         multiplier: u32,
         row: &str,
     ) -> Result<(), AgentError> {
-        self.move_to(out, x, y);
-        // Width and height magnification share the multiplier (1..=8).
-        let factor = (multiplier.clamp(1, 8) - 1) as u8;
-        let size = factor << 4 | factor;
-        if self.size != Some(size) {
-            out.extend_from_slice(&[GS, b'!', size]);
-            self.size = Some(size);
-        }
-        let height = GLYPH_DOTS * multiplier;
-        if self.line_spacing != Some(height) {
-            out.extend_from_slice(&[ESC, b'3', height.min(255) as u8]);
-            self.line_spacing = Some(height);
-        }
-        out.extend_from_slice(&self.text.encode(row)?);
-        out.push(LF);
-        self.position = y + height;
+        let data = self.text.encode(row)?;
+        let kind = Kind::Text { multiplier, data };
+        self.place(out, Element { x, y, kind });
         Ok(())
     }
 
@@ -128,7 +236,6 @@ impl Dialect for EscPos<'_> {
         narrow: u32,
         value: &str,
     ) -> Result<(), AgentError> {
-        self.move_to(out, x, y);
         let mut data = Vec::with_capacity(value.len() + 4);
         data.extend_from_slice(b"{B");
         for byte in value.bytes() {
@@ -137,27 +244,12 @@ impl Dialect for EscPos<'_> {
             }
             data.push(byte);
         }
-        // Bounded by `Dialect` limits and the 64 character value limit.
-        out.extend_from_slice(&[
-            GS,
-            b'h',
-            bar_height as u8,
-            GS,
-            b'w',
-            narrow as u8,
-            GS,
-            b'H',
-            2,
-            GS,
-            b'f',
-            0,
-            GS,
-            b'k',
-            73,
-            data.len() as u8,
-        ]);
-        out.extend_from_slice(&data);
-        self.position = y + bar_height + HRI_DOTS;
+        let kind = Kind::Code128 {
+            bar_height,
+            narrow,
+            data,
+        };
+        self.place(out, Element { x, y, kind });
         Ok(())
     }
 
@@ -170,23 +262,25 @@ impl Dialect for EscPos<'_> {
         side: u32,
         value: &str,
     ) -> Result<(), AgentError> {
-        self.move_to(out, x, y);
         let data = self.text.encode(value)?;
-        // At most 500 characters of at most 4 bytes: fits the u16 length.
-        let stored = u16_le((data.len() + 3) as u32);
-        out.extend_from_slice(&[GS, b'(', b'k', 4, 0, 49, 65, 50, 0]);
-        out.extend_from_slice(&[GS, b'(', b'k', 3, 0, 49, 67, cell as u8]);
-        out.extend_from_slice(&[GS, b'(', b'k', 3, 0, 49, 69, 49]);
-        out.extend_from_slice(&[GS, b'(', b'k', stored[0], stored[1], 49, 80, 48]);
-        out.extend_from_slice(&data);
-        out.extend_from_slice(&[GS, b'(', b'k', 3, 0, 49, 81, 48]);
-        self.position = y + side;
+        let kind = Kind::Qr { cell, side, data };
+        self.place(out, Element { x, y, kind });
         Ok(())
     }
 
     fn end(&mut self, out: &mut Vec<u8>, geometry: &Geometry) -> Result<(), AgentError> {
+        // Offsets may push content past the label height; the label grows.
+        let mut height = geometry.height_dots;
+        if let Some(elements) = self.upside_down.take() {
+            height = elements.iter().map(Element::bottom).fold(height, u32::max);
+            for mut element in elements.into_iter().rev() {
+                // Mirrored: the bottom edge becomes the top one.
+                element.y = height - element.bottom();
+                self.write(out, &element);
+            }
+        }
         let left = self.left.unwrap_or(0);
-        self.move_to(out, left, geometry.height_dots);
+        self.move_to(out, left, height);
         out.extend_from_slice(&PARTIAL_CUT);
         let label = out.len();
         for _ in 1..geometry.copies {
@@ -226,7 +320,9 @@ mod tests {
     use super::super::encode_label;
     use super::{begin_bitmap_job, bitmap_page};
     use crate::error::ErrorCode;
-    use crate::model::{Barcode, BarcodeKind, CommandLanguage, LabelTemplate, PrinterProfile};
+    use crate::model::{
+        Barcode, BarcodeKind, Calibration, CommandLanguage, LabelTemplate, PrinterProfile,
+    };
     use crate::raster::Bitmap;
 
     fn profile(encoding: &str) -> PrinterProfile {
@@ -305,6 +401,36 @@ mod tests {
         expected.extend_from_slice(&[0x1D, b'(', b'k', 3, 0, 49, 81, 48]);
         // Version 1 at 4 dots: 84 dots, printer at 108; feed 212 to 320.
         expected.extend_from_slice(&[0x1B, b'J', 212, 0x1D, b'V', 66, 0]);
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn upside_down_labels_print_bottom_first() {
+        let mut template = label();
+        template.title = Some("Hi".to_owned());
+        template.lines = vec!["ok".to_owned()];
+        let calibrated = PrinterProfile {
+            calibration: Calibration {
+                // 1 mm = 8 dots at 203 dpi; darkness and speed are ignored.
+                offset_y_mm: 1.0,
+                rotate180: true,
+                darkness: Some(10),
+                speed: Some(3),
+                ..Calibration::default()
+            },
+            ..profile("gbk")
+        };
+        let bytes = encode_label(&template, 1, &calibrated).unwrap();
+        // Laid out: "Hi" 32..80, "ok" 96..120 on a 320-dot label. Mirrored:
+        // "ok" at 200, then "Hi" at 240, then the feed to 320.
+        let mut expected = vec![0x1B, b'@', 0x1C, b'&', 0x1B, b'{', 1];
+        expected.extend_from_slice(&[0x1B, b'J', 200, 0x1D, b'L', 24, 0]);
+        expected.extend_from_slice(&[0x1D, b'!', 0x00, 0x1B, b'3', 24]);
+        expected.extend_from_slice(b"ok\n");
+        expected.extend_from_slice(&[0x1B, b'J', 16]);
+        expected.extend_from_slice(&[0x1D, b'!', 0x11, 0x1B, b'3', 48]);
+        expected.extend_from_slice(b"Hi\n");
+        expected.extend_from_slice(&[0x1B, b'J', 32, 0x1D, b'V', 66, 0]);
         assert_eq!(bytes, expected);
     }
 

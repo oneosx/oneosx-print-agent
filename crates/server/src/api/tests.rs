@@ -64,6 +64,7 @@ async fn harness(secure_cookie: bool) -> Harness {
         assets: None,
         html: None,
         server: None,
+        design: false,
     })
     .await
     .unwrap();
@@ -531,4 +532,157 @@ async fn admin_ui_is_served_under_admin() {
         )
         .await;
     assert_eq!(traversal.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn print_content_commands_dispatch_like_the_desktop() {
+    let h = harness(false).await;
+    let cookie = h.set_up().await;
+
+    // The server never opens design requests.
+    let design = h.invoke("get_design_request", json!({}), &cookie).await;
+    assert_eq!((design.status, design.body), (StatusCode::OK, Value::Null));
+    let finish = h
+        .invoke(
+            "finish_design",
+            json!({"id": "dsg_1", "template": null}),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        (finish.status, finish.code()),
+        (StatusCode::SERVICE_UNAVAILABLE, "design_unavailable")
+    );
+
+    let svg = h
+        .invoke(
+            "render_barcode",
+            json!({"barcode": {"symbology": "qrcode", "value": "oneosx", "widthMm": 20, "heightMm": 20}}),
+            &cookie,
+        )
+        .await;
+    assert_eq!(svg.status, StatusCode::OK, "{}", svg.body);
+    assert!(svg.body.as_str().unwrap().contains("<svg"), "{}", svg.body);
+
+    let raw = json!({"type": "raw", "data": "eA=="});
+    let submit = h
+        .invoke("submit_job", json!({"request": {"content": raw}}), &cookie)
+        .await;
+    assert_eq!(submit.code(), "printer_not_found");
+    let calibration = h
+        .invoke("print_calibration_page", json!({"id": "sys-0"}), &cookie)
+        .await;
+    assert_eq!(calibration.code(), "printer_not_found");
+    for command in ["job_thumbnail", "job_output"] {
+        let missing = h
+            .invoke(command, json!({"id": "job_missing"}), &cookie)
+            .await;
+        assert!(
+            missing.status.is_client_error(),
+            "{command}: {}",
+            missing.body
+        );
+    }
+    let bad = h
+        .invoke("preview_job", json!({"request": {}}), &cookie)
+        .await;
+    assert_eq!(bad.code(), "bad_request");
+}
+
+/// A RAW TCP printer that keeps everything it receives.
+async fn raw_printer() -> (u16, Arc<std::sync::Mutex<Vec<u8>>>) {
+    use tokio::io::AsyncReadExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&received);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut bytes = Vec::new();
+            let _ = stream.read_to_end(&mut bytes).await;
+            sink.lock().unwrap().extend(bytes);
+        }
+    });
+    (port, received)
+}
+
+#[tokio::test]
+async fn job_output_downloads_need_the_session() {
+    let h = harness(false).await;
+    let cookie = h.set_up().await;
+    let (port, received) = raw_printer().await;
+    let printer = h
+        .invoke(
+            "add_network_printer",
+            json!({"printer": {"name": "Label", "host": "127.0.0.1", "port": port}}),
+            &cookie,
+        )
+        .await;
+    assert_eq!(printer.status, StatusCode::OK, "{}", printer.body);
+    let printer = printer.body["id"].as_str().unwrap().to_owned();
+
+    // "SIZE\r\n\x01" as base64: text plus a control byte.
+    let request = json!({"printer": printer, "content": {"type": "raw", "data": "U0laRQ0KAQ=="}});
+    let job = h
+        .invoke("submit_job", json!({"request": request}), &cookie)
+        .await;
+    assert_eq!(job.status, StatusCode::OK, "{}", job.body);
+    assert_eq!(job.body["source"]["kind"], "local");
+    let id = job.body["id"].as_str().unwrap().to_owned();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while h.state.agent.job_output(&id, None).is_err() {
+        assert!(tokio::time::Instant::now() < deadline, "no output recorded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*received.lock().unwrap(), b"SIZE\r\n\x01");
+
+    let view = h.invoke("job_output", json!({"id": id}), &cookie).await;
+    assert_eq!(view.body["kind"], "commands");
+    assert_eq!(view.body["size"], 7);
+    assert_eq!(view.body["text"], "SIZE\r\n\\x01");
+    assert_eq!(view.body["truncated"], false);
+
+    let path = format!("/admin/api/jobs/{id}/output");
+    let get = |cookie: Option<&str>| {
+        let mut request = Request::get(path.as_str());
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        h.router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+    };
+    for denied in [None, Some("oneosx_admin=00ff")] {
+        let response = get(denied).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let response = get(Some(&cookie)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert_eq!(headers[CONTENT_TYPE], "application/octet-stream");
+    assert_eq!(
+        headers[CONTENT_DISPOSITION],
+        format!("attachment; filename=\"{id}.prn\"").as_str()
+    );
+    assert_eq!(headers[CACHE_CONTROL], "no-store");
+    assert_eq!(headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"SIZE\r\n\x01");
+
+    let missing = h
+        .send(
+            "GET",
+            "/admin/api/jobs/job_missing/output",
+            None,
+            With {
+                csrf: false,
+                ..With::session(&cookie)
+            },
+        )
+        .await;
+    assert!(missing.status.is_client_error());
 }

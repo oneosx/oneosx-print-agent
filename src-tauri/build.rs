@@ -33,6 +33,16 @@ const COMMANDS: &[&str] = &[
     "get_settings",
     "update_settings",
     "get_logs",
+    "submit_job",
+    "preview_job",
+    "job_thumbnail",
+    "job_output",
+    "save_job_output",
+    "save_text_file",
+    "render_barcode",
+    "print_calibration_page",
+    "get_design_request",
+    "finish_design",
 ];
 
 /// Merged into the bundle's `Contents/Info.plist` by the Tauri bundler and,

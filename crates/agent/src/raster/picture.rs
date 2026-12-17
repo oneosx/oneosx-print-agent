@@ -7,7 +7,7 @@ use std::ops::Range;
 use image::metadata::Orientation as ExifOrientation;
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
 
-use super::{PageRaster, Placement, RasterRequest, guarded, invalid_document, luma, place};
+use super::{Adjust, PageRaster, Placement, RasterRequest, guarded, invalid_document, luma, place};
 use crate::error::AgentError;
 
 /// Density assumed when the image does not declare one.
@@ -18,6 +18,7 @@ const DPI_RANGE: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
 pub(super) fn render(
     data: &[u8],
     request: &RasterRequest,
+    adjust: &Adjust,
     on_page: &mut dyn FnMut(PageRaster) -> Result<(), AgentError>,
 ) -> Result<u32, AgentError> {
     super::select_pages(1, request.pages.as_deref())?;
@@ -28,9 +29,21 @@ pub(super) fn render(
         f64::from(picture.width) * 25.4 / picture.dpi_x,
         f64::from(picture.height) * 25.4 / picture.dpi_y,
         request,
+        adjust,
     )?;
     on_page(picture.resample(&placement))?;
     Ok(1)
+}
+
+/// The image's natural size in millimetres after EXIF orientation, from
+/// its embedded density (96 dpi when it declares none): the size its
+/// pixels occupy at `dpi` in [`render`].
+pub fn picture_size_mm(data: &[u8]) -> Result<(f64, f64), AgentError> {
+    let picture = Picture::decode(data, false)?;
+    Ok((
+        f64::from(picture.width) * 25.4 / picture.dpi_x,
+        f64::from(picture.height) * 25.4 / picture.dpi_y,
+    ))
 }
 
 /// A decoded image composited onto white, 1 (gray) or 3 (RGB) channels.

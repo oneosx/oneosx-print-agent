@@ -27,6 +27,28 @@ export interface PrinterProfile {
    * documents (`media_required` otherwise).
    */
   media?: Media;
+  /** Set by the operator in the desktop app; omitted when it changes nothing. */
+  calibration?: Calibration;
+}
+
+/**
+ * `model::Calibration`: per-printer corrections applied to every job on that printer (never to
+ * previews). Omitted fields keep their default.
+ */
+export interface Calibration {
+  /** -20..=20 mm, positive moves content right. Default 0. */
+  offsetXMm?: number;
+  /** -20..=20 mm, positive moves content down. Default 0. */
+  offsetYMm?: number;
+  /** 90..=110 %, rasterized and PDF output only. Default 100. */
+  scaleXPercent?: number;
+  /** 90..=110 %, rasterized and PDF output only. Default 100. */
+  scaleYPercent?: number;
+  rotate180?: boolean;
+  /** 0..=15, command-language printers only. Absent: the printer's setting. */
+  darkness?: number;
+  /** 1..=14 inches per second, command-language printers only. Absent: the printer's setting. */
+  speed?: number;
 }
 
 /** `model::Media`: label or receipt stock loaded in a direct-printing printer. */
@@ -103,7 +125,13 @@ export interface LabelTemplate {
   lines?: string[];
 }
 
-export type ContentType = "raw" | "text" | "label" | "pdf" | "image" | "html";
+export type ContentType = "raw" | "text" | "label" | "pdf" | "image" | "html" | "template";
+
+/**
+ * Data bound into a template: an object prints one page, an array of objects prints one page per
+ * record in order (1..=1000).
+ */
+export type TemplateData = object;
 
 export type PrintContent =
   /** Bytes sent to the printer unchanged. A string must be standard base64. */
@@ -117,7 +145,9 @@ export type PrintContent =
   /** PNG or JPEG image; bytes or a standard base64 string. EXIF orientation is honoured. */
   | { type: "image"; data: Uint8Array | ArrayBuffer | Blob | string }
   /** Self-contained HTML document. The agent never fetches external resources. */
-  | { type: "html"; html: string };
+  | { type: "html"; html: string }
+  /** Print template filled with `data`; see `docs/templates.md`. */
+  | { type: "template"; template: PrintTemplate; data?: TemplateData };
 
 /** `model::PaperSize`: physical paper dimensions in millimetres. */
 export interface PaperSize {
@@ -143,7 +173,10 @@ export type Scale = "actual" | "fit" | "fill";
  */
 export type Halftone = "threshold" | "dither";
 
-/** `model::PrintOptions`: print settings for pdf, image and html jobs. */
+/**
+ * `model::PrintOptions`: print settings for pdf, image, html and template jobs. Templates without
+ * `paper`/`paperSize` print on paper of the template's page size.
+ */
 export interface PrintOptions {
   /** A paper id from the printer's capabilities; exclusive with `paperSize`. */
   paper?: string;
@@ -164,6 +197,23 @@ export interface PrintOptions {
    * Default `threshold`. No effect where the printer or its driver handles grays.
    */
   halftone?: Halftone;
+  /**
+   * HTML only, at most 64 KiB: drawn in the top margin of every page; `{{page}}` and `{{pages}}`
+   * become the page number and count.
+   */
+  header?: string;
+  /** HTML only: like `header`, in the bottom margin. */
+  footer?: string;
+  /** HTML only. Default 0, but 15 mm at the top with a header and at the bottom with a footer. */
+  marginsMm?: Margins;
+}
+
+/** `model::Margins`: page margins, each 0..=100 mm, default 0. */
+export interface Margins {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
 }
 
 /** `model::Paper`. */
@@ -187,7 +237,7 @@ export interface Tray {
 
 /** `model::Capabilities`: what a printer supports for document jobs. */
 export interface Capabilities {
-  /** Whether pdf, image and html jobs are accepted. */
+  /** Whether pdf, image, html and template jobs are accepted. */
   documents: boolean;
   papers: Paper[];
   /** Omitted when the driver does not name a default. */
@@ -222,7 +272,7 @@ export interface PrintRequest {
   idempotencyKey?: string;
   /** Default "oneosx print job". */
   documentName?: string;
-  /** Print settings for pdf, image and html jobs; refused on raw, text and label jobs. */
+  /** Print settings for pdf, image, html and template jobs; refused on raw, text and label jobs. */
   options?: PrintOptions;
   content: PrintContent;
 }
@@ -265,10 +315,228 @@ export interface JobRecord {
   tracking: boolean;
   /** Live spooler state while the job is submitted and still tracked. */
   spooler?: SpoolerJobStatus[];
+  /** A page-1 thumbnail is kept: `agent.jobThumbnail(id)`. */
+  thumbnail?: boolean;
+  /** What was sent to the printer is kept: `agent.jobOutput(id)`. Only for the latest 20 jobs. */
+  output?: JobOutputInfo;
   source: JobSource;
   /** RFC 3339 UTC timestamp. */
   createdAt: string;
   updatedAt: string;
+}
+
+/** `OutputInfo` in `crates/agent`: the bytes kept from what was sent to the printer. */
+export interface JobOutputInfo {
+  /** Command-language bytes, a PDF, or the image as sent. */
+  kind: "commands" | "pdf" | "image";
+  /** Bytes. */
+  size: number;
+}
+
+/** `PreviewPage` in `crates/agent`: one rendered page. */
+export interface PreviewPage {
+  widthPx: number;
+  heightPx: number;
+  widthMm: number;
+  heightMm: number;
+  /** Base64 PNG (without the `data:` prefix). */
+  png: string;
+}
+
+/** `Preview` in `crates/agent`: response of `POST /api/v1/preview`. */
+export interface Preview {
+  pages: PreviewPage[];
+  /** Pages the job would print per copy (may exceed `pages`). */
+  totalPages: number;
+  /** Resolution of the images. */
+  dpi: number;
+  /**
+   * The images are exactly the 1-bit pages a label or receipt printer receives (calibration not
+   * applied). False: an approximation of what a driver prints.
+   */
+  exact: boolean;
+}
+
+// Templates: mirror `crates/agent/src/template` (serde camelCase); spec in docs/templates.md.
+
+export type FontFamily = "sans" | "serif" | "mono";
+
+export type BarcodeSymbology =
+  | "code128"
+  | "code39"
+  | "code93"
+  | "codabar"
+  | "ean13"
+  | "ean8"
+  | "upca"
+  | "upce"
+  | "itf"
+  | "itf14"
+  | "qrcode"
+  | "datamatrix"
+  | "pdf417";
+
+export type Rotation = 0 | 90 | 180 | 270;
+
+export type LineStyle = "solid" | "dashed" | "dotted";
+
+export interface TemplatePage {
+  /** 10..=1000 mm. */
+  widthMm: number;
+  /** 10..=2000 mm; `null`: continuous roll, the page is as long as its content. */
+  heightMm: number | null;
+  /** Underlay for pre-printed forms (套打). */
+  background?: TemplateBackground;
+}
+
+export interface TemplateBackground {
+  /** `data:image/png;base64,…` or `data:image/jpeg;base64,…`, at most 10 MB. Stretched over the page. */
+  image: string;
+  /** Designer display only, 0..=1, default 0.5. */
+  opacity?: number;
+  /** Also print it (preview always shows it). Default false. */
+  print?: boolean;
+}
+
+export interface ElementBase {
+  /** Unique in the template, 1..=64 chars. */
+  id: string;
+  /** Designer layer name. */
+  name?: string;
+  /** Box top-left, -1000..=2000 mm. */
+  xMm: number;
+  yMm: number;
+  /** Box size, 0.1..=2000 mm. */
+  widthMm: number;
+  heightMm: number;
+  /** Clockwise around the box centre. Default 0. */
+  rotation?: Rotation;
+  /** Designer only: cannot be selected on the canvas. */
+  locked?: boolean;
+  /** Never printed. */
+  hidden?: boolean;
+  /** Data path; printed only when its value is truthy (non-empty string or array, true, non-zero number, object). */
+  visibleIf?: string;
+}
+
+export interface TextElement extends ElementBase {
+  type: "text";
+  /** At most 10 000 chars; `{{path}}` placeholders are replaced with data. */
+  text: string;
+  fontFamily?: FontFamily;
+  /** 4..=200, default 10. */
+  fontSizePt?: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  /** Default left. */
+  align?: "left" | "center" | "right" | "justify";
+  /** Default top. */
+  verticalAlign?: "top" | "middle" | "bottom";
+  /** 0.8..=3, default 1.2. */
+  lineHeight?: number;
+  /** -2..=10, default 0. */
+  letterSpacingMm?: number;
+  /** Default true; false keeps each line on one row. */
+  wrap?: boolean;
+  /** Overflow: clip (default), shrink the font down to 4 pt, or grow the box downwards and push elements below. */
+  fit?: "clip" | "shrink" | "grow";
+  /** `#rrggbb`, default `#000000`. */
+  color?: string;
+  /** `#rrggbb`; default none. */
+  background?: string;
+}
+
+export interface BarcodeElement extends ElementBase {
+  type: "barcode";
+  symbology: BarcodeSymbology;
+  /** Placeholders allowed. */
+  value: string;
+  /** 1D only: human-readable text under the bars. Default true. */
+  showText?: boolean;
+  /** 4..=72, default 8. */
+  textSizePt?: number;
+  /** qrcode only, default M. */
+  errorCorrection?: "L" | "M" | "Q" | "H";
+}
+
+export interface LineElement extends ElementBase {
+  type: "line";
+  /** Along the box's centre line; default horizontal. */
+  direction?: "horizontal" | "vertical";
+  /** 0.05..=10, default 0.3. */
+  thicknessMm?: number;
+  style?: LineStyle;
+  color?: string;
+}
+
+export interface RectElement extends ElementBase {
+  type: "rect";
+  /** 0..=10, default 0.3; 0 draws no border. */
+  borderMm?: number;
+  style?: LineStyle;
+  /** Border colour, default `#000000`. */
+  color?: string;
+  /** Fill colour; default none. */
+  fill?: string;
+  /** 0..=100, default 0. */
+  radiusMm?: number;
+}
+
+export interface ImageElement extends ElementBase {
+  type: "image";
+  /** PNG/JPEG data URL, or a `{{path}}` placeholder that resolves to one. */
+  src: string;
+  /** Default contain. */
+  fit?: "contain" | "cover" | "fill";
+}
+
+export interface TableColumn {
+  /** Header text; placeholders resolve against the root data. */
+  header: string;
+  /** Cell text; placeholders resolve against the row, plus `{{$index}}` (1-based) and `{{$root.path}}`. */
+  value: string;
+  /** 1..=1000 mm. */
+  widthMm: number;
+  /** Default left. */
+  align?: "left" | "center" | "right";
+}
+
+export interface TableElement extends ElementBase {
+  type: "table";
+  /** Data path of the row array. */
+  rows: string;
+  /** 1..=20 columns. */
+  columns: TableColumn[];
+  /** Default true. */
+  showHeader?: boolean;
+  /** Default true. */
+  headerBold?: boolean;
+  fontFamily?: FontFamily;
+  /** 4..=72, default 9. */
+  fontSizePt?: number;
+  /** Default rows: a line under the header and every row. */
+  borders?: "none" | "rows" | "all";
+  /** Minimum row height, 2..=100 mm, default 0 (text height). */
+  rowHeightMm?: number;
+}
+
+export type TemplateElement =
+  | TextElement
+  | BarcodeElement
+  | LineElement
+  | RectElement
+  | ImageElement
+  | TableElement;
+
+/** `template::PrintTemplate`. Unknown fields are refused with `invalid_template`. */
+export interface PrintTemplate {
+  version: 1;
+  /** At most 100 chars. */
+  name?: string;
+  page: TemplatePage;
+  /** At most 500, painted in order (later on top). */
+  elements: TemplateElement[];
 }
 
 /** Paired device as returned by `POST /api/v1/pair`. */

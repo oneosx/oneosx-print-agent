@@ -63,6 +63,21 @@ export function isToday(iso: string, now: Date): boolean {
   return date !== null && isSameDay(date, now);
 }
 
+const byteFormats = (["byte", "kilobyte", "megabyte"] as const).map(
+  (unit) => new Intl.NumberFormat(lang, { style: "unit", unit, unitDisplay: "short", maximumFractionDigits: 1 }),
+);
+
+/** `512 B`, `12.5 kB`, `3.2 MB` (1 kB = 1024 bytes, like file managers on Windows). */
+export function formatBytes(bytes: number): string {
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < byteFormats.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return byteFormats[index]?.format(value) ?? String(bytes);
+}
+
 /** `m:ss` countdown; never negative. */
 export function formatCountdown(ms: number): string {
   const total = Math.max(0, Math.ceil(ms / 1000));
