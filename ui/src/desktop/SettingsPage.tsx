@@ -52,64 +52,67 @@ export function SettingsPage() {
           <LanguageRow />
         </Card>
 
-        {/* The server keeps LAN access always on and has no autostart. */}
-        {serverMode && state.settingsLoad.status === "error" && <LoadError error={state.settingsLoad.error} />}
-        {!serverMode && (
-          <Card className="divide-y divide-line">
-            {state.settingsLoad.status === "error" && (
-              <div className="p-5">
-                <LoadError error={state.settingsLoad.error} />
-              </div>
-            )}
-            {state.settingsLoad.status === "loading" && (
-              <LoadingRegion>
-                {[0, 1].map((i) => (
-                  <div key={i} className="flex items-center gap-6 px-5 py-4">
-                    <div className="flex flex-1 flex-col gap-2">
-                      <Skeleton className="h-4 w-28" />
-                      <Skeleton className="h-3.5 w-80 max-w-full" />
-                    </div>
-                    <Skeleton className="h-6 w-10.5 rounded-full" />
+        {/* How devices reach the agent: LAN, then Bluetooth. The server keeps
+            LAN access always on, so it only shows Bluetooth. */}
+        <Card className="divide-y divide-line">
+          {state.settingsLoad.status === "error" && (
+            <div className="p-5">
+              <LoadError error={state.settingsLoad.error} />
+            </div>
+          )}
+          {state.settingsLoad.status === "loading" && (
+            <LoadingRegion>
+              {(serverMode ? [0] : [0, 1]).map((i) => (
+                <div key={i} className="flex items-center gap-6 px-5 py-4">
+                  <div className="flex flex-1 flex-col gap-2">
+                    <Skeleton className="h-4 w-28" />
+                    <Skeleton className="h-3.5 w-80 max-w-full" />
                   </div>
-                ))}
-              </LoadingRegion>
-            )}
-            {state.settings && state.autostart !== null && (
-              <>
+                  <Skeleton className="h-6 w-10.5 rounded-full" />
+                </div>
+              ))}
+            </LoadingRegion>
+          )}
+          {state.settings && (
+            <>
+              {!serverMode && (
                 <ToggleRow
                   title={t("lanTitle")}
                   description={t("lanDescription")}
                   checked={state.settings.lanEnabled}
                   update={(lanEnabled) => ({ lanEnabled })}
                 />
+              )}
+              <div>
                 <ToggleRow
-                  title={t("autostartTitle")}
-                  description={t("autostartDescription")}
-                  checked={state.autostart}
-                  update={(autostart) => ({ autostart })}
+                  title={t("bluetoothTitle")}
+                  description={t("bluetoothDescription")}
+                  checked={state.settings.bluetoothEnabled}
+                  update={(bluetoothEnabled) => ({ bluetoothEnabled })}
                 />
-              </>
-            )}
-          </Card>
-        )}
+                {state.bluetooth && state.bluetooth.state !== "off" && (
+                  <p
+                    role="status"
+                    className="-mt-1 flex items-center gap-2 px-5 pb-4 text-[13px] leading-5 text-fg-muted"
+                  >
+                    <StatusDot tone={bluetoothTone(state.bluetooth)} />
+                    <span className="min-w-0 break-words">{bluetoothText(state.bluetooth)}</span>
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </Card>
 
-        {state.settings && (
+        {/* Desktop only: the server has no autostart. */}
+        {!serverMode && state.autostart !== null && (
           <Card>
             <ToggleRow
-              title={t("bluetoothTitle")}
-              description={t("bluetoothDescription")}
-              checked={state.settings.bluetoothEnabled}
-              update={(bluetoothEnabled) => ({ bluetoothEnabled })}
+              title={t("autostartTitle")}
+              description={t("autostartDescription")}
+              checked={state.autostart}
+              update={(autostart) => ({ autostart })}
             />
-            {state.bluetooth && state.bluetooth.state !== "off" && (
-              <p
-                role="status"
-                className="-mt-1 flex items-center gap-2 px-5 pb-4 text-[13px] leading-5 text-fg-muted"
-              >
-                <StatusDot tone={bluetoothTone(state.bluetooth)} />
-                <span className="min-w-0 break-words">{bluetoothText(state.bluetooth)}</span>
-              </p>
-            )}
           </Card>
         )}
 
