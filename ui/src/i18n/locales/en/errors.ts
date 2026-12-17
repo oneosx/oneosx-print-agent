@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "Wrong password.",
   rate_limited: "Too many attempts. Try again in a minute.",
   setup_code_invalid: "Invalid setup code. Check the server log.",
+  relay_offline: "The print agent is offline. Check that its relay is on.",
+  relay_timeout: "The print agent didn't answer in time. Try again.",
+  relay_not_configured: "Turn on the cloud relay in Settings first.",
+  request_expired: "Request expired. Check the device clock and try again.",
+  peer_unauthorized: "The other computer's agent revoked access. Pair again.",
   agent_not_found: "Print agent not found. Make sure it's running.",
   network_error: "Network error. Can't reach the print agent.",
 } satisfies ErrorMessages;

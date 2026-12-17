@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "Sai mật khẩu.",
   rate_limited: "Thử quá nhiều lần. Hãy thử lại sau một phút.",
   setup_code_invalid: "Mã thiết lập không hợp lệ. Hãy xem nhật ký máy chủ.",
+  relay_offline: "Trợ lý in đang ngoại tuyến. Hãy kiểm tra trung chuyển đã bật chưa.",
+  relay_timeout: "Trợ lý in không phản hồi kịp. Hãy thử lại.",
+  relay_not_configured: "Hãy bật trung chuyển đám mây trong Cài đặt trước.",
+  request_expired: "Yêu cầu đã hết hạn. Kiểm tra giờ trên thiết bị rồi thử lại.",
+  peer_unauthorized: "Trợ lý trên máy kia đã thu hồi quyền. Hãy ghép nối lại.",
   agent_not_found: "Không tìm thấy trợ lý in. Hãy kiểm tra trợ lý đang chạy.",
   network_error: "Lỗi mạng. Không kết nối được trợ lý in.",
 } satisfies ErrorMessages;

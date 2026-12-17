@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "Contraseña incorrecta.",
   rate_limited: "Demasiados intentos. Vuelve a intentarlo en un minuto.",
   setup_code_invalid: "Código de configuración no válido. Revisa el registro del servidor.",
+  relay_offline: "El asistente de impresión está desconectado. Comprueba que el relé esté activado.",
+  relay_timeout: "El asistente de impresión no respondió a tiempo. Inténtalo de nuevo.",
+  relay_not_configured: "Activa primero el relé en la nube en Ajustes.",
+  request_expired: "La solicitud caducó. Revisa la hora del dispositivo e inténtalo de nuevo.",
+  peer_unauthorized: "El asistente del otro equipo revocó el acceso. Vuelve a emparejar.",
   agent_not_found: "No se encontró el asistente de impresión. Asegúrate de que esté en ejecución.",
   network_error: "Error de red. No se puede conectar con el asistente de impresión.",
 } satisfies ErrorMessages;

@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "密碼不正確。",
   rate_limited: "嘗試次數過多，請一分鐘後再試。",
   setup_code_invalid: "設定碼無效，請查看伺服器執行記錄。",
+  relay_offline: "列印助手不在線，請確認已開啟雲端中轉。",
+  relay_timeout: "列印助手沒有及時回應，請稍後再試。",
+  relay_not_configured: "請先在設定中開啟雲端中轉。",
+  request_expired: "請求已過期，請檢查裝置時間後重試。",
+  peer_unauthorized: "另一台電腦的助手已取消授權，請重新配對。",
   agent_not_found: "找不到列印助手，請確認已執行。",
   network_error: "網路異常，連不上列印助手。",
 } satisfies ErrorMessages;

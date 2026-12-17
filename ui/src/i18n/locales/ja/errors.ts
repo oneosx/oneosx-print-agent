@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "パスワードが違います。",
   rate_limited: "試行回数が多すぎます。1 分後にもう一度お試しください。",
   setup_code_invalid: "セットアップコードが無効です。サーバーのログを確認してください。",
+  relay_offline: "印刷アシスタントがオフラインです。中継が有効か確認してください。",
+  relay_timeout: "印刷アシスタントの応答がありません。もう一度お試しください。",
+  relay_not_configured: "先に設定でクラウド中継をオンにしてください。",
+  request_expired: "リクエストの期限が切れました。端末の時刻を確認してください。",
+  peer_unauthorized: "別のパソコンのアシスタントが許可を取り消しました。再ペアリングしてください。",
   agent_not_found: "プリントエージェントが見つかりません。起動しているか確認してください。",
   network_error: "ネットワークエラーのため、プリントエージェントに接続できません。",
 } satisfies ErrorMessages;

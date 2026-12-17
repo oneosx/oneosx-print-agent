@@ -60,6 +60,11 @@ const messages = {
   admin_auth_failed: "密码不正确。",
   rate_limited: "尝试次数过多，请一分钟后再试。",
   setup_code_invalid: "设置码无效，请查看服务器日志。",
+  relay_offline: "打印助手不在线，请确认已开启云端中转。",
+  relay_timeout: "打印助手没有及时响应，请稍后再试。",
+  relay_not_configured: "请先在设置里开启云端中转。",
+  request_expired: "请求已过期，请检查设备时间后重试。",
+  peer_unauthorized: "另一台电脑的助手已取消授权，请重新配对。",
   agent_not_found: "找不到打印助手，请确认已运行。",
   network_error: "网络异常，连不上打印助手。",
 };

@@ -317,7 +317,10 @@ impl Inner {
                 .devices
                 .iter()
                 .any(|d| &d.id == device_id),
-            Source::Local => true,
+            // Sharing a printer and opening a RAW port are the user's
+            // authorization for those channels; the channel checks them per
+            // request.
+            Source::Local | Source::Shared { .. } | Source::RawPort { .. } => true,
         }
     }
 

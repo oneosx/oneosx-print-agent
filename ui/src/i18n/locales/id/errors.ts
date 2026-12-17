@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "Kata sandi salah.",
   rate_limited: "Terlalu banyak percobaan. Coba lagi dalam satu menit.",
   setup_code_invalid: "Kode penyiapan tidak valid. Periksa log server.",
+  relay_offline: "Asisten cetak sedang offline. Pastikan relay-nya aktif.",
+  relay_timeout: "Asisten cetak tidak menjawab tepat waktu. Coba lagi.",
+  relay_not_configured: "Aktifkan relay cloud di Pengaturan terlebih dahulu.",
+  request_expired: "Permintaan kedaluwarsa. Periksa jam perangkat lalu coba lagi.",
+  peer_unauthorized: "Asisten di komputer lain mencabut akses. Pasangkan lagi.",
   agent_not_found: "Asisten cetak tidak ditemukan. Pastikan sedang berjalan.",
   network_error: "Galat jaringan. Tidak bisa menghubungi asisten cetak.",
 } satisfies ErrorMessages;

@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "Falsches Passwort.",
   rate_limited: "Zu viele Versuche. In einer Minute erneut versuchen.",
   setup_code_invalid: "Ungültiger Einrichtungscode. Serverprotokoll prüfen.",
+  relay_offline: "Der Druckassistent ist offline. Prüfen Sie, ob sein Relay aktiv ist.",
+  relay_timeout: "Der Druckassistent hat nicht rechtzeitig geantwortet. Bitte erneut versuchen.",
+  relay_not_configured: "Aktivieren Sie zuerst das Cloud-Relay in den Einstellungen.",
+  request_expired: "Anfrage abgelaufen. Prüfen Sie die Gerätezeit und versuchen Sie es erneut.",
+  peer_unauthorized: "Der Assistent des anderen Computers hat den Zugriff widerrufen. Bitte erneut koppeln.",
   agent_not_found: "Druckassistent nicht gefunden. Läuft er?",
   network_error: "Netzwerkfehler. Druckassistent nicht erreichbar.",
 } satisfies ErrorMessages;

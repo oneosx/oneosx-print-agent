@@ -105,6 +105,20 @@ pub enum ErrorCode {
     /// The job left the spooler without printing (deleted by a user or the
     /// driver).
     JobDeleted,
+
+    // Relay and agent forwarding
+    /// The agent is not connected to the relay (reported by the relay and
+    /// the SDK).
+    RelayOffline,
+    /// The relay got no answer from the agent in time.
+    RelayTimeout,
+    /// Relay pairing needs a configured relay the agent is connected to.
+    RelayNotConfigured,
+    /// A relay message is too old or was already seen (replay).
+    RequestExpired,
+    /// The agent on the other computer no longer accepts this agent's
+    /// token; pair again.
+    PeerUnauthorized,
 }
 
 impl ErrorCode {
@@ -162,7 +176,12 @@ impl ErrorCode {
             | C::TlsPinMismatch
             | C::BluetoothUnavailable
             | C::HtmlUnavailable
-            | C::DesignUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | C::DesignUnavailable
+            | C::RelayOffline
+            | C::RelayNotConfigured
+            | C::PeerUnauthorized => StatusCode::SERVICE_UNAVAILABLE,
+            C::RelayTimeout => StatusCode::GATEWAY_TIMEOUT,
+            C::RequestExpired => StatusCode::BAD_REQUEST,
             C::Internal | C::PortsExhausted | C::ListenFailed | C::RenderFailed => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }

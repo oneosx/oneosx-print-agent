@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "비밀번호가 틀렸습니다.",
   rate_limited: "시도 횟수가 너무 많습니다. 1분 후 다시 시도하세요.",
   setup_code_invalid: "설정 코드가 올바르지 않습니다. 서버 로그를 확인하세요.",
+  relay_offline: "인쇄 도우미가 오프라인입니다. 중계가 켜져 있는지 확인하세요.",
+  relay_timeout: "인쇄 도우미가 제때 응답하지 않았습니다. 다시 시도하세요.",
+  relay_not_configured: "먼저 설정에서 클라우드 중계를 켜세요.",
+  request_expired: "요청이 만료되었습니다. 기기 시간을 확인하고 다시 시도하세요.",
+  peer_unauthorized: "다른 컴퓨터의 도우미가 권한을 취소했습니다. 다시 페어링하세요.",
   agent_not_found: "프린트 에이전트를 찾을 수 없습니다. 실행 중인지 확인하세요.",
   network_error: "네트워크 오류로 프린트 에이전트에 연결할 수 없습니다.",
 } satisfies ErrorMessages;

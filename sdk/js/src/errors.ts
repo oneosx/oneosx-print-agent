@@ -74,6 +74,12 @@ export const ERROR_CODES = [
   "bluetooth_unavailable",
   "invalid_frame",
   "job_deleted",
+  // Relay and agent forwarding
+  "relay_offline",
+  "relay_timeout",
+  "relay_not_configured",
+  "request_expired",
+  "peer_unauthorized",
   // SDK only
   "agent_not_found",
   "network_error",

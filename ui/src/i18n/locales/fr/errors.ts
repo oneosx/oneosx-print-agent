@@ -63,6 +63,11 @@ const messages = {
   admin_auth_failed: "Mot de passe incorrect.",
   rate_limited: "Trop de tentatives. Réessayez dans une minute.",
   setup_code_invalid: "Code de configuration non valide. Consultez le journal du serveur.",
+  relay_offline: "L'assistant d'impression est hors ligne. Vérifiez que son relais est activé.",
+  relay_timeout: "L'assistant d'impression n'a pas répondu à temps. Réessayez.",
+  relay_not_configured: "Activez d'abord le relais cloud dans les réglages.",
+  request_expired: "Requête expirée. Vérifiez l'heure de l'appareil et réessayez.",
+  peer_unauthorized: "L'assistant de l'autre ordinateur a révoqué l'accès. Associez-le à nouveau.",
   agent_not_found: "Assistant d'impression introuvable. Vérifiez qu'il est en marche.",
   network_error: "Erreur réseau. Assistant d'impression injoignable.",
 } satisfies ErrorMessages;

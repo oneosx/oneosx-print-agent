@@ -62,6 +62,11 @@ const messages = {
   admin_auth_failed: "Senha incorreta.",
   rate_limited: "Muitas tentativas. Tente novamente em um minuto.",
   setup_code_invalid: "Código de configuração inválido. Verifique o log do servidor.",
+  relay_offline: "O assistente de impressão está offline. Verifique se o relay está ativado.",
+  relay_timeout: "O assistente de impressão não respondeu a tempo. Tente novamente.",
+  relay_not_configured: "Ative primeiro o relay na nuvem em Configurações.",
+  request_expired: "A solicitação expirou. Verifique o relógio do dispositivo e tente novamente.",
+  peer_unauthorized: "O assistente do outro computador revogou o acesso. Pareie novamente.",
   agent_not_found: "Assistente de impressão não encontrado. Verifique se ele está em execução.",
   network_error: "Erro de rede. Não foi possível alcançar o assistente de impressão.",
 } satisfies ErrorMessages;

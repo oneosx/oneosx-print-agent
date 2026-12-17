@@ -59,6 +59,12 @@ pub enum Source {
     },
     /// The desktop UI over IPC.
     Local,
+    /// An AirPrint / Mopria client printing to a printer the user shared on
+    /// the LAN; `client` is its IP address.
+    Shared { client: String },
+    /// Bytes received on a virtual RAW port (`port`) from `client`, an IP
+    /// address.
+    RawPort { port: u16, client: String },
 }
 
 impl Source {
@@ -69,6 +75,11 @@ impl Source {
             (Self::Origin { origin: a }, Self::Origin { origin: b }) => a == b,
             (Self::Device { device_id: a, .. }, Self::Device { device_id: b, .. }) => a == b,
             (Self::Local, Self::Local) => true,
+            (Self::Shared { client: a }, Self::Shared { client: b }) => a == b,
+            (
+                Self::RawPort { port: a, client: c },
+                Self::RawPort { port: b, client: d },
+            ) => a == b && c == d,
             _ => false,
         }
     }
@@ -79,6 +90,8 @@ impl Source {
             Self::Origin { origin } => format!("origin:{origin}"),
             Self::Device { device_id, .. } => format!("device:{device_id}"),
             Self::Local => "local".to_owned(),
+            Self::Shared { client } => format!("shared:{client}"),
+            Self::RawPort { port, client } => format!("raw:{port}:{client}"),
         }
     }
 }
