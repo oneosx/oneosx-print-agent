@@ -253,9 +253,8 @@ mod tests {
             "oneosx-0000",
             Arc::new(|_| {}),
         );
-        let Err(error) = result else {
-            panic!("Bluetooth must be unavailable");
-        };
+        // `BluetoothService` is uninhabited here, so `Err` is the only case.
+        let Err(error) = result;
         assert_eq!(error.code, ErrorCode::BluetoothUnavailable);
     }
 }
