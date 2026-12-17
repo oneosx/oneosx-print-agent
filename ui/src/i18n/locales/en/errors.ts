@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "Printer is paused.",
   printer_error: "Printer error. Check paper and cover.",
   unsupported_language: "This printer can't print this content.",
-  system_printer_read_only: "System printers can't be removed or renamed.",
+  system_printer_read_only: "System printers can't be renamed or readdressed.",
   invalid_printer_config: "Invalid printer settings.",
   media_required: "Set the paper size in the printer settings first.",
   job_not_found: "Job not found.",

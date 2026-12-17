@@ -5,9 +5,23 @@ import type { LogLevel } from "../api";
 import { t } from "../i18n/desktop";
 import { formatLogTime } from "./format";
 import { useStore } from "./store";
-import { Button, EmptyState, LoadError, LoadingRegion, PageHeader, Select, Skeleton } from "./ui";
+import {
+  Button,
+  EmptyState,
+  LoadError,
+  LoadingRegion,
+  PageHeader,
+  Select,
+  Skeleton,
+  type SelectOption,
+} from "./ui";
 
 const LEVELS: readonly LogLevel[] = ["error", "warn", "info", "debug"];
+
+const LEVEL_OPTIONS: readonly SelectOption<LogLevel>[] = LEVELS.map((level) => ({
+  value: level,
+  label: t(`logFilter.${level}`),
+}));
 
 const SEVERITY: Record<LogLevel, number> = { error: 0, warn: 1, info: 2, debug: 3 };
 
@@ -44,17 +58,9 @@ export function LogsPage() {
             aria-label={t("logsFilter")}
             className="w-40"
             value={minimum}
-            onChange={(e) => {
-              const next = LEVELS.find((level) => level === e.target.value);
-              if (next) setMinimum(next);
-            }}
-          >
-            {LEVELS.map((level) => (
-              <option key={level} value={level}>
-                {t(`logFilter.${level}`)}
-              </option>
-            ))}
-          </Select>
+            options={LEVEL_OPTIONS}
+            onChange={setMinimum}
+          />
         }
       />
 

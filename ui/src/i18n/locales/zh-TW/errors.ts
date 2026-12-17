@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "印表機已暫停。",
   printer_error: "印表機故障，請檢查紙張和機蓋。",
   unsupported_language: "這台印表機不支援此內容。",
-  system_printer_read_only: "系統印表機不能刪除或改名。",
+  system_printer_read_only: "系統印表機不能改名或改位址。",
   invalid_printer_config: "印表機設定有誤。",
   media_required: "請先在印表機設定中填寫紙張尺寸。",
   job_not_found: "找不到工作。",

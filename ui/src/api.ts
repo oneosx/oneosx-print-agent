@@ -326,6 +326,12 @@ export interface Printer {
   protocol?: NetworkProtocol;
 }
 
+/** Mirrors `HiddenPrinter` in `crates/agent`: a system printer hidden from the agent. */
+export interface HiddenPrinter {
+  id: string;
+  name: string;
+}
+
 /** Mirrors `NewNetworkPrinter` in `crates/agent`. */
 export interface NewNetworkPrinter {
   name: string;
@@ -577,8 +583,18 @@ export function updatePrinter(id: string, update: PrinterUpdate): Promise<Printe
   return call("update_printer", { id, update });
 }
 
+/** Deletes a network printer; a system printer is hidden instead (the OS keeps it). */
 export async function removePrinter(id: string): Promise<void> {
   await call<null>("remove_printer", { id });
+}
+
+/** Hidden system printers the OS still lists. Refetch on `printers` events. */
+export function hiddenPrinters(): Promise<HiddenPrinter[]> {
+  return call("list_hidden_printers");
+}
+
+export async function restorePrinter(id: string): Promise<void> {
+  await call<null>("restore_printer", { id });
 }
 
 /** `null` clears the user choice; the OS default printer applies again. */

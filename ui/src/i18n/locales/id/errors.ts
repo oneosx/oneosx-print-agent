@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "Printer dijeda.",
   printer_error: "Printer bermasalah. Periksa kertas dan penutup.",
   unsupported_language: "Printer ini tidak bisa mencetak konten ini.",
-  system_printer_read_only: "Printer sistem tidak bisa dihapus atau diganti namanya.",
+  system_printer_read_only: "Nama dan alamat printer sistem tidak bisa diubah.",
   invalid_printer_config: "Pengaturan printer tidak valid.",
   media_required: "Atur ukuran kertas di pengaturan printer dulu.",
   job_not_found: "Tugas tidak ditemukan.",

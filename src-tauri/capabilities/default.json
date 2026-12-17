@@ -6,6 +6,10 @@
   "permissions": [
     "core:default",
     "core:window:allow-set-theme",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://oneosx.com/*" }, { "url": "https://github.com/oneosx/*" }]
+    },
     "allow-get-overview",
     "allow-list-printers",
     "allow-get-capabilities",
@@ -13,6 +17,8 @@
     "allow-discover-printers",
     "allow-update-printer",
     "allow-remove-printer",
+    "allow-list-hidden-printers",
+    "allow-restore-printer",
     "allow-set-default-printer",
     "allow-test-print",
     "allow-list-jobs",

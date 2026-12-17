@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "Máy in đã tạm dừng.",
   printer_error: "Máy in gặp lỗi. Kiểm tra giấy và nắp máy.",
   unsupported_language: "Máy in này không in được nội dung này.",
-  system_printer_read_only: "Không thể xóa hay đổi tên máy in hệ thống.",
+  system_printer_read_only: "Không thể đổi tên hay địa chỉ máy in hệ thống.",
   invalid_printer_config: "Thiết lập máy in không hợp lệ.",
   media_required: "Hãy điền khổ giấy trong thiết lập máy in trước.",
   job_not_found: "Không tìm thấy lệnh in.",

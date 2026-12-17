@@ -5,6 +5,7 @@
 
 import {
   CircleHelp,
+  Info,
   LayoutDashboard,
   ListOrdered,
   PanelLeftClose,
@@ -33,6 +34,7 @@ const NAV: readonly { page: Page; label: DesktopMessageKey; icon: LucideIcon }[]
   { page: "logs", label: "navLogs", icon: ScrollText },
   { page: "help", label: "navHelp", icon: CircleHelp },
   { page: "settings", label: "navSettings", icon: SettingsIcon },
+  { page: "about", label: "navAbout", icon: Info },
 ];
 
 const STORAGE_KEY = "oneosx.sidebar";

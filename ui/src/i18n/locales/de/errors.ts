@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "Drucker ist angehalten.",
   printer_error: "Druckerfehler. Papier und Abdeckung prüfen.",
   unsupported_language: "Dieser Drucker kann diesen Inhalt nicht drucken.",
-  system_printer_read_only: "Systemdrucker können nicht entfernt oder umbenannt werden.",
+  system_printer_read_only: "Name und Adresse von Systemdruckern lassen sich nicht ändern.",
   invalid_printer_config: "Ungültige Druckereinstellungen.",
   media_required: "Zuerst die Papiergröße in den Druckereinstellungen festlegen.",
   job_not_found: "Auftrag nicht gefunden.",

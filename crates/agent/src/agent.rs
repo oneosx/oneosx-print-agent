@@ -21,7 +21,9 @@ use crate::events::Event;
 use crate::ids;
 use crate::job::{JobContent, JobRecord, JobRequest, Source};
 use crate::model::{Capabilities, UiLanguage, deserialize_nullable};
-use crate::printers::{Ipp, IppClient, NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate};
+use crate::printers::{
+    HiddenPrinter, Ipp, IppClient, NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate,
+};
 use crate::queue::JobStore;
 use crate::render::HtmlRenderer;
 use crate::server::{self, DEFAULT_PORTS, ServerHandle};
@@ -599,10 +601,27 @@ impl Agent {
         Ok(discovery::merge(found, &config.network_printers))
     }
 
-    /// Errors: `system_printer_read_only` for system printers,
-    /// `printer_not_found`.
+    /// Deletes a network printer. A system printer cannot be deleted by
+    /// the agent, so it is hidden instead: left out of every printer list
+    /// and refused for jobs until [`Agent::restore_printer`]; the OS keeps
+    /// it. Clears the default printer and a system printer's profile
+    /// override when they refer to it.
+    ///
+    /// Errors: `printer_not_found`.
     pub fn remove_printer(&self, id: &str) -> Result<(), AgentError> {
         self.inner.remove_printer(id)
+    }
+
+    /// Hidden system printers the OS still reports, for an admin UI to
+    /// offer restoring them. Changes come with a `printers` event.
+    pub fn hidden_printers(&self) -> Vec<HiddenPrinter> {
+        self.inner.hidden_printers()
+    }
+
+    /// Shows a hidden system printer again.
+    /// Errors: `printer_not_found` when `id` is not hidden.
+    pub fn restore_printer(&self, id: &str) -> Result<(), AgentError> {
+        self.inner.restore_printer(id)
     }
 
     /// Document capabilities of a printer. RAW network printers accept
@@ -961,6 +980,135 @@ mod tests {
             t.agent.bluetooth() == advertising(&name, 0)
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn hidden_system_printers_leave_the_agent_until_restored() {
+        use crate::job::JobContent;
+        use crate::model::{CommandLanguage, PrinterProfile, PrinterState};
+
+        let t = TestAgent::start(FakeSystem::new(&[
+            ("Printer A", PrinterState::Ready),
+            ("Printer B", PrinterState::Ready),
+        ]))
+        .await;
+        let a = ids::system_printer_id("Printer A");
+        let b = ids::system_printer_id("Printer B");
+        let job = |printer: Option<&str>| JobRequest {
+            printer: printer.map(str::to_owned),
+            content: JobContent::Raw {
+                data: "eA==".to_owned(),
+            },
+            copies: None,
+            idempotency_key: None,
+            document_name: None,
+            options: None,
+        };
+        let zpl = PrinterProfile {
+            language: CommandLanguage::Zpl,
+            ..PrinterProfile::default()
+        };
+        t.agent
+            .update_printer(
+                &b,
+                PrinterUpdate {
+                    profile: Some(zpl.clone()),
+                    ..PrinterUpdate::default()
+                },
+            )
+            .unwrap();
+        t.agent.set_default_printer(Some(&b)).unwrap();
+        let mut events = t.agent.subscribe();
+
+        // Hiding the chosen default clears it and drops its profile.
+        t.agent.remove_printer(&b).unwrap();
+        let ids_of =
+            |agent: &Agent| -> Vec<String> { agent.printers().into_iter().map(|p| p.id).collect() };
+        assert_eq!(ids_of(&t.agent), std::slice::from_ref(&a));
+        assert_eq!(t.agent.settings().default_printer, None);
+        assert!(!lock(&t.agent.inner().config).profiles.contains_key(&b));
+        assert_eq!(
+            t.agent.hidden_printers(),
+            [HiddenPrinter {
+                id: b.clone(),
+                name: "Printer B".to_owned(),
+            }]
+        );
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        assert!(matches!(
+            &seen[..],
+            [Event::Settings { .. }, Event::Printers { .. }]
+        ));
+        for err in [
+            t.agent.submit(job(Some(&b)), Source::Local).unwrap_err(),
+            t.agent.capabilities(&b).unwrap_err(),
+            t.agent.test_page(&b).unwrap_err(),
+            t.agent.set_default_printer(Some(&b)).unwrap_err(),
+            t.agent.remove_printer(&b).unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::PrinterNotFound);
+        }
+
+        // A hidden OS default leaves no default, not another printer.
+        t.agent.remove_printer(&a).unwrap();
+        assert!(t.agent.printers().is_empty());
+        let err = t.agent.submit(job(None), Source::Local).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PrinterNotFound);
+        t.agent.restore_printer(&b).unwrap();
+        let printers = t.agent.printers();
+        assert_eq!(printers.len(), 1);
+        assert!(!printers[0].is_default);
+        assert_eq!(printers[0].profile, PrinterProfile::default());
+        let err = t.agent.submit(job(None), Source::Local).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PrinterNotFound);
+
+        // Restoring announces the list and brings the OS default back.
+        let mut events = t.agent.subscribe();
+        t.agent.restore_printer(&a).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Printers { .. })));
+        assert_eq!(ids_of(&t.agent), [a.clone(), b.clone()]);
+        assert!(t.agent.printers()[0].is_default);
+        assert!(t.agent.hidden_printers().is_empty());
+        assert_eq!(
+            t.agent.restore_printer(&a).unwrap_err().code,
+            ErrorCode::PrinterNotFound
+        );
+        t.agent.submit(job(None), Source::Local).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hidden_printers_survive_restarts_and_absence() {
+        use crate::model::PrinterState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = ids::system_printer_id("Printer A");
+        {
+            let t = TestAgent::start(FakeSystem::new(&[("Printer A", PrinterState::Ready)])).await;
+            t.agent.remove_printer(&a).unwrap();
+            std::fs::copy(
+                t.dir.path().join("config.json"),
+                dir.path().join("config.json"),
+            )
+            .unwrap();
+        }
+        // The OS no longer lists it: not offered for restore, still hidden.
+        let t = TestAgent::start_in(FakeSystem::new(&[]), dir).await;
+        assert!(t.agent.hidden_printers().is_empty());
+        assert!(lock(&t.agent.inner().config).hidden_printers.contains(&a));
+        let saved = std::fs::read_to_string(t.dir.path().join("config.json")).unwrap();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join("config.json"), saved).unwrap();
+        // It reappears hidden.
+        let t = TestAgent::start_in(
+            FakeSystem::new(&[("Printer A", PrinterState::Ready)]),
+            config,
+        )
+        .await;
+        assert!(t.agent.printers().is_empty());
+        assert_eq!(t.agent.hidden_printers().len(), 1);
     }
 
     #[test]

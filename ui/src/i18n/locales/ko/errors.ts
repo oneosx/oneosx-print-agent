@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "프린터가 일시 중지되었습니다.",
   printer_error: "프린터 오류입니다. 용지와 덮개를 확인하세요.",
   unsupported_language: "이 프린터는 이 내용을 지원하지 않습니다.",
-  system_printer_read_only: "시스템 프린터는 삭제하거나 이름을 바꿀 수 없습니다.",
+  system_printer_read_only: "시스템 프린터는 이름이나 주소를 바꿀 수 없습니다.",
   invalid_printer_config: "프린터 설정이 잘못되었습니다.",
   media_required: "먼저 프린터 설정에서 용지 크기를 입력하세요.",
   job_not_found: "작업을 찾을 수 없습니다.",

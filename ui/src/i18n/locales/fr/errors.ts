@@ -22,7 +22,7 @@ const messages = {
   printer_paused: "L'imprimante est en pause.",
   printer_error: "Erreur de l'imprimante. Vérifiez le papier et le capot.",
   unsupported_language: "Cette imprimante ne peut pas imprimer ce contenu.",
-  system_printer_read_only: "Les imprimantes système ne peuvent être ni supprimées ni renommées.",
+  system_printer_read_only: "Les imprimantes système ne peuvent être ni renommées ni changées d'adresse.",
   invalid_printer_config: "Réglages d'imprimante non valides.",
   media_required: "Définissez d'abord le format du papier dans les réglages de l'imprimante.",
   job_not_found: "Tâche introuvable.",

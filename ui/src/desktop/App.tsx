@@ -2,6 +2,7 @@ import { TriangleAlert } from "lucide-react";
 import { useState } from "react";
 
 import { t } from "../i18n/desktop";
+import { AboutPage } from "./AboutPage";
 import { AccessPage } from "./AccessPage";
 import { HelpPage } from "./HelpPage";
 import { JobsPage } from "./JobsPage";
@@ -15,7 +16,7 @@ import { StoreProvider, useStore } from "./store";
 import { ToastProvider } from "./toast";
 import { ErrorMessage } from "./ui";
 
-const PAGES = ["overview", "printers", "jobs", "access", "logs", "help", "settings"] as const;
+const PAGES = ["overview", "printers", "jobs", "access", "logs", "help", "settings", "about"] as const;
 export type Page = (typeof PAGES)[number];
 
 // Kept for the window's lifetime so a reload (e.g. after changing the
@@ -77,6 +78,7 @@ function Shell() {
           {page === "logs" && <LogsPage />}
           {page === "help" && <HelpPage onNavigate={setPage} />}
           {page === "settings" && <SettingsPage />}
+          {page === "about" && <AboutPage />}
         </div>
       </main>
     </div>

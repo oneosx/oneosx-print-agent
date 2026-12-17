@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "A impressora está pausada.",
   printer_error: "Erro na impressora. Verifique o papel e a tampa.",
   unsupported_language: "Esta impressora não pode imprimir este conteúdo.",
-  system_printer_read_only: "Impressoras do sistema não podem ser excluídas nem renomeadas.",
+  system_printer_read_only: "Impressoras do sistema não podem ser renomeadas nem mudar de endereço.",
   invalid_printer_config: "Configurações de impressora inválidas.",
   media_required: "Defina primeiro o tamanho do papel nas configurações da impressora.",
   job_not_found: "Trabalho não encontrado.",

@@ -2,17 +2,10 @@ import { KeyRound, LogOut } from "lucide-react";
 import { useId, useState, type ReactNode, type SubmitEvent } from "react";
 
 import { changeAdminPassword, logout, serverMode, type SettingsUpdate } from "../api";
-import {
-  getStoredLanguage,
-  isLang,
-  LANGUAGES,
-  languageName,
-  resolveLanguage,
-  setStoredLanguage,
-  type Lang,
-} from "../i18n";
+import { getStoredLanguage, setStoredLanguage, type Lang } from "../i18n";
 import { t } from "../i18n/desktop";
 import { useAction } from "./hooks";
+import { LANGUAGE_OPTIONS } from "./language";
 import { NewPasswordFields, PasswordInput, validateNewPassword } from "./password";
 import { bluetoothText, bluetoothTone } from "./status";
 import { useStore } from "./store";
@@ -306,19 +299,12 @@ function LanguageRow() {
           aria-labelledby={titleId}
           className="w-56 max-w-full"
           value={current ?? ""}
+          options={LANGUAGE_OPTIONS}
           disabled={(!serverMode && !state.settings) || save.busy}
-          onChange={(event) => {
-            const value = event.target.value;
-            void save.run(isLang(value) ? value : null);
+          onChange={(value) => {
+            void save.run(value === "" ? null : value);
           }}
-        >
-          <option value="">{t("languageSystem", { language: languageName(resolveLanguage(null)) })}</option>
-          {LANGUAGES.map(({ tag, name }) => (
-            <option key={tag} value={tag} lang={tag}>
-              {name}
-            </option>
-          ))}
-        </Select>
+        />
       </Row>
       <ErrorMessage error={save.error} detail className="-mt-1 px-5 pb-4" />
     </div>
@@ -362,13 +348,12 @@ function ToggleRow({
 function InfoCard() {
   const { state } = useStore();
   const dataDirId = useId();
-  const versionId = useId();
 
   if (state.overviewLoad.status === "error") return <LoadError error={state.overviewLoad.error} />;
   const info = state.info;
 
   return (
-    <Card className="divide-y divide-line">
+    <Card>
       <div className="flex flex-col gap-2 px-5 py-4">
         <div className="flex items-center gap-2">
           <h2 id={dataDirId} className="text-sm leading-5 font-medium text-fg">
@@ -392,13 +377,6 @@ function InfoCard() {
           </LoadingRegion>
         )}
       </div>
-      <Row titleId={versionId} title={t("versionTitle")}>
-        {info ? (
-          <span className="font-mono text-[13px] text-fg-muted tabular-nums select-all">{info.version}</span>
-        ) : (
-          <Skeleton className="h-4 w-12" />
-        )}
-      </Row>
     </Card>
   );
 }

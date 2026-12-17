@@ -1610,7 +1610,7 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidPrinterConfig);
+        assert_eq!(err.code, ErrorCode::SystemPrinterReadOnly);
     }
 
     #[tokio::test]

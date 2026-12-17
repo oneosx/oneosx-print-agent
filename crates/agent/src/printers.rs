@@ -87,6 +87,15 @@ pub struct Printer {
     pub address: Option<String>,
 }
 
+/// A system printer the user hid from the agent. The OS keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenPrinter {
+    pub id: String,
+    /// Display name as the OS reports it.
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewNetworkPrinter {
@@ -239,12 +248,20 @@ impl NetworkPrinterConfig {
 }
 
 pub(crate) fn is_network_id(id: &str) -> bool {
-    id.strip_prefix("net-").is_some_and(|hex| {
-        hex.len() == 12
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    id.strip_prefix("net-").is_some_and(is_id_hex)
+}
+
+/// Whether `id` has the shape of [`ids::system_printer_id`].
+pub(crate) fn is_system_id(id: &str) -> bool {
+    id.strip_prefix("sys-").is_some_and(is_id_hex)
+}
+
+/// 12 lowercase hex chars: the random or hashed part of a printer id.
+fn is_id_hex(hex: &str) -> bool {
+    hex.len() == 12
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A lowercase hex SHA-256 digest.
@@ -606,9 +623,12 @@ pub(crate) struct ResolvedPrinter {
     pub protocol: Option<NetworkProtocol>,
 }
 
+/// The printers the agent offers: hidden system printers are left out, and
+/// a hidden OS default leaves no default rather than another printer.
 fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
+    let visible = |p: &&SystemEntry| !config.hidden_printers.contains(&p.id);
     let exists = |id: &str| {
-        cache.system.iter().any(|p| p.id == id)
+        cache.system.iter().filter(visible).any(|p| p.id == id)
             || config.network_printers.iter().any(|p| p.id == id)
     };
     let default_id = config
@@ -620,9 +640,10 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
                 .system
                 .iter()
                 .find(|p| p.is_default)
+                .filter(visible)
                 .map(|p| p.id.as_str())
         });
-    let system = cache.system.iter().map(|p| Printer {
+    let system = cache.system.iter().filter(visible).map(|p| Printer {
         id: p.id.clone(),
         name: p.display_name.clone(),
         kind: PrinterKind::System,
@@ -731,6 +752,13 @@ impl Inner {
                     name: p.name.clone(),
                 })
         }
+    }
+
+    /// Emits a `printers` event even when the visible list is unchanged:
+    /// hiding and restoring also change the hidden list UIs show.
+    fn announce_printers(&self) {
+        lock(&self.printers).published = None;
+        self.publish_printers();
     }
 
     /// Emits a `printers` event when the list differs from the last one
@@ -1052,12 +1080,14 @@ impl Inner {
         } else {
             self.find_printer(id)?;
             if name.is_some() {
-                return Err(invalid_config(
+                return Err(AgentError::new(
+                    ErrorCode::SystemPrinterReadOnly,
                     "system printer names come from the operating system",
                 ));
             }
             if update.changes_connection() {
-                return Err(invalid_config(
+                return Err(AgentError::new(
+                    ErrorCode::SystemPrinterReadOnly,
                     "system printers are reached through the operating system",
                 ));
             }
@@ -1072,19 +1102,23 @@ impl Inner {
         self.find_printer(id)
     }
 
+    /// Deletes a network printer, or hides a system printer from the agent
+    /// (the OS keeps it; [`Inner::restore_printer`] shows it again).
     pub(crate) fn remove_printer(&self, id: &str) -> Result<(), AgentError> {
-        if !is_network_id(id) {
+        let network = is_network_id(id);
+        if !network {
             self.find_printer(id)?;
-            return Err(AgentError::new(
-                ErrorCode::SystemPrinterReadOnly,
-                "system printers are managed by the operating system",
-            ));
         }
         let cleared_default = self.update_config(|config| {
-            let before = config.network_printers.len();
-            config.network_printers.retain(|p| p.id != id);
-            if config.network_printers.len() == before {
-                return Err(not_found(id));
+            if network {
+                let before = config.network_printers.len();
+                config.network_printers.retain(|p| p.id != id);
+                if config.network_printers.len() == before {
+                    return Err(not_found(id));
+                }
+            } else {
+                config.hidden_printers.insert(id.to_owned());
+                config.profiles.remove(id);
             }
             let cleared = config.default_printer.as_deref() == Some(id);
             if cleared {
@@ -1092,14 +1126,49 @@ impl Inner {
             }
             Ok(cleared)
         })?;
-        lock(&self.printers).forget_network(id);
-        tracing::info!(printer = %id, "network printer removed");
+        if network {
+            lock(&self.printers).forget_network(id);
+            tracing::info!(printer = %id, "network printer removed");
+        } else {
+            tracing::info!(printer = %id, "system printer hidden");
+        }
         if cleared_default {
             self.emit(Event::Settings {
                 settings: self.settings(),
             });
         }
-        self.publish_printers();
+        self.announce_printers();
+        Ok(())
+    }
+
+    /// Hidden system printers the OS still reports. Ids it no longer lists
+    /// stay hidden in the configuration in case the printer comes back.
+    pub(crate) fn hidden_printers(&self) -> Vec<HiddenPrinter> {
+        let config = lock(&self.config);
+        let cache = lock(&self.printers);
+        cache
+            .system
+            .iter()
+            .filter(|p| config.hidden_printers.contains(&p.id))
+            .map(|p| HiddenPrinter {
+                id: p.id.clone(),
+                name: p.display_name.clone(),
+            })
+            .collect()
+    }
+
+    /// Shows a hidden system printer again. Errors: `printer_not_found`
+    /// when `id` is not hidden.
+    pub(crate) fn restore_printer(&self, id: &str) -> Result<(), AgentError> {
+        self.update_config(|config| {
+            if config.hidden_printers.remove(id) {
+                Ok(())
+            } else {
+                Err(not_found(id))
+            }
+        })?;
+        tracing::info!(printer = %id, "system printer restored");
+        self.announce_printers();
         Ok(())
     }
 
@@ -1385,6 +1454,15 @@ mod tests {
         assert_eq!(unreachable.details, vec![StatusDetail::Unreachable]);
         let pin = ipp_failure_status(&AgentError::new(ErrorCode::TlsPinMismatch, ""));
         assert_eq!(pin.state, PrinterState::Error);
+    }
+
+    #[test]
+    fn printer_id_shapes() {
+        assert!(is_system_id(&ids::system_printer_id("Gprinter GP-1134T")));
+        assert!(is_network_id("net-0123456789ab"));
+        for bad in ["net-0123456789ab", "sys-0123456789AB", "sys-0123", "sys-"] {
+            assert!(!is_system_id(bad), "{bad:?}");
+        }
     }
 
     #[test]

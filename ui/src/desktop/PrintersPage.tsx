@@ -1,11 +1,13 @@
 import {
   ChevronDown,
+  EyeOff,
   FileOutput,
   Network,
   Pencil,
   Plus,
   Printer as PrinterIcon,
   Radar,
+  RotateCcw,
   Star,
   StarOff,
   Trash2,
@@ -15,10 +17,12 @@ import { useEffect, useId, useRef, useState, type SubmitEvent } from "react";
 import {
   discoverPrinters,
   getCapabilities,
+  hiddenPrinters,
   toIpcError,
   type Capabilities,
   type CommandLanguage,
   type DiscoveredPrinter,
+  type HiddenPrinter,
   type IpcError,
   type Media,
   type NetworkProtocol,
@@ -67,14 +71,19 @@ function mediaKindOf(media: Media | undefined): MediaKind {
   return media.heightMm === undefined ? "roll" : "label";
 }
 
-type DialogState = { kind: "add" } | { kind: "edit"; printer: Printer } | { kind: "remove"; printer: Printer } | null;
+type DialogState = { kind: "add" } | { kind: "edit" | "remove"; printer: Printer } | null;
 
 export function PrintersPage() {
   const { state, actions } = useStore();
   const [dialog, setDialog] = useState<DialogState>(null);
+  // Kept after closing so the confirmation keeps its copy while it fades out.
+  const [removing, setRemoving] = useState<Printer | null>(null);
+  const hidden = useHiddenPrinters(state.printers);
   const close = () => {
     setDialog(null);
   };
+  // The agent cannot delete system printers; it hides them instead.
+  const hiding = removing?.kind === "system";
 
   return (
     <>
@@ -126,12 +135,14 @@ export function PrintersPage() {
                 setDialog({ kind: "edit", printer });
               }}
               onRemove={() => {
+                setRemoving(printer);
                 setDialog({ kind: "remove", printer });
               }}
             />
           ))}
         </ul>
       )}
+      {state.printersLoad.status === "ready" && <HiddenPrinters printers={hidden} />}
 
       <PrinterDialog
         open={dialog?.kind === "add" || dialog?.kind === "edit"}
@@ -140,14 +151,107 @@ export function PrintersPage() {
       />
       <ConfirmDialog
         open={dialog?.kind === "remove"}
-        icon={Trash2}
-        title={t("removePrinterTitle")}
-        message={dialog?.kind === "remove" ? t("removePrinterMessage", { name: dialog.printer.name }) : ""}
-        confirmLabel={t("remove")}
+        icon={hiding ? EyeOff : Trash2}
+        title={hiding ? t("hidePrinterTitle") : t("removePrinterTitle")}
+        message={
+          removing
+            ? t(hiding ? "hidePrinterMessage" : "removePrinterMessage", {
+                name: removing.name,
+              })
+            : ""
+        }
+        confirmLabel={hiding ? t("hide") : t("remove")}
         onConfirm={() => (dialog?.kind === "remove" ? actions.removePrinter(dialog.printer.id) : Promise.resolve())}
         onClose={close}
       />
     </>
+  );
+}
+
+/**
+ * Hidden system printers the OS still lists. Hiding and restoring always
+ * emit a `printers` event, so the list is refetched whenever the printers
+ * change.
+ */
+function useHiddenPrinters(printers: readonly Printer[]): HiddenPrinter[] {
+  const [hidden, setHidden] = useState<HiddenPrinter[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    void hiddenPrinters().then(
+      (list) => {
+        if (active) setHidden(list);
+      },
+      () => {
+        // Keep the last list; the next `printers` event fetches again.
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [printers]);
+
+  return hidden;
+}
+
+/** A quiet disclosure under the list for showing hidden printers again. */
+function HiddenPrinters({ printers }: { printers: HiddenPrinter[] }) {
+  const { actions } = useStore();
+  const [expanded, setExpanded] = useState(false);
+  const [restoring, setRestoring] = useState<string | null>(null);
+  const restore = useAction(actions.restorePrinter);
+  const listId = useId();
+
+  if (printers.length === 0) return null;
+
+  return (
+    <div className="mt-4">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={listId}
+        onClick={() => {
+          setExpanded((open) => !open);
+        }}
+        className="focus-ring -ml-1.5 inline-flex h-7 cursor-default items-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-fg-muted transition-colors duration-150 hover:text-fg"
+      >
+        <EyeOff className="size-3.5" strokeWidth={1.9} aria-hidden />
+        {t("hiddenPrinters", { count: printers.length })}
+        <ChevronDown
+          className={`size-3.5 transition-transform duration-150 ${expanded ? "rotate-180" : ""}`}
+          strokeWidth={1.9}
+          aria-hidden
+        />
+      </button>
+      {expanded && (
+        <Card className="mt-2">
+          <ul id={listId} className="divide-y divide-line">
+            {printers.map((printer) => (
+              <li key={printer.id} className="flex items-center gap-3 py-1.5 pr-2 pl-4">
+                <PrinterIcon className="size-4 shrink-0 text-fg-subtle" strokeWidth={1.8} aria-hidden />
+                <span className="min-w-0 flex-1 truncate text-sm text-fg-muted" title={printer.name}>
+                  {printer.name}
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={RotateCcw}
+                  busy={restore.busy && restoring === printer.id}
+                  disabled={restore.busy}
+                  onClick={() => {
+                    setRestoring(printer.id);
+                    void restore.run(printer.id);
+                  }}
+                >
+                  {t("restore")}
+                </Button>
+              </li>
+            ))}
+          </ul>
+          {restore.error && <ErrorMessage error={restore.error} className="border-t border-line px-4 py-3" />}
+        </Card>
+      )}
+    </div>
   );
 }
 
@@ -297,11 +401,9 @@ function PrinterCard({
           <Button size="sm" variant="ghost" icon={Pencil} onClick={onEdit}>
             {t("edit")}
           </Button>
-          {printer.kind === "network" && (
-            <Button size="sm" variant="dangerGhost" icon={Trash2} onClick={onRemove}>
-              {t("remove")}
-            </Button>
-          )}
+          <Button size="sm" variant="dangerGhost" icon={Trash2} onClick={onRemove}>
+            {t("remove")}
+          </Button>
           {showTestHint && (
             <span id={hintId} className="ml-auto pr-1 text-xs text-fg-subtle">
               {t("testPrintUnsupported")}
@@ -739,20 +841,12 @@ function PrinterForm({
             <Select
               {...control}
               value={language}
-              onChange={(e) => {
-                const next = LANGUAGES.find((l) => l === e.target.value);
-                if (next) {
-                  setLanguage(next);
-                  setProfileTouched(true);
-                }
+              options={LANGUAGES.map((l) => ({ value: l, label: t(`language.${l}`) }))}
+              onChange={(next) => {
+                setLanguage(next);
+                setProfileTouched(true);
               }}
-            >
-              {LANGUAGES.map((l) => (
-                <option key={l} value={l}>
-                  {t(`language.${l}`)}
-                </option>
-              ))}
-            </Select>
+            />
           )}
         </Field>
         <div className="grid grid-cols-2 gap-3">

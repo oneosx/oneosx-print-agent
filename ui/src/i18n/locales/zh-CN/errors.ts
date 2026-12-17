@@ -19,7 +19,7 @@ const messages = {
   printer_paused: "打印机已暂停。",
   printer_error: "打印机故障，请检查纸张和机盖。",
   unsupported_language: "这台打印机不支持该内容。",
-  system_printer_read_only: "系统打印机不能删除或改名。",
+  system_printer_read_only: "系统打印机不能改名或改地址。",
   invalid_printer_config: "打印机设置有误。",
   media_required: "请先在打印机设置里填写纸张尺寸。",
   job_not_found: "找不到任务。",

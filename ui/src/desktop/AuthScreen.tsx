@@ -6,9 +6,10 @@ import { useId, useState, type SubmitEvent } from "react";
 
 import { getAdminSession, login, setupAdmin, type IpcError } from "../api";
 import logoUrl from "../assets/logo.svg";
-import { getStoredLanguage, isLang, LANGUAGES, languageName, resolveLanguage, setStoredLanguage } from "../i18n";
+import { getStoredLanguage, setStoredLanguage } from "../i18n";
 import { t } from "../i18n/desktop";
 import { useAction } from "./hooks";
+import { LANGUAGE_OPTIONS } from "./language";
 import { NewPasswordFields, PasswordInput, validateNewPassword } from "./password";
 import { THEME_OPTIONS, useThemePreference } from "./theme";
 import { Button, Card, ErrorMessage, Field, INPUT_CLASS, SegmentedControl, Select } from "./ui";
@@ -182,19 +183,12 @@ function LanguageSelect() {
         id={id}
         className="w-48"
         value={getStoredLanguage() ?? ""}
-        onChange={(event) => {
-          const value = event.target.value;
-          setStoredLanguage(isLang(value) ? value : null);
+        options={LANGUAGE_OPTIONS}
+        onChange={(value) => {
+          setStoredLanguage(value === "" ? null : value);
           location.reload();
         }}
-      >
-        <option value="">{t("languageSystem", { language: languageName(resolveLanguage(null)) })}</option>
-        {LANGUAGES.map(({ tag, name }) => (
-          <option key={tag} value={tag} lang={tag}>
-            {name}
-          </option>
-        ))}
-      </Select>
+      />
     </>
   );
 }

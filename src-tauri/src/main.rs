@@ -59,6 +59,9 @@ fn main() {
             MacosLauncher::LaunchAgent,
             Some(vec![AUTOSTART_ARG]),
         ))
+        // External links (About page) open in the system browser; the
+        // capability limits it to the project's own https URLs.
+        .plugin(tauri_plugin_opener::init())
         .manage(log_tail.clone())
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -115,6 +118,8 @@ fn main() {
             commands::discover_printers,
             commands::update_printer,
             commands::remove_printer,
+            commands::list_hidden_printers,
+            commands::restore_printer,
             commands::set_default_printer,
             commands::test_print,
             commands::list_jobs,

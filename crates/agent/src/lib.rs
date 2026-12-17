@@ -43,7 +43,9 @@ pub use bluetooth::BluetoothStatus;
 pub use discovery::DiscoveredPrinter;
 pub use events::Event;
 pub use job::{ContentType, JobContent, JobRecord, JobRequest, JobState, Source};
-pub use printers::{NetworkProtocol, NewNetworkPrinter, Printer, PrinterKind, PrinterUpdate};
+pub use printers::{
+    HiddenPrinter, NetworkProtocol, NewNetworkPrinter, Printer, PrinterKind, PrinterUpdate,
+};
 pub use server::DEFAULT_PORTS;
 
 /// Identifies this service in `/api/v1/health`; the JS SDK uses it to tell the

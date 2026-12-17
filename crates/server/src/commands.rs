@@ -104,6 +104,11 @@ pub async fn invoke(
             let Id { id } = parse(args)?;
             json(agent.remove_printer(&id)?)
         }
+        "list_hidden_printers" => json(agent.hidden_printers()),
+        "restore_printer" => {
+            let Id { id } = parse(args)?;
+            json(agent.restore_printer(&id)?)
+        }
         "set_default_printer" => {
             let OptionalId { id } = parse(args)?;
             json(agent.set_default_printer(id.as_deref())?)

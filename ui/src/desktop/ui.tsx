@@ -1,16 +1,18 @@
 // Shared presentational building blocks of the desktop window. Colors come
 // from the semantic tokens in `index.css`, so every piece works in both themes.
 
-import { ChevronDown, CircleAlert, LoaderCircle, X, type LucideIcon } from "lucide-react";
+import { Check, ChevronDown, CircleAlert, LoaderCircle, X, type LucideIcon } from "lucide-react";
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
+  useState,
   type ButtonHTMLAttributes,
   type KeyboardEvent,
   type ReactNode,
-  type SelectHTMLAttributes,
 } from "react";
+import { createPortal } from "react-dom";
 
 import type { IpcError } from "../api";
 import { t } from "../i18n/desktop";
@@ -296,17 +298,313 @@ export function Field({
   );
 }
 
-/** Native select (keyboard and screen-reader behavior for free) styled like the inputs. */
-export function Select({ className = "", children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
+export interface SelectOption<V extends string> {
+  value: V;
+  label: string;
+  /** Language of the label, e.g. a language shown by its own name. */
+  lang?: string;
+}
+
+/** Gap between the field and its list. */
+const LIST_GAP = 4;
+/** Minimum distance between the list and the window edges. */
+const LIST_MARGIN = 8;
+const LIST_MAX_HEIGHT = 288;
+/** The list's inner padding (`p-1`). */
+const LIST_PADDING = 4;
+/** Keys typed within this many ms extend the typeahead search. */
+const TYPEAHEAD_MS = 500;
+const PAGE_STEP = 10;
+
+/**
+ * Select-only combobox (WAI-ARIA pattern) styled like the inputs: the list is
+ * a themed popover instead of the system menu. Focus stays on the field; the
+ * active option is announced through `aria-activedescendant`. The list is
+ * portaled to the body, or into the open modal dialog holding the field (the
+ * top layer, where the rest of the page is inert), so no container clips it.
+ */
+export function Select<V extends string>({
+  value,
+  options,
+  onChange,
+  id,
+  className = "",
+  disabled = false,
+  "aria-label": ariaLabel,
+  "aria-labelledby": labelledBy,
+  "aria-describedby": describedBy,
+  "aria-invalid": invalid,
+}: {
+  value: V;
+  options: readonly SelectOption<V>[];
+  onChange: (value: V) => void;
+  id?: string;
+  className?: string;
+  disabled?: boolean;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
+  "aria-invalid"?: boolean;
+}) {
+  const listId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const typeahead = useRef({ text: "", at: Number.NEGATIVE_INFINITY });
+  // Set while open: where the list is portaled, and its name when the field
+  // is named by a <label> (which cannot name the list too).
+  const [popup, setPopup] = useState<{ host: HTMLElement; label: string | undefined } | null>(null);
+  const [active, setActive] = useState(0);
+  if (disabled && popup) setPopup(null);
+
+  const open = popup !== null;
+  const selectedIndex = options.findIndex((option) => option.value === value);
+  const selected = options[selectedIndex];
+  const last = options.length - 1;
+
+  useLayoutEffect(() => {
+    const button = trigger.current;
+    const listbox = list.current;
+    if (!popup || !button || !listbox) return;
+
+    // Below the field; above when it fits better there. Fixed to the viewport
+    // and re-placed on any scroll or resize.
+    const place = () => {
+      const rect = button.getBoundingClientRect();
+      const below = window.innerHeight - rect.bottom - LIST_GAP - LIST_MARGIN;
+      const above = rect.top - LIST_GAP - LIST_MARGIN;
+      const natural = Math.min(
+        listbox.scrollHeight + listbox.offsetHeight - listbox.clientHeight,
+        LIST_MAX_HEIGHT,
+      );
+      const flip = natural > below && above > below;
+      const style = listbox.style;
+      style.minWidth = `${String(rect.width)}px`;
+      style.maxHeight = `${String(Math.max(0, Math.min(natural, flip ? above : below)))}px`;
+      style.top = flip ? "" : `${String(rect.bottom + LIST_GAP)}px`;
+      style.bottom = flip ? `${String(window.innerHeight - rect.top + LIST_GAP)}px` : "";
+      style.transformOrigin = flip ? "bottom" : "top";
+      const left = Math.min(rect.left, window.innerWidth - LIST_MARGIN - listbox.offsetWidth);
+      style.left = `${String(Math.max(LIST_MARGIN, left))}px`;
+    };
+    place();
+
+    // Open with the selected option centered.
+    const current = listbox.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (current) listbox.scrollTop = current.offsetTop - (listbox.clientHeight - current.offsetHeight) / 2;
+
+    const onScroll = (event: Event) => {
+      if (event.target !== listbox) place();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Node && !button.contains(target) && !listbox.contains(target)) setPopup(null);
+    };
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", place);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", place);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [popup]);
+
+  const show = (index: number) => {
+    const button = trigger.current;
+    if (!button || disabled || options.length === 0) return;
+    setActive(Math.min(Math.max(index, 0), last));
+    const host = button.closest<HTMLElement>("dialog[open]") ?? document.body;
+    const named = ariaLabel !== undefined || labelledBy !== undefined;
+    const label = named ? undefined : (button.labels[0]?.textContent ?? undefined);
+    setPopup({ host, label });
+  };
+
+  const choose = (index: number) => {
+    const option = options[index];
+    setPopup(null);
+    trigger.current?.focus();
+    if (option && option.value !== value) onChange(option.value);
+  };
+
+  /** Scrolls the list just enough to show the option. */
+  const reveal = (index: number) => {
+    const listbox = list.current;
+    const item = listbox?.children[index];
+    if (!listbox || !(item instanceof HTMLElement)) return;
+    if (item.offsetTop - LIST_PADDING < listbox.scrollTop) {
+      listbox.scrollTop = item.offsetTop - LIST_PADDING;
+    } else if (item.offsetTop + item.offsetHeight + LIST_PADDING > listbox.scrollTop + listbox.clientHeight) {
+      listbox.scrollTop = item.offsetTop + item.offsetHeight + LIST_PADDING - listbox.clientHeight;
+    }
+  };
+
+  const move = (index: number) => {
+    const next = Math.min(Math.max(index, 0), last);
+    setActive(next);
+    reveal(next);
+  };
+
+  /** Index of the next option starting with the typed text, or -1. */
+  const search = (char: string, timeStamp: number, from: number): number => {
+    const state = typeahead.current;
+    state.text = timeStamp - state.at > TYPEAHEAD_MS ? char : state.text + char;
+    state.at = timeStamp;
+    const text = state.text.toLocaleLowerCase();
+    // Repeating one letter cycles through the options starting with it.
+    const first = text.charAt(0);
+    const cycling = text === first.repeat(text.length);
+    const query = cycling ? first : text;
+    const start = cycling ? from + 1 : from;
+    for (let i = 0; i < options.length; i++) {
+      const index = (start + i) % options.length;
+      if (options[index]?.label.toLocaleLowerCase().startsWith(query)) return index;
+    }
+    return -1;
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const { key } = event;
+    const printable = key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+    const from = Math.max(selectedIndex, 0);
+    if (!open) {
+      if (key === "ArrowDown" || key === "ArrowUp" || key === "Enter" || key === " ") show(from);
+      else if (key === "Home") show(0);
+      else if (key === "End") show(last);
+      else if (printable) {
+        const match = search(key, event.timeStamp, from);
+        show(match === -1 ? from : match);
+      } else return;
+      event.preventDefault();
+      return;
+    }
+    const typing = event.timeStamp - typeahead.current.at <= TYPEAHEAD_MS;
+    switch (key) {
+      case "ArrowDown":
+        move(active + 1);
+        break;
+      case "ArrowUp":
+        if (event.altKey) choose(active);
+        else move(active - 1);
+        break;
+      case "Home":
+        move(0);
+        break;
+      case "End":
+        move(last);
+        break;
+      case "PageDown":
+        move(active + PAGE_STEP);
+        break;
+      case "PageUp":
+        move(active - PAGE_STEP);
+        break;
+      case "Enter":
+        choose(active);
+        break;
+      case "Escape":
+        // Keep Esc from also closing a surrounding dialog or overlay.
+        event.stopPropagation();
+        setPopup(null);
+        break;
+      case "Tab":
+        setPopup(null);
+        return;
+      default: {
+        if (key === " " && !typing) {
+          choose(active);
+          break;
+        }
+        if (!printable) return;
+        const match = search(key, event.timeStamp, active);
+        if (match !== -1) move(match);
+      }
+    }
+    event.preventDefault();
+  };
+
   return (
     <span className={`relative block ${className}`}>
-      <select {...rest} className={`${INPUT_CLASS} cursor-default appearance-none pr-9`}>
-        {children}
-      </select>
+      <button
+        ref={trigger}
+        type="button"
+        id={id}
+        role="combobox"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        aria-activedescendant={open ? `${listId}-${String(active)}` : undefined}
+        aria-label={ariaLabel}
+        aria-labelledby={labelledBy}
+        aria-describedby={describedBy}
+        aria-invalid={invalid}
+        disabled={disabled}
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          // Like the system control: opens on press, focus stays on the field.
+          event.preventDefault();
+          event.currentTarget.focus();
+          if (open) setPopup(null);
+          else show(selectedIndex);
+        }}
+        onKeyDown={onKeyDown}
+        onBlur={() => {
+          setPopup(null);
+        }}
+        className={`${INPUT_CLASS} cursor-default pr-9 text-left`}
+      >
+        <span className="block truncate" lang={selected?.lang}>
+          {selected?.label}
+        </span>
+      </button>
       <ChevronDown
         className="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 text-fg-subtle"
         aria-hidden
       />
+      {popup &&
+        createPortal(
+          <div
+            ref={list}
+            id={listId}
+            role="listbox"
+            tabIndex={-1}
+            aria-label={ariaLabel ?? popup.label}
+            aria-labelledby={labelledBy}
+            // Clicks and scrollbar drags must not take focus from the field.
+            onMouseDown={(event) => {
+              event.preventDefault();
+            }}
+            className="fixed z-50 flex w-max max-w-[calc(100vw-1rem)] animate-popover-in flex-col overflow-y-auto overscroll-contain rounded-xl border border-line bg-overlay p-1 text-fg elevation-pop outline-none"
+          >
+            {options.map((option, index) => {
+              const isSelected = index === selectedIndex;
+              return (
+                <div
+                  key={option.value}
+                  id={`${listId}-${String(index)}`}
+                  role="option"
+                  aria-selected={isSelected}
+                  lang={option.lang}
+                  onPointerMove={() => {
+                    if (index !== active) setActive(index);
+                  }}
+                  onClick={() => {
+                    choose(index);
+                  }}
+                  className={`flex h-8 shrink-0 cursor-default items-center gap-3 rounded-lg pr-2 pl-2.5 text-sm select-none ${
+                    index === active ? "bg-surface-3/70 dark:bg-surface-3" : ""
+                  }`}
+                >
+                  <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                  <Check
+                    className={`size-4 shrink-0 text-accent dark:text-accent-text ${isSelected ? "" : "invisible"}`}
+                    strokeWidth={2.2}
+                    aria-hidden
+                  />
+                </div>
+              );
+            })}
+          </div>,
+          popup.host,
+        )}
     </span>
   );
 }
@@ -482,7 +780,9 @@ export function Dialog({
     // the close button, so opening by mouse shows no stray focus ring.
     const preferred =
       dialog.querySelector<HTMLElement>("[data-autofocus]") ??
-      dialog.querySelector<HTMLElement>("input:not([disabled]), select:not([disabled]), textarea:not([disabled])") ??
+      dialog.querySelector<HTMLElement>(
+        'input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [role="combobox"]:not([disabled])',
+      ) ??
       dialog.querySelector<HTMLElement>("[data-dialog-panel]");
     preferred?.focus();
     return () => {

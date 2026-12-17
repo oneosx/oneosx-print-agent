@@ -8,8 +8,8 @@ use oneosx_print_agent::error::{AgentError, ErrorCode};
 use oneosx_print_agent::logging::{LogLine, LogTail};
 use oneosx_print_agent::model::{Capabilities, UiLanguage, deserialize_nullable};
 use oneosx_print_agent::{
-    Agent, ApprovedOrigin, Device, DiscoveredPrinter, JobRecord, NewNetworkPrinter, OriginRequest,
-    Pairing, Printer, PrinterUpdate, Settings, SettingsUpdate,
+    Agent, ApprovedOrigin, Device, DiscoveredPrinter, HiddenPrinter, JobRecord, NewNetworkPrinter,
+    OriginRequest, Pairing, Printer, PrinterUpdate, Settings, SettingsUpdate,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _, State};
@@ -59,9 +59,20 @@ pub async fn discover_printers(
     admin::discover_printers(&agent, seconds).await
 }
 
+/// Deletes a network printer or hides a system printer.
 #[tauri::command]
 pub fn remove_printer(agent: State<'_, Agent>, id: String) -> Result<()> {
     agent.remove_printer(&id)
+}
+
+#[tauri::command]
+pub fn list_hidden_printers(agent: State<'_, Agent>) -> Vec<HiddenPrinter> {
+    agent.hidden_printers()
+}
+
+#[tauri::command]
+pub fn restore_printer(agent: State<'_, Agent>, id: String) -> Result<()> {
+    agent.restore_printer(&id)
 }
 
 #[tauri::command]

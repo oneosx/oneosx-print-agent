@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "プリンターが一時停止中です。",
   printer_error: "プリンターエラーです。用紙とカバーを確認してください。",
   unsupported_language: "このプリンターはこの内容に対応していません。",
-  system_printer_read_only: "システムプリンターは削除や名前の変更ができません。",
+  system_printer_read_only: "システムプリンターは名前やアドレスを変更できません。",
   invalid_printer_config: "プリンター設定が正しくありません。",
   media_required: "先にプリンター設定で用紙サイズを入力してください。",
   job_not_found: "ジョブが見つかりません。",

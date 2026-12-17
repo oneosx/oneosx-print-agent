@@ -16,6 +16,8 @@ const COMMANDS: &[&str] = &[
     "discover_printers",
     "update_printer",
     "remove_printer",
+    "list_hidden_printers",
+    "restore_printer",
     "set_default_printer",
     "test_print",
     "list_jobs",

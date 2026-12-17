@@ -4,7 +4,7 @@
 //! on Unix. A file that cannot be parsed is moved aside and replaced by
 //! defaults, so a damaged file never keeps the agent from starting.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -53,6 +53,10 @@ pub(crate) struct Config {
     /// Profile overrides of system printers, by printer id.
     #[serde(default)]
     pub profiles: BTreeMap<String, PrinterProfile>,
+    /// System printer ids the user hid from the agent. Kept while the OS
+    /// does not list them, so a printer that reappears stays hidden.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden_printers: BTreeSet<String>,
 }
 
 impl Default for Config {
@@ -68,6 +72,7 @@ impl Default for Config {
             devices: Vec::new(),
             network_printers: Vec::new(),
             profiles: BTreeMap::new(),
+            hidden_printers: BTreeSet::new(),
         }
     }
 }
@@ -138,6 +143,8 @@ impl Config {
                 id,
             )
         });
+        self.hidden_printers
+            .retain(|id| keep(printers::is_system_id(id), "hidden printer", id));
         self
     }
 }
@@ -339,6 +346,7 @@ mod tests {
                 media: None,
             },
         );
+        config.hidden_printers.insert("sys-0123456789ab".to_owned());
         config
     }
 
@@ -359,11 +367,13 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(raw["version"], 1);
         assert!(raw.get("language").is_none(), "{raw}");
+        assert!(raw.get("hiddenPrinters").is_none(), "{raw}");
 
         store.save(&config).unwrap();
         let raw: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(raw["language"], "pt-BR");
+        assert_eq!(raw["hiddenPrinters"][0], "sys-0123456789ab");
     }
 
     #[test]
@@ -461,6 +471,7 @@ mod tests {
         unpinned.id = "net-fffffffffffd".to_owned();
         unpinned.tls_pin = None;
         config.network_printers.push(unpinned);
+        config.hidden_printers.insert("net-0123456789ab".to_owned());
         let store = ConfigStore::new(dir.path());
         store.save(&config).unwrap();
         assert_eq!(store.load().unwrap(), sample());

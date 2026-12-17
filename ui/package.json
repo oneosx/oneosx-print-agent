@@ -11,6 +11,7 @@
   "dependencies": {
     "@oneosx/print-agent": "workspace:*",
     "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
     "lucide-react": "^1.92.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

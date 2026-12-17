@@ -294,6 +294,7 @@ export interface Actions {
   addNetworkPrinter: (printer: NewNetworkPrinter) => Promise<Printer>;
   updatePrinter: (id: string, update: PrinterUpdate) => Promise<Printer>;
   removePrinter: (id: string) => Promise<void>;
+  restorePrinter: (id: string) => Promise<void>;
   setDefaultPrinter: (id: string | null) => Promise<void>;
   testPrint: (id: string) => Promise<JobRecord>;
   cancelJob: (id: string) => Promise<JobRecord>;
@@ -320,6 +321,8 @@ function createActions(dispatch: Dispatch<Action>): Actions {
       await api.removePrinter(id);
       dispatch({ type: "printerRemoved", id });
     },
+    // The agent's `printers` event brings the restored printer.
+    restorePrinter: api.restorePrinter,
     async setDefaultPrinter(id) {
       await api.setDefaultPrinter(id);
       dispatch({ type: "defaultPrinterSet", id });

@@ -21,7 +21,7 @@ const messages = {
   printer_paused: "La impresora está en pausa.",
   printer_error: "Error de la impresora. Revisa el papel y la tapa.",
   unsupported_language: "Esta impresora no puede imprimir este contenido.",
-  system_printer_read_only: "Las impresoras del sistema no se pueden eliminar ni renombrar.",
+  system_printer_read_only: "Las impresoras del sistema no se pueden renombrar ni cambiar de dirección.",
   invalid_printer_config: "Ajustes de impresora no válidos.",
   media_required: "Primero define el tamaño del papel en los ajustes de la impresora.",
   job_not_found: "Trabajo no encontrado.",
