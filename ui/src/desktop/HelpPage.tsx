@@ -1,6 +1,7 @@
 import { Bluetooth, ChevronRight, Code, Wifi, type LucideIcon } from "lucide-react";
 import { useId } from "react";
 
+import { serverMode } from "../api";
 import { t, type DesktopMessageKey } from "../i18n/desktop";
 import type { Page } from "./App";
 import { CopyButton } from "./CopyButton";
@@ -24,7 +25,7 @@ export function HelpPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
           <PhoneRow
             icon={Wifi}
             title={t("helpPhoneLanTitle")}
-            text={t("helpPhoneLanText")}
+            text={serverMode ? t("helpPhoneLanTextServer") : t("helpPhoneLanText")}
             action={t("helpPhoneLanAction")}
             onAction={() => {
               onNavigate("access");
@@ -59,7 +60,8 @@ const FAQ: readonly (readonly [DesktopMessageKey, DesktopMessageKey])[] = [
   ["faqSubmittedQ", "faqSubmittedA"],
   ["faqOffsetQ", "faqOffsetA"],
   ["faqGarbledQ", "faqGarbledA"],
-  ["faqAutostartQ", "faqAutostartA"],
+  // The server runs as a system service; it has no autostart setting.
+  ...(serverMode ? [] : [["faqAutostartQ", "faqAutostartA"] as const]),
   ["faqPortQ", "faqPortA"],
 ];
 
@@ -113,10 +115,20 @@ function FaqItem({ question, answer }: { question: string; answer: string }) {
 }
 
 function SdkSnippet({ printerId }: { printerId: string | null }) {
+  // Pages elsewhere on the LAN reach the server at the address this page
+  // came from, with a device token from pairing instead of an origin prompt.
+  const connect = serverMode
+    ? [
+        `const agent = await connect({`,
+        `  baseUrl: ${JSON.stringify(location.origin)}, // ${t("sdkCommentServer")}`,
+        `  token, // ${t("sdkCommentToken")}`,
+        `});`,
+      ]
+    : [`const agent = await connect(); // ${t("sdkCommentConnect")}`];
   const lines = [
     `import { connect } from "@oneosx/print-agent";`,
     ``,
-    `const agent = await connect(); // ${t("sdkCommentConnect")}`,
+    ...connect,
     `const job = await agent.print({`,
     `  printer: ${JSON.stringify(printerId ?? "printer-id")}, // ${t("sdkCommentPrinter")}`,
     `  content: {`,
@@ -143,6 +155,7 @@ function SdkSnippet({ printerId }: { printerId: string | null }) {
             {t("sdkTitle")}
           </h2>
           <p className="mt-1 text-sm text-fg-muted">{t("sdkDescription")}</p>
+          {serverMode && <p className="mt-1 text-[13px] leading-5 text-fg-subtle">{t("sdkHttpsNote")}</p>}
         </div>
         <CopyButton text={lines.join("\n")} />
       </div>

@@ -3,7 +3,10 @@
 //! Contract (`crates/agent/src/render.rs`): `render` is blocking and may be
 //! called from a blocking thread. The HTML is self-contained; nothing is
 //! loaded from the network or the file system, and the render web view has
-//! no IPC access (a plain platform web view, not a Tauri one).
+//! no IPC access (a plain platform web view, not a Tauri one). Every
+//! backend loads the document through
+//! [`oneosx_print_agent::render::sandbox_html`] and also blocks requests at
+//! the engine level.
 
 use std::time::Duration;
 
@@ -11,29 +14,20 @@ use oneosx_print_agent::error::{AgentError, ErrorCode};
 use oneosx_print_agent::render::{HtmlPage, HtmlRenderer as HtmlRendererContract};
 use tauri::AppHandle;
 
-/// Only inline content and `data:` URLs may be used by the document.
-/// Enforced by a Content-Security-Policy header/tag (both platforms), and by
-/// request interception on Windows.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; img-src data:; \
-     style-src 'unsafe-inline'; font-src data:; media-src data:; \
-     script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; \
-     object-src 'none'; base-uri 'none'; form-action 'none'";
-
-/// The shell's HTML renderer. On Windows it drives a hidden WebView2
-/// controller; on macOS (development only) an offscreen WKWebView. Linux has
-/// no platform web view backend and fails with `render_failed`.
+/// The shell's HTML renderer: a hidden WebView2 controller on Windows, an
+/// offscreen WKWebView on macOS and a hidden WebKitGTK web view on Linux.
 pub struct HtmlRenderer {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     app: AppHandle,
 }
 
 impl HtmlRenderer {
     pub fn new(app: &AppHandle) -> Self {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             Self { app: app.clone() }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         {
             let _ = app;
             Self {}
@@ -51,12 +45,9 @@ impl HtmlRendererContract for HtmlRenderer {
         {
             macos::render(&self.app, html, page, timeout)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
         {
-            let _ = (html, page, timeout);
-            Err(render_failed(
-                "HTML rendering is only available on Windows (development builds on macOS)",
-            ))
+            linux::render(&self.app, html, page, timeout)
         }
     }
 }
@@ -65,9 +56,6 @@ fn render_failed(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorCode::RenderFailed, message.into())
 }
 
-// Used by the Windows and macOS renderers and the tests; Linux only reports
-// that HTML rendering is unsupported.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn valid_page(page: HtmlPage) -> Result<(), AgentError> {
     if page.width_mm.is_finite()
         && page.height_mm.is_finite()
@@ -78,140 +66,6 @@ fn valid_page(page: HtmlPage) -> Result<(), AgentError> {
     } else {
         Err(render_failed("the HTML page size must be positive"))
     }
-}
-
-/// Adds a restrictive Content-Security-Policy to the document. The policy
-/// blocks every external request while keeping inline styles, inline scripts
-/// and `data:` images/fonts working.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-fn inject_csp(html: &str) -> String {
-    let meta = format!(
-        r#"<meta http-equiv="Content-Security-Policy" content="{CONTENT_SECURITY_POLICY}">"#
-    );
-    if let Some(end) = find_start_tag_end(html, "head") {
-        return insert_at(html, end + 1, &meta);
-    }
-    if let Some(end) = find_start_tag_end(html, "html") {
-        return insert_at(html, end + 1, &format!("<head>{meta}</head>"));
-    }
-    if let Some(end) = find_doctype_end(html) {
-        return insert_at(html, end + 1, &meta);
-    }
-    format!("{meta}{html}")
-}
-
-fn insert_at(html: &str, index: usize, text: &str) -> String {
-    let (before, after) = html.split_at(index);
-    format!("{before}{text}{after}")
-}
-
-/// Returns the byte index of the `>` that closes the first start tag named
-/// `name`, skipping comments and the contents of `<script>`/`<style>`.
-fn find_start_tag_end(html: &str, name: &str) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let name = name.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        // Skip comments.
-        if bytes[i..].starts_with(b"<!--") {
-            let rest = &bytes[i + 4..];
-            let end = find_bytes(rest, b"-->")?;
-            i = i + 4 + end + 3;
-            continue;
-        }
-        if tag_matches(bytes, i + 1, name) {
-            let end = find_tag_close(bytes, i + 1 + name.len())?;
-            if is_raw_text(name) && !matches!(bytes[end.saturating_sub(1)], b'/') {
-                // A raw text element: its contents are not markup.
-                if let Some(close) = find_raw_text_close(bytes, end + 1, name) {
-                    i = close;
-                    continue;
-                }
-                return None;
-            }
-            return Some(end);
-        }
-        for raw in [b"script".as_slice(), b"style".as_slice()] {
-            if tag_matches(bytes, i + 1, raw) {
-                let end = find_tag_close(bytes, i + 1 + raw.len())?;
-                if !matches!(bytes[end.saturating_sub(1)], b'/') {
-                    i = find_raw_text_close(bytes, end + 1, raw)?;
-                }
-                break;
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Whether `bytes[start..]` starts with the tag name `name` followed by a
-/// tag-name boundary.
-fn tag_matches(bytes: &[u8], start: usize, name: &[u8]) -> bool {
-    let end = start + name.len();
-    end <= bytes.len()
-        && bytes[start..end].eq_ignore_ascii_case(name)
-        && (end == bytes.len() || matches!(bytes[end], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
-}
-
-fn is_raw_text(name: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style")
-}
-
-fn find_tag_close(bytes: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    let mut quote = None;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        match quote {
-            Some(q) if byte == q => quote = None,
-            Some(_) => {}
-            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
-            None if byte == b'>' => return Some(i),
-            None => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Finds the `>` of the closing tag `</name...>` starting at `from`.
-fn find_raw_text_close(bytes: &[u8], from: usize, name: &[u8]) -> Option<usize> {
-    let mut i = from;
-    while i < bytes.len() {
-        if bytes[i] == b'<' && i + 2 + name.len() <= bytes.len() && bytes[i + 1] == b'/' {
-            let end = i + 2 + name.len();
-            if bytes[i + 2..end].eq_ignore_ascii_case(name) {
-                return find_tag_close(bytes, end);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_doctype_end(html: &str) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    const DOCTYPE: &[u8] = b"<!doctype";
-    if bytes.len() < i + DOCTYPE.len() || !bytes[i..i + DOCTYPE.len()].eq_ignore_ascii_case(DOCTYPE)
-    {
-        return None;
-    }
-    find_tag_close(bytes, i + DOCTYPE.len())
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 #[cfg(windows)]
@@ -225,7 +79,7 @@ mod windows {
     use std::time::{Duration, Instant};
 
     use oneosx_print_agent::error::AgentError;
-    use oneosx_print_agent::render::HtmlPage;
+    use oneosx_print_agent::render::{HtmlPage, sandbox_html};
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
         CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -244,7 +98,7 @@ mod windows {
     };
     use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
-    use super::{inject_csp, render_failed, valid_page};
+    use super::{render_failed, valid_page};
 
     /// WebView2 user data and PDF output of one render live in one temp
     /// directory that is removed when the render finishes.
@@ -391,7 +245,7 @@ mod windows {
         timeout: Duration,
     ) -> Result<Vec<u8>, AgentError> {
         valid_page(page)?;
-        let html = inject_csp(html);
+        let html = sandbox_html(html);
         let width_mm = page.width_mm;
         let height_mm = page.height_mm;
         let thread = std::thread::Builder::new()
@@ -766,38 +620,98 @@ mod macos {
     // FFI wrappers are the only place unsafe code is allowed (see AGENTS.md).
     #![allow(unsafe_code)]
 
-    use std::sync::mpsc::{self, TryRecvError};
-    use std::time::{Duration, Instant};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Sender};
+    use std::time::Duration;
 
     use block2::{Block, RcBlock};
+    use dispatch2::DispatchQueue;
     use objc2::rc::Retained;
-    use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{
+        AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    };
+    use objc2_app_kit::{
+        NSBackingStoreType, NSPrintHeaderAndFooter, NSPrintInfo, NSPrintJobSavingURL,
+        NSPrintOperation, NSPrintSaveJob, NSPrintingPaginationMode, NSWindow, NSWindowStyleMask,
+    };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::{NSData, NSDate, NSRunLoop, NSString, ns_string};
+    use objc2_foundation::{NSError, NSNumber, NSRunLoop, NSString, NSURL};
     use objc2_web_kit::{
-        WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKWebView,
-        WKWebViewConfiguration,
+        WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+        WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
     };
     use oneosx_print_agent::error::AgentError;
     use oneosx_print_agent::render::HtmlPage;
     use tauri::AppHandle;
 
-    use super::{inject_csp, render_failed, valid_page};
+    use super::output::{prepare, read_pdf};
+    use super::render_failed;
 
-    struct NoIvars;
+    /// Main-thread outcome; the PDF itself is read by the waiting thread.
+    type Outcome = Result<(), AgentError>;
+
+    /// One render in progress, owned by the main thread.
+    struct Job {
+        tx: Sender<Outcome>,
+        page: HtmlPage,
+        pdf: PathBuf,
+        window: Retained<NSWindow>,
+        webview: Retained<WKWebView>,
+        /// Only kept alive: the web view holds its delegate weakly.
+        _delegate: Retained<RenderDelegate>,
+        /// The `loadHTMLString` navigation; other navigations are blocked
+        /// and their failures do not end the render.
+        document: Option<Retained<WKNavigation>>,
+        printing: bool,
+    }
+
+    impl Job {
+        fn close(self) {
+            // SAFETY: main thread (the job lives in a main-thread registry);
+            // the delegate is detached before it is released.
+            unsafe {
+                self.webview.stopLoading();
+                self.webview.setNavigationDelegate(None);
+            }
+            self.window.close();
+        }
+
+        fn is_document(&self, navigation: Option<&WKNavigation>) -> bool {
+            match (&self.document, navigation) {
+                (Some(document), Some(navigation)) => std::ptr::eq(&**document, navigation),
+                // The document's navigation is not known yet while
+                // `loadHTMLString` itself reports a failure.
+                (None, _) => true,
+                (Some(_), None) => false,
+            }
+        }
+    }
+
+    thread_local! {
+        static JOBS: RefCell<HashMap<u64, Job>> = RefCell::new(HashMap::new());
+    }
+
+    struct DelegateIvars {
+        job: u64,
+    }
 
     define_class!(
         // Only the initial about:blank/data document may load; links, forms
-        // and script redirects could otherwise reach the network.
+        // and script redirects could otherwise reach the network. Also
+        // starts printing once the document has loaded.
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
-        #[ivars = NoIvars]
-        struct NoNavigation;
+        #[ivars = DelegateIvars]
+        struct RenderDelegate;
 
-        unsafe impl NSObjectProtocol for NoNavigation {}
+        unsafe impl NSObjectProtocol for RenderDelegate {}
 
-        unsafe impl WKNavigationDelegate for NoNavigation {
+        unsafe impl WKNavigationDelegate for RenderDelegate {
             #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
             fn decide_policy(
                 &self,
@@ -815,8 +729,100 @@ mod macos {
                 // once during this callback.
                 decision_handler.call((policy,));
             }
+
+            #[unsafe(method(webView:didFinishNavigation:))]
+            fn did_finish_navigation(
+                &self,
+                _web_view: &WKWebView,
+                navigation: Option<&WKNavigation>,
+            ) {
+                start_printing(self.ivars().job, navigation);
+            }
+
+            #[unsafe(method(webView:didFailNavigation:withError:))]
+            fn did_fail_navigation(
+                &self,
+                _web_view: &WKWebView,
+                navigation: Option<&WKNavigation>,
+                error: &NSError,
+            ) {
+                load_failed(self.ivars().job, navigation, error);
+            }
+
+            #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+            fn did_fail_provisional_navigation(
+                &self,
+                _web_view: &WKWebView,
+                navigation: Option<&WKNavigation>,
+                error: &NSError,
+            ) {
+                load_failed(self.ivars().job, navigation, error);
+            }
+
+            #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+            fn web_content_process_did_terminate(&self, _web_view: &WKWebView) {
+                finish(
+                    self.ivars().job,
+                    Err(render_failed("the WebKit web process stopped")),
+                );
+            }
         }
     );
+
+    impl RenderDelegate {
+        fn new(mtm: MainThreadMarker, job: u64) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(DelegateIvars { job });
+            // SAFETY: NSObject's `init` initializes the fresh allocation.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    define_class!(
+        // Reports the end of the print operation, which AppKit runs and
+        // reports on a print thread of its own. AppKit does not retain it:
+        // the operation's context holds a +1 reference, released here, so it
+        // outlives the operation even when the job was abandoned earlier.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = AnyThread]
+        #[ivars = DelegateIvars]
+        struct PrintDelegate;
+
+        impl PrintDelegate {
+            #[unsafe(method(printOperationDidRun:success:contextInfo:))]
+            fn print_operation_did_run(
+                &self,
+                _operation: &AnyObject,
+                success: bool,
+                context: *mut c_void,
+            ) {
+                let job = self.ivars().job;
+                // Released on the main thread, after this method returned.
+                let context = context as usize;
+                DispatchQueue::main().exec_async(move || {
+                    // SAFETY: `context` is the reference `start_printing`
+                    // leaked for this operation; it is taken back exactly
+                    // once, here.
+                    drop(unsafe { Retained::from_raw(context as *mut PrintDelegate) });
+                    let outcome = if success {
+                        Ok(())
+                    } else {
+                        Err(render_failed("WebKit could not print the HTML"))
+                    };
+                    finish(job, outcome);
+                });
+            }
+        }
+
+        unsafe impl NSObjectProtocol for PrintDelegate {}
+    );
+
+    impl PrintDelegate {
+        fn new(job: u64) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(DelegateIvars { job });
+            // SAFETY: NSObject's `init` initializes the fresh allocation.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
 
     fn allowed_navigation(action: &WKNavigationAction) -> bool {
         // SAFETY: `action` is valid for the callback; `URL` may be nil for a
@@ -832,209 +838,638 @@ mod macos {
         url.is_empty() || url.starts_with("about:") || url.starts_with("data:")
     }
 
-    /// Development-only backend: WKWebView `createPDF`, on the main thread.
-    /// It produces one PDF page sized to the requested page (WebKit's PDF
-    /// capture does not paginate); the release product is Windows-only.
+    /// Prints with WKWebView's print operation (paginated, like a browser),
+    /// saved as a PDF without any panel. The main thread is never blocked:
+    /// loading and printing report back through the job's delegate, and
+    /// this blocking thread waits for the outcome, then reads the PDF.
     pub(super) fn render(
         app: &AppHandle,
         html: &str,
         page: HtmlPage,
         timeout: Duration,
     ) -> Result<Vec<u8>, AgentError> {
-        valid_page(page)?;
-        let html = inject_csp(html);
-        let width_px = f64::from(page.width_mm) / 25.4 * 96.0;
-        let height_px = f64::from(page.height_mm) / 25.4 * 96.0;
+        let (html, temp) = prepare(html, page)?;
+        let id = next_job_id();
+        let pdf = temp.pdf();
         let (tx, rx) = mpsc::channel();
-        let sender = tx.clone();
         app.run_on_main_thread(move || {
-            let result = render_on_main(&html, width_px, height_px, timeout);
-            let _ = sender.send(result);
+            if let Err(err) = start(id, &html, page, pdf, &tx) {
+                let _ = tx.send(Err(err));
+            }
         })
         .map_err(|err| render_failed(format!("cannot reach the main thread: {err}")))?;
-        rx.recv_timeout(timeout.saturating_add(Duration::from_secs(1)))
-            .map_err(|_| render_failed("HTML rendering timed out"))?
+        let Ok(outcome) = rx.recv_timeout(timeout) else {
+            // The job is torn down; a late outcome has nobody to go to.
+            let _ = app.run_on_main_thread(move || {
+                finish(id, Err(render_failed("HTML rendering timed out")));
+            });
+            return Err(render_failed("HTML rendering timed out"));
+        };
+        outcome?;
+        read_pdf(&temp.pdf())
     }
 
-    fn render_on_main(
+    fn next_job_id() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn start(
+        id: u64,
         html: &str,
-        width_px: f64,
-        height_px: f64,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, AgentError> {
+        page: HtmlPage,
+        pdf: PathBuf,
+        tx: &Sender<Outcome>,
+    ) -> Result<(), AgentError> {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| render_failed("HTML rendering must run on the main thread"))?;
-        // A fresh configuration has no Tauri IPC handlers.
-        // SAFETY: created on the main thread.
-        let config = unsafe { WKWebViewConfiguration::new(mtm) };
+        // A fresh configuration has no Tauri IPC handlers; the in-memory
+        // data store shares nothing with the UI or other renders.
+        // SAFETY: created and configured on the main thread.
+        let config = unsafe {
+            let config = WKWebViewConfiguration::new(mtm);
+            config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+            config
+        };
+        // CSS pixels at 96 dpi; printing lays the document out on the paper.
         let frame = CGRect::new(
             CGPoint::new(0.0, 0.0),
-            CGSize::new(width_px.max(1.0), height_px.max(1.0)),
+            CGSize::new(mm_to_px(page.width_mm), mm_to_px(page.height_mm)),
         );
         // SAFETY: main thread, allocated with the main-thread marker.
         let webview = unsafe {
             WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config)
         };
-        let delegate = mtm.alloc::<NoNavigation>().set_ivars(NoIvars);
-        // SAFETY: main thread; NSObject's `init` initializes the fresh
-        // allocation.
-        let delegate: Retained<NoNavigation> = unsafe { msg_send![super(delegate), init] };
-        // SAFETY: main thread; the delegate outlives the webview navigation
-        // and only implements the navigation policy method.
-        unsafe {
-            webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-            webview.loadHTMLString_baseURL(&NSString::from_str(html), None);
-        }
-        let now = Instant::now();
-        let deadline = now
-            .checked_add(timeout)
-            .unwrap_or_else(|| now + Duration::from_secs(3600));
-        loop {
-            // SAFETY: main thread.
-            if !unsafe { webview.isLoading() } {
-                break;
+        // Printing a web view needs a window; this one is never shown.
+        // SAFETY: main thread; the window is released by its `Retained`, not
+        // by `close`.
+        let window = unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            window
+        };
+        window.setContentView(Some(&webview));
+        let delegate = RenderDelegate::new(mtm, id);
+        // SAFETY: main thread; the job keeps the delegate alive (the web
+        // view only holds it weakly) until `Job::close` detaches it.
+        unsafe { webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+        JOBS.with_borrow_mut(|jobs| {
+            jobs.insert(
+                id,
+                Job {
+                    tx: tx.clone(),
+                    page,
+                    pdf,
+                    window,
+                    webview: webview.clone(),
+                    _delegate: delegate,
+                    document: None,
+                    printing: false,
+                },
+            )
+        });
+        // SAFETY: main thread; no base URL, so the document is about:blank.
+        let document = unsafe { webview.loadHTMLString_baseURL(&NSString::from_str(html), None) };
+        JOBS.with_borrow_mut(|jobs| {
+            if let Some(job) = jobs.get_mut(&id) {
+                job.document = document;
             }
-            if Instant::now() >= deadline {
-                return Err(render_failed("HTML load timed out"));
-            }
-            pump_run_loop(Duration::from_millis(5));
-        }
-        // Let the final layout commit before capturing the page.
-        pump_run_loop(Duration::from_millis(20));
+        });
+        Ok(())
+    }
 
-        let (tx, rx) = mpsc::channel();
-        let block = RcBlock::new(
-            move |data: *mut NSData, error: *mut objc2_foundation::NSError| {
-                let result = if !error.is_null() {
-                    Err(render_failed("WebKit failed to create a PDF"))
-                } else if data.is_null() {
-                    Err(render_failed("WebKit returned no PDF data"))
-                } else {
-                    // SAFETY: WebKit passes a valid NSData for the duration of the callback.
-                    let bytes = unsafe { &*data }.to_vec();
-                    if bytes.is_empty() {
-                        Err(render_failed("WebKit returned an empty PDF"))
-                    } else {
-                        Ok(bytes)
-                    }
-                };
-                let _ = tx.send(result);
-            },
-        );
-        // SAFETY: main thread; the completion block runs on this run loop,
-        // which `pump_run_loop` drives below.
-        unsafe {
-            webview.createPDFWithConfiguration_completionHandler(None, &block);
-        }
-        loop {
-            match rx.try_recv() {
-                Ok(result) => return result,
-                Err(TryRecvError::Disconnected) => {
-                    return Err(render_failed("WebKit stopped before returning the PDF"));
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-            if Instant::now() >= deadline {
-                return Err(render_failed("PDF creation timed out"));
-            }
-            pump_run_loop(Duration::from_millis(5));
+    fn load_failed(id: u64, navigation: Option<&WKNavigation>, error: &NSError) {
+        let document = JOBS.with_borrow(|jobs| {
+            jobs.get(&id)
+                .is_some_and(|job| !job.printing && job.is_document(navigation))
+        });
+        if document {
+            finish(
+                id,
+                Err(render_failed(format!(
+                    "the HTML failed to load: {}",
+                    error.localizedDescription()
+                ))),
+            );
         }
     }
 
-    fn pump_run_loop(interval: Duration) {
-        let run_loop = NSRunLoop::mainRunLoop();
-        let date = NSDate::dateWithTimeIntervalSinceNow(interval.as_secs_f64());
-        run_loop.acceptInputForMode_beforeDate(ns_string!("NSDefaultRunLoopMode"), &date);
+    fn start_printing(id: u64, navigation: Option<&WKNavigation>) {
+        let ready = JOBS.with_borrow_mut(|jobs| {
+            let job = jobs.get_mut(&id)?;
+            if job.printing || !job.is_document(navigation) {
+                return None;
+            }
+            job.printing = true;
+            Some((
+                print_operation(&job.webview, job.page, &job.pdf),
+                job.window.clone(),
+            ))
+        });
+        let Some((operation, window)) = ready else {
+            return;
+        };
+        let operation = match operation {
+            Ok(operation) => operation,
+            Err(err) => return finish(id, Err(err)),
+        };
+        let delegate = Retained::into_raw(PrintDelegate::new(id));
+        // AppKit prints on a thread of its own and then calls the delegate's
+        // `printOperationDidRun:success:contextInfo:`; no job borrow is held
+        // here in case it runs the operation before returning.
+        // SAFETY: main thread; the delegate implements the selector with the
+        // signature AppKit calls, and the leaked reference passed as context
+        // keeps it alive until that call releases it.
+        unsafe {
+            operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
+                &window,
+                Some(&*delegate.cast::<AnyObject>()),
+                Some(sel!(printOperationDidRun:success:contextInfo:)),
+                delegate.cast(),
+            );
+        }
+    }
+
+    /// Custom paper of the page size, zero margins, 100 % scale, no headers
+    /// or footers, saved to `pdf` without panels.
+    fn print_operation(
+        webview: &WKWebView,
+        page: HtmlPage,
+        pdf: &Path,
+    ) -> Result<Retained<NSPrintOperation>, AgentError> {
+        let url = NSURL::from_file_path(pdf)
+            .ok_or_else(|| render_failed("cannot address the PDF file"))?;
+        let info = NSPrintInfo::new();
+        info.setPaperSize(CGSize::new(
+            mm_to_pt(page.width_mm),
+            mm_to_pt(page.height_mm),
+        ));
+        info.setTopMargin(0.0);
+        info.setBottomMargin(0.0);
+        info.setLeftMargin(0.0);
+        info.setRightMargin(0.0);
+        info.setHorizontallyCentered(false);
+        info.setVerticallyCentered(false);
+        info.setScalingFactor(1.0);
+        info.setHorizontalPagination(NSPrintingPaginationMode::Automatic);
+        info.setVerticalPagination(NSPrintingPaginationMode::Automatic);
+        // SAFETY: the AppKit constants are immutable statics; the dictionary
+        // of an NSPrintInfo maps attribute names to objects.
+        unsafe {
+            info.setJobDisposition(NSPrintSaveJob);
+            let attributes = info.dictionary();
+            attributes.insert(NSPrintJobSavingURL, &*url);
+            attributes.insert(NSPrintHeaderAndFooter, &*NSNumber::numberWithBool(false));
+        }
+        // SAFETY: main thread (called from a delegate callback).
+        let operation = unsafe { webview.printOperationWithPrintInfo(&info) };
+        operation.setShowsPrintPanel(false);
+        operation.setShowsProgressPanel(false);
+        // WebKit's print view starts with an empty frame and then prints
+        // blank pages.
+        if let Some(view) = operation.view() {
+            view.setFrame(webview.frame());
+        }
+        Ok(operation)
+    }
+
+    /// Reports the outcome once and tears the job down.
+    fn finish(id: u64, outcome: Outcome) {
+        let Some(job) = JOBS.with_borrow_mut(|jobs| jobs.remove(&id)) else {
+            return;
+        };
+        let _ = job.tx.send(outcome);
+        // Closed after the callback that reported the outcome returns.
+        let job = RefCell::new(Some(job));
+        let close = RcBlock::new(move || {
+            if let Some(job) = job.take() {
+                job.close();
+            }
+        });
+        // SAFETY: the main run loop runs the block on the main thread, where
+        // the job's objects belong.
+        unsafe { NSRunLoop::mainRunLoop().performBlock(&close) };
+    }
+
+    fn mm_to_px(mm: f32) -> f64 {
+        (f64::from(mm) / 25.4 * 96.0).max(1.0)
+    }
+
+    fn mm_to_pt(mm: f32) -> f64 {
+        f64::from(mm) / 25.4 * 72.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    // FFI wrappers are the only place unsafe code is allowed (see AGENTS.md).
+    #![allow(unsafe_code)]
+
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::mpsc::{self, Sender};
+    use std::time::Duration;
+
+    use gtk::glib;
+    use gtk::prelude::*;
+    use oneosx_print_agent::error::AgentError;
+    use oneosx_print_agent::render::{CONTENT_SECURITY_POLICY, HtmlPage};
+    use tauri::AppHandle;
+    use webkit2gtk::{
+        LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, NetworkProxyMode,
+        NetworkProxySettings, PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType,
+        PrintOperation, PrintOperationExt, Settings, SettingsExt, URIRequestExt, WebContext,
+        WebView, WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
+    };
+
+    use super::output::{prepare, read_pdf};
+    use super::render_failed;
+
+    /// Every HTTP(S) and WebSocket request goes to this proxy, a closed
+    /// local port (discard), so it fails even if the CSP were bypassed.
+    const BLACKHOLE_PROXY: &str = "http://127.0.0.1:9";
+
+    /// Main-thread outcome; the PDF itself is read by the waiting thread.
+    type Outcome = Result<(), AgentError>;
+
+    /// WebKitGTK only runs on the GTK main thread: the render is started
+    /// there and this blocking thread waits for it, then reads the PDF.
+    pub(super) fn render(
+        app: &AppHandle,
+        html: &str,
+        page: HtmlPage,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, AgentError> {
+        let (html, temp) = prepare(html, page)?;
+        let pdf = temp.pdf();
+        let (tx, rx) = mpsc::channel();
+        app.run_on_main_thread(move || {
+            if let Err(err) = start(&html, page, &pdf, timeout, &tx) {
+                let _ = tx.send(Err(err));
+            }
+        })
+        .map_err(|err| render_failed(format!("cannot reach the main thread: {err}")))?;
+        // The job's own timer reports a timeout first; this bound only
+        // covers a main loop that never gets to the job.
+        rx.recv_timeout(timeout.saturating_add(Duration::from_secs(2)))
+            .map_err(|_| render_failed("HTML rendering timed out"))??;
+        read_pdf(&temp.pdf())
+    }
+
+    /// One render in progress, owned by the GTK main thread. The job's timer
+    /// holds the only strong reference; signal handlers hold weak ones, so
+    /// late signals after the outcome do nothing.
+    struct Job {
+        tx: Sender<Outcome>,
+        window: gtk::OffscreenWindow,
+        webview: WebView,
+        page: HtmlPage,
+        pdf_uri: glib::GString,
+        operation: Option<PrintOperation>,
+        deadline: Option<glib::SourceId>,
+    }
+
+    type Slot = Rc<RefCell<Option<Job>>>;
+
+    impl Job {
+        fn close(self) {
+            // Stops scripts that may still run (e.g. after a timeout).
+            self.webview.terminate_web_process();
+            // SAFETY: the window is a toplevel created for this job; neither
+            // it nor the web view inside is used after this point (`self` is
+            // consumed, signal handlers only hold weak job references).
+            unsafe { self.window.destroy() };
+        }
+    }
+
+    /// Starts one render on the GTK main thread. The outcome is sent to
+    /// `tx` by the job's signal handlers or its timer.
+    fn start(
+        html: &str,
+        page: HtmlPage,
+        pdf: &Path,
+        timeout: Duration,
+        tx: &Sender<Outcome>,
+    ) -> Result<(), AgentError> {
+        let pdf_uri = glib::filename_to_uri(pdf, None)
+            .map_err(|err| render_failed(format!("cannot address the PDF file: {err}")))?;
+        let webview = sandboxed_webview();
+        // Printing lays the document out on the paper size; the window only
+        // gives the view a mapped, realistic viewport while it loads.
+        let window = gtk::OffscreenWindow::new();
+        window.set_default_size(mm_to_px(page.width_mm), mm_to_px(page.height_mm));
+        window.add(&webview);
+        window.show_all();
+
+        let slot: Slot = Rc::new(RefCell::new(None));
+        watch(&webview, &slot);
+        let timer = Rc::clone(&slot);
+        let deadline = glib::timeout_add_local_once(timeout, move || {
+            if let Some(job) = timer.borrow_mut().as_mut() {
+                // The source is already gone when its callback runs.
+                job.deadline = None;
+            }
+            finish(&timer, Err(render_failed("HTML rendering timed out")));
+        });
+        *slot.borrow_mut() = Some(Job {
+            tx: tx.clone(),
+            window,
+            webview: webview.clone(),
+            page,
+            pdf_uri,
+            operation: None,
+            deadline: Some(deadline),
+        });
+        webview.load_html(html, None);
+        Ok(())
+    }
+
+    /// Reports the outcome once and tears the job down.
+    fn finish(slot: &Slot, outcome: Outcome) {
+        let Some(mut job) = slot.borrow_mut().take() else {
+            return;
+        };
+        if let Some(deadline) = job.deadline.take() {
+            deadline.remove();
+        }
+        let _ = job.tx.send(outcome);
+        // Destroyed outside the signal emission that reported the outcome.
+        glib::idle_add_local_once(move || job.close());
+    }
+
+    /// A web view with its own in-memory context: no Tauri URI schemes or
+    /// IPC handlers, nothing shared with the UI or other renders, no network
+    /// and no file access.
+    fn sandboxed_webview() -> WebView {
+        let data = WebsiteDataManager::new_ephemeral();
+        let mut proxy = NetworkProxySettings::new(Some(BLACKHOLE_PROXY), &[]);
+        data.set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut proxy));
+        let context = WebContext::with_website_data_manager(&data);
+        let settings = Settings::new();
+        settings.set_javascript_can_open_windows_automatically(false);
+        settings.set_javascript_can_access_clipboard(false);
+        settings.set_enable_developer_extras(false);
+        settings.set_allow_file_access_from_file_urls(false);
+        settings.set_allow_universal_access_from_file_urls(false);
+        settings.set_allow_top_navigation_to_data_urls(false);
+        settings.set_enable_html5_local_storage(false);
+        settings.set_enable_html5_database(false);
+        settings.set_enable_webgl(false);
+        settings.set_enable_webaudio(false);
+        settings.set_enable_webrtc(false);
+        settings.set_enable_media_stream(false);
+        settings.set_print_backgrounds(true);
+        WebView::builder()
+            .web_context(&context)
+            .settings(&settings)
+            // Applies like an HTTP header, so markup cannot loosen it.
+            .default_content_security_policy(CONTENT_SECURITY_POLICY)
+            .build()
+    }
+
+    fn watch(webview: &WebView, slot: &Slot) {
+        let weak = Rc::downgrade(slot);
+        webview.connect_load_changed(move |webview, event| {
+            if event == LoadEvent::Finished
+                && let Some(slot) = weak.upgrade()
+            {
+                start_printing(&slot, webview);
+            }
+        });
+        let weak = Rc::downgrade(slot);
+        webview.connect_load_failed(move |_, _, uri, error| {
+            // Blocked navigations away from the document fail too; only a
+            // failure of the document itself ends the render.
+            if is_document(uri)
+                && let Some(slot) = weak.upgrade()
+            {
+                finish(
+                    &slot,
+                    Err(render_failed(format!("the HTML failed to load: {error}"))),
+                );
+            }
+            // Handled: no error page.
+            true
+        });
+        let weak = Rc::downgrade(slot);
+        webview.connect_web_process_terminated(move |_, reason| {
+            if let Some(slot) = weak.upgrade() {
+                finish(
+                    &slot,
+                    Err(render_failed(format!(
+                        "the WebKit web process stopped: {reason:?}"
+                    ))),
+                );
+            }
+        });
+        // Only the document itself may load: links, forms, redirects and
+        // frames could otherwise reach the network or the file system.
+        webview.connect_decide_policy(|_, decision, kind| match kind {
+            PolicyDecisionType::NavigationAction => {
+                let allowed = decision
+                    .downcast_ref::<NavigationPolicyDecision>()
+                    .and_then(|decision| decision.navigation_action())
+                    .and_then(|action| action.request())
+                    .and_then(|request| request.uri())
+                    .is_some_and(|uri| is_document(&uri));
+                if allowed {
+                    decision.use_();
+                } else {
+                    decision.ignore();
+                }
+                true
+            }
+            PolicyDecisionType::NewWindowAction => {
+                decision.ignore();
+                true
+            }
+            // Responses of allowed navigations: WebKit's default handling.
+            _ => false,
+        });
+        // Nothing may open a window: `window.print()` would show the print
+        // dialog, `alert`/`confirm`/`prompt` a message box.
+        webview.connect_print(|_, _| true);
+        webview.connect_script_dialog(|_, _| true);
+        webview.connect_permission_request(|_, request| {
+            request.deny();
+            true
+        });
+    }
+
+    /// `load_html` without a base URI loads the document as `about:blank`.
+    fn is_document(uri: &str) -> bool {
+        uri.is_empty()
+            || uri
+                .get(..6)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("about:"))
+    }
+
+    fn start_printing(slot: &Slot, webview: &WebView) {
+        let operation = {
+            let mut guard = slot.borrow_mut();
+            let Some(job) = guard.as_mut() else {
+                return;
+            };
+            if job.operation.is_some() {
+                return;
+            }
+            let operation = print_operation(webview, job.page, &job.pdf_uri, slot);
+            job.operation = Some(operation.clone());
+            operation
+        };
+        // WebKit may run a nested main loop while it looks up the printer;
+        // no borrow of the job may be held across it.
+        operation.print();
+    }
+
+    /// Prints to `pdf_uri` through GTK's print-to-file printer: custom paper
+    /// of the page size, zero margins, 100 % scale (WebKitGTK never adds
+    /// headers or footers).
+    fn print_operation(
+        webview: &WebView,
+        page: HtmlPage,
+        pdf_uri: &str,
+        slot: &Slot,
+    ) -> PrintOperation {
+        let settings = gtk::PrintSettings::new();
+        settings.set_printer(&file_printer_name());
+        // GTK_PRINT_SETTINGS_OUTPUT_FILE_FORMAT, GTK_PRINT_SETTINGS_OUTPUT_URI
+        settings.set("output-file-format", Some("pdf"));
+        settings.set("output-uri", Some(pdf_uri));
+        settings.set_n_copies(1);
+        settings.set_print_pages(gtk::PrintPages::All);
+        settings.set_scale(100.0);
+
+        let paper = gtk::PaperSize::new_custom(
+            "oneosx-html",
+            "oneosx-html",
+            f64::from(page.width_mm),
+            f64::from(page.height_mm),
+            gtk::Unit::Mm,
+        );
+        let setup = gtk::PageSetup::new();
+        // Portrait keeps the paper as given: a landscape page is a paper
+        // wider than tall.
+        setup.set_orientation(gtk::PageOrientation::Portrait);
+        setup.set_paper_size(&paper);
+        setup.set_top_margin(0.0, gtk::Unit::Mm);
+        setup.set_bottom_margin(0.0, gtk::Unit::Mm);
+        setup.set_left_margin(0.0, gtk::Unit::Mm);
+        setup.set_right_margin(0.0, gtk::Unit::Mm);
+
+        let operation = PrintOperation::new(webview);
+        operation.set_print_settings(&settings);
+        operation.set_page_setup(&setup);
+        let weak = Rc::downgrade(slot);
+        // `failed` is followed by `finished`, which then finds no job.
+        operation.connect_failed(move |_, error| {
+            if let Some(slot) = weak.upgrade() {
+                finish(
+                    &slot,
+                    Err(render_failed(format!(
+                        "WebKitGTK cannot print to PDF: {error}"
+                    ))),
+                );
+            }
+        });
+        let weak = Rc::downgrade(slot);
+        operation.connect_finished(move |_| {
+            if let Some(slot) = weak.upgrade() {
+                finish(&slot, Ok(()));
+            }
+        });
+        operation
+    }
+
+    /// GTK names its print-to-file printer with a translated string and
+    /// WebKit looks printers up by name, so the name is translated the same
+    /// way GTK does it (gettext domain `gtk30`).
+    fn file_printer_name() -> glib::GString {
+        glib::dgettext(Some("gtk30"), "Print to File")
+    }
+
+    fn mm_to_px(mm: f32) -> i32 {
+        // CSS pixels at 96 dpi, bounded so the offscreen surface stays small.
+        (f64::from(mm) / 25.4 * 96.0).round().clamp(1.0, 4096.0) as i32
+    }
+}
+
+/// Input and output of the macOS and Linux renderers.
+#[cfg(unix)]
+mod output {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use oneosx_print_agent::error::AgentError;
+    use oneosx_print_agent::render::{HtmlPage, sandbox_html};
+
+    use super::{render_failed, valid_page};
+
+    /// The sandboxed HTML and a private directory for its PDF.
+    pub(super) fn prepare(html: &str, page: HtmlPage) -> Result<(String, TempDir), AgentError> {
+        valid_page(page)?;
+        Ok((sandbox_html(html), TempDir::new()?))
+    }
+
+    pub(super) fn read_pdf(path: &Path) -> Result<Vec<u8>, AgentError> {
+        let bytes = std::fs::read(path)
+            .map_err(|err| render_failed(format!("cannot read the printed PDF: {err}")))?;
+        if bytes.starts_with(b"%PDF") {
+            Ok(bytes)
+        } else {
+            Err(render_failed("the web view did not produce a PDF"))
+        }
+    }
+
+    /// Owner-only directory for the PDF of one render, removed with its
+    /// contents when the render ends. It lives in the per-user runtime
+    /// directory when there is one (Linux), else in the temp directory
+    /// (per user on macOS).
+    pub(super) struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Result<Self, AgentError> {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = dirs::runtime_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(format!(
+                    "oneosx-print-agent-render-{}-{id}",
+                    std::process::id()
+                ));
+            // Fails if the path exists, so nobody else can own it.
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|err| {
+                    render_failed(format!("cannot create the render directory: {err}"))
+                })?;
+            Ok(Self(dir))
+        }
+
+        pub(super) fn pdf(&self) -> PathBuf {
+            self.0.join("output.pdf")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn csp_meta_count(html: &str) -> usize {
-        html.matches("Content-Security-Policy").count()
-    }
-
-    #[test]
-    fn csp_is_inserted_into_head() {
-        let html = "<!doctype html><html><head><title>x</title></head><body>hi</body></html>";
-        let result = inject_csp(html);
-        assert_eq!(csp_meta_count(&result), 1);
-        let head = result.find("<head>").unwrap();
-        let meta = result.find("Content-Security-Policy").unwrap();
-        let title = result.find("<title>").unwrap();
-        assert!(head < meta && meta < title);
-    }
-
-    #[test]
-    fn csp_handles_attributes_and_case() {
-        let html = "<HTML><HEAD lang=\"zh\"><style>p{}</style></HEAD><BODY>x</BODY></HTML>";
-        let result = inject_csp(html);
-        assert_eq!(csp_meta_count(&result), 1);
-        let meta = result.find("Content-Security-Policy").unwrap();
-        let style = result.find("<style>").unwrap();
-        assert!(meta < style);
-    }
-
-    #[test]
-    fn csp_adds_head_after_html_when_missing() {
-        let html = "<html lang=\"en\"><body>x</body></html>";
-        let result = inject_csp(html);
-        assert_eq!(csp_meta_count(&result), 1);
-        assert!(result.contains("<head><meta"));
-        assert!(result.ends_with("<body>x</body></html>"));
-    }
-
-    #[test]
-    fn csp_follows_doctype_for_fragments() {
-        let html = "<!doctype html><div>x</div>";
-        let result = inject_csp(html);
-        assert_eq!(csp_meta_count(&result), 1);
-        assert!(result.starts_with("<!doctype html><meta"));
-    }
-
-    #[test]
-    fn csp_is_prepended_without_any_wrapper() {
-        let html = "<div>x</div>";
-        let result = inject_csp(html);
-        assert_eq!(csp_meta_count(&result), 1);
-        assert!(result.starts_with("<meta"));
-        assert!(result.ends_with("<div>x</div>"));
-    }
-
-    #[test]
-    fn header_and_script_text_are_not_mistaken_for_head() {
-        let html = "<head></head><script>const x = \"<head>\";</script><header>h</header>";
-        let result = inject_csp(html);
-        assert_eq!(csp_meta_count(&result), 1);
-        let meta = result.find("Content-Security-Policy").unwrap();
-        let script = result.find("<script>").unwrap();
-        assert!(meta < script);
-        let head_close = result.find("</head>").unwrap();
-        assert!(meta < head_close);
-    }
-
-    #[test]
-    fn comment_with_head_is_ignored() {
-        let html = "<!-- <head> --><html><head></head></html>";
-        let result = inject_csp(html);
-        assert_eq!(csp_meta_count(&result), 1);
-        let comment = result.find("<!--").unwrap();
-        let meta = result.find("Content-Security-Policy").unwrap();
-        assert!(comment < meta);
-    }
-
-    #[test]
-    fn script_text_before_head_is_not_markup() {
-        let html = "<script>const fake = \"<head>\";</script><head><title>x</title></head>";
-        let result = inject_csp(html);
-        assert_eq!(csp_meta_count(&result), 1);
-        let meta = result.find("Content-Security-Policy").unwrap();
-        let script_end = result.find("</script>").unwrap();
-        assert!(meta > script_end);
-        assert!(meta < result.find("<title>").unwrap());
-    }
 
     #[test]
     fn non_positive_page_is_rejected() {

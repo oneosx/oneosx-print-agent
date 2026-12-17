@@ -52,6 +52,10 @@ const messages = {
   bluetooth_unavailable: "藍牙無法使用。",
   invalid_frame: "藍牙傳輸出錯，請重試。",
   job_deleted: "工作已從列印佇列刪除。",
+  html_unavailable: "伺服器無法列印網頁，請安裝 Chromium。",
+  admin_auth_failed: "密碼不正確。",
+  rate_limited: "嘗試次數過多，請一分鐘後再試。",
+  setup_code_invalid: "設定碼無效，請查看伺服器執行記錄。",
   agent_not_found: "找不到列印助手，請確認已執行。",
   network_error: "網路異常，連不上列印助手。",
 } satisfies ErrorMessages;

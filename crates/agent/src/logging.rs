@@ -1,5 +1,6 @@
-//! Logging: stderr in development, a daily-rotated file in the data
-//! directory, and an in-memory tail the Logs page shows live.
+//! Logging of the desktop shell and the headless server: stderr, a
+//! daily-rotated file in the data directory, and an in-memory tail the Logs
+//! page shows live.
 //!
 //! Log records never contain print content or tokens (see AGENTS.md); this
 //! module only routes what the rest of the code emits.
@@ -33,21 +34,25 @@ pub struct LogLine {
     pub message: String,
 }
 
-/// Recent log lines plus a live feed of new ones.
+/// Recent log lines plus a live feed of new ones. [`init`] creates the one
+/// the global subscriber feeds; [`LogTail::default`] makes a detached one
+/// (tests).
 #[derive(Clone)]
 pub struct LogTail {
     lines: Arc<Mutex<VecDeque<LogLine>>>,
     live: broadcast::Sender<LogLine>,
 }
 
-impl LogTail {
-    fn new() -> Self {
+impl Default for LogTail {
+    fn default() -> Self {
         Self {
             lines: Arc::new(Mutex::new(VecDeque::with_capacity(TAIL_CAPACITY))),
             live: broadcast::channel(TAIL_CAPACITY).0,
         }
     }
+}
 
+impl LogTail {
     /// Oldest first.
     pub fn snapshot(&self) -> Vec<LogLine> {
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
@@ -80,7 +85,7 @@ pub struct LogGuard {
 /// filter. A log directory that cannot be created only disables file
 /// logging; the agent must still start.
 pub fn init(log_dir: &Path) -> (LogTail, LogGuard) {
-    let tail = LogTail::new();
+    let tail = LogTail::default();
     let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     // The appender prunes old files while it is built and prints an error to
@@ -207,7 +212,7 @@ mod tests {
 
     #[test]
     fn tail_keeps_only_the_newest_lines_in_order() {
-        let tail = LogTail::new();
+        let tail = LogTail::default();
         for i in 0..TAIL_CAPACITY + 3 {
             tail.push(line(&i.to_string()));
         }
@@ -222,7 +227,7 @@ mod tests {
 
     #[test]
     fn live_subscribers_receive_new_lines() {
-        let tail = LogTail::new();
+        let tail = LogTail::default();
         let mut live = tail.subscribe();
         tail.push(line("hello"));
         assert_eq!(live.try_recv().unwrap().message, "hello");

@@ -52,6 +52,10 @@ const messages = {
   bluetooth_unavailable: "Bluetooth tidak tersedia.",
   invalid_frame: "Transfer Bluetooth gagal. Coba lagi.",
   job_deleted: "Tugas dihapus dari antrean cetak.",
+  html_unavailable: "Server ini tidak dapat mencetak HTML. Pasang Chromium di server.",
+  admin_auth_failed: "Kata sandi salah.",
+  rate_limited: "Terlalu banyak percobaan. Coba lagi dalam satu menit.",
+  setup_code_invalid: "Kode penyiapan tidak valid. Periksa log server.",
   agent_not_found: "Asisten cetak tidak ditemukan. Pastikan sedang berjalan.",
   network_error: "Galat jaringan. Tidak bisa menghubungi asisten cetak.",
 } satisfies ErrorMessages;

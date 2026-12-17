@@ -52,6 +52,10 @@ const messages = {
   bluetooth_unavailable: "Bluetooth không khả dụng.",
   invalid_frame: "Truyền qua Bluetooth bị lỗi. Hãy thử lại.",
   job_deleted: "Lệnh in đã bị xóa khỏi hàng đợi.",
+  html_unavailable: "Máy chủ này không in được HTML. Hãy cài Chromium trên máy chủ.",
+  admin_auth_failed: "Sai mật khẩu.",
+  rate_limited: "Thử quá nhiều lần. Hãy thử lại sau một phút.",
+  setup_code_invalid: "Mã thiết lập không hợp lệ. Hãy xem nhật ký máy chủ.",
   agent_not_found: "Không tìm thấy trợ lý in. Hãy kiểm tra trợ lý đang chạy.",
   network_error: "Lỗi mạng. Không kết nối được trợ lý in.",
 } satisfies ErrorMessages;

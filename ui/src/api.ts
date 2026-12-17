@@ -1,6 +1,10 @@
 // Every type exchanged with the Rust side over Tauri IPC lives in this file.
 // Shapes mirror the serde JSON (camelCase fields, snake_case enum values) of
 // `crates/agent` and the commands in `src-tauri`.
+//
+// The same page also runs as the headless server's admin page (`/admin/`,
+// crates/server). There every command goes to `POST /admin/api/invoke/<cmd>`
+// with the same arguments and result, and events arrive over SSE.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -60,7 +64,11 @@ export type AgentErrorCode =
   | "tls_pin_mismatch"
   | "bluetooth_unavailable"
   | "invalid_frame"
-  | "job_deleted";
+  | "job_deleted"
+  | "html_unavailable"
+  | "admin_auth_failed"
+  | "rate_limited"
+  | "setup_code_invalid";
 
 /** Mirrors `AgentError` in `crates/agent/src/error.rs`. */
 export interface AgentError {
@@ -69,11 +77,14 @@ export interface AgentError {
   message: string;
 }
 
-/** A rejected IPC call, normalized to the `{code, message}` shape of `AgentError`. */
-export class IpcError extends Error implements AgentError {
-  readonly code: AgentErrorCode;
+/** The agent's codes, plus `network_error` (same code as the JS SDK) when the admin page cannot reach the server. */
+export type IpcErrorCode = AgentErrorCode | "network_error";
 
-  constructor(code: AgentErrorCode, message: string) {
+/** A rejected IPC call, normalized to the `{code, message}` shape of `AgentError`. */
+export class IpcError extends Error {
+  readonly code: IpcErrorCode;
+
+  constructor(code: IpcErrorCode, message: string) {
     super(message);
     this.name = "IpcError";
     this.code = code;
@@ -96,7 +107,64 @@ export function toIpcError(reason: unknown): IpcError {
   return new IpcError("internal", String(reason));
 }
 
-async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+// ---------------------------------------------------------------------------
+// Transport
+
+/** Running as the headless server's admin page in a browser, not inside the Tauri window. */
+export const serverMode = !("__TAURI_INTERNALS__" in window);
+
+const ADMIN_API = "/admin/api/";
+
+const signedOutListeners = new Set<() => void>();
+
+/** Server mode: called when the admin session ended (expired, revoked or logged out). Returns unsubscribe. */
+export function onSignedOut(listener: () => void): UnlistenFn {
+  signedOutListeners.add(listener);
+  return () => {
+    signedOutListeners.delete(listener);
+  };
+}
+
+function signedOut(): void {
+  for (const listener of signedOutListeners) listener();
+}
+
+/**
+ * Server mode: one admin API request. Resolves the JSON body (`undefined`
+ * for 204). Errors carry the server's `{ error: { code, message } }`; a 401
+ * `unauthorized` (no valid session) also signs out. `admin_auth_failed` is a
+ * 401 too, but means a wrong password and stays an inline error.
+ */
+async function adminRequest<T>(path: string, body?: unknown): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(ADMIN_API + path, {
+      credentials: "same-origin",
+      ...(body === undefined
+        ? {}
+        : {
+            method: "POST",
+            // The custom header forces a CORS preflight, which the admin API never grants.
+            headers: { "Content-Type": "application/json", "X-Oneosx-Admin": "1" },
+            body: JSON.stringify(body),
+          }),
+    });
+  } catch (reason) {
+    throw new IpcError("network_error", reason instanceof Error ? reason.message : String(reason));
+  }
+  if (response.ok) {
+    return (response.status === 204 ? undefined : await response.json()) as T;
+  }
+  const error = await response.json().then(
+    (json: unknown) => toIpcError((json as { error?: unknown } | null)?.error),
+    () => new IpcError("internal", `HTTP ${String(response.status)}`),
+  );
+  if (response.status === 401 && error.code === "unauthorized") signedOut();
+  throw error;
+}
+
+async function call<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (serverMode) return adminRequest<T>(`invoke/${command}`, args);
   try {
     return await invoke<T>(command, args);
   } catch (reason) {
@@ -430,16 +498,18 @@ export interface AgentSettings {
   language: Lang | null;
 }
 
-/** Mirrors the settings returned by the `get_settings` / `update_settings` commands in `src-tauri`. */
+/** Mirrors the settings returned by the `get_settings` / `update_settings` commands in `crates/agent/src/admin.rs`. */
 export interface Settings extends AgentSettings {
-  /** Start with the system (current user's startup entry). */
-  autostart: boolean;
+  /** Start with the system (current user's startup entry). Absent on the server. */
+  autostart?: boolean;
 }
 
-/** Mirrors the `update_settings` command argument in `src-tauri`. */
+/** Mirrors the `update_settings` command argument in `crates/agent/src/admin.rs`. */
 export interface SettingsUpdate {
+  /** The server rejects `false`: LAN access is always on there. */
   lanEnabled?: boolean;
   bluetoothEnabled?: boolean;
+  /** Desktop only; the server rejects it. */
   autostart?: boolean;
   /** `null` follows the system; omitted leaves it unchanged. */
   language?: Lang | null;
@@ -575,20 +645,192 @@ export function getLogs(): Promise<LogLine[]> {
 }
 
 // ---------------------------------------------------------------------------
+// Admin session (server mode only; crates/server)
+
+/** Mirrors the `GET /admin/api/session` result in `crates/server`. */
+export interface AdminSession {
+  authenticated: boolean;
+  /** No admin password yet: set one with the setup code from the server log. */
+  setupRequired: boolean;
+}
+
+/** Shortest admin password the server accepts. */
+export const MIN_ADMIN_PASSWORD = 8;
+
+/** Admin passwords count Unicode code points (Rust `chars()`), not UTF-16 units. */
+export function adminPasswordLength(password: string): number {
+  // eslint-disable-next-line @typescript-eslint/no-misused-spread -- code points are exactly what the server counts
+  return [...password].length;
+}
+
+export function getAdminSession(): Promise<AdminSession> {
+  return adminRequest("session");
+}
+
+/** First run: the 8-digit code printed by the server, and the new password. Logs in. */
+export function setupAdmin(code: string, password: string): Promise<void> {
+  return adminRequest("setup", { code, password });
+}
+
+/** Rejects with `admin_auth_failed` (wrong password) or `rate_limited`. */
+export function login(password: string): Promise<void> {
+  return adminRequest("login", { password });
+}
+
+export async function logout(): Promise<void> {
+  await adminRequest<undefined>("logout", {});
+  signedOut();
+}
+
+/** Other sessions are logged out; this one stays. Rejects with `admin_auth_failed` if `current` is wrong. */
+export async function changeAdminPassword(current: string, next: string): Promise<void> {
+  await call<null>("change_admin_password", { current, next });
+}
+
+// ---------------------------------------------------------------------------
 // Events
 
-/** Subscribes to the `agent-event` Tauri event. */
-export function onAgentEvent(handler: (event: AgentEvent) => void): Promise<UnlistenFn> {
-  return listen<AgentEvent>("agent-event", (event) => {
-    handler(event.payload);
-  });
+/** Payload of each event name, identical for Tauri events and SSE. */
+interface Payloads {
+  "agent-event": AgentEvent;
+  log: LogLine;
 }
 
-/** Subscribes to the `log` Tauri event. */
-export function onLog(handler: (line: LogLine) => void): Promise<UnlistenFn> {
-  return listen<LogLine>("log", (event) => {
-    handler(event.payload);
-  });
+type Channel = keyof Payloads;
+
+/** Subscribes to the `agent-event` Tauri event (server: the SSE event of the same name). */
+export function onAgentEvent(handler: (event: AgentEvent) => void): Promise<UnlistenFn> {
+  return subscribe("agent-event", handler);
 }
+
+/** Subscribes to the `log` Tauri event (server: the SSE event of the same name). */
+export function onLog(handler: (line: LogLine) => void): Promise<UnlistenFn> {
+  return subscribe("log", handler);
+}
+
+const liveListeners = new Set<(live: boolean) => void>();
+
+/**
+ * Server mode: `false` when the event stream drops after it was open (events
+ * may be missed from then on), `true` once it is back. Never fires in Tauri.
+ */
+export function onLiveChange(listener: (live: boolean) => void): UnlistenFn {
+  liveListeners.add(listener);
+  return () => {
+    liveListeners.delete(listener);
+  };
+}
+
+function subscribe<C extends Channel>(channel: C, handler: (payload: Payloads[C]) => void): Promise<UnlistenFn> {
+  if (!serverMode) {
+    return listen<Payloads[C]>(channel, (event) => {
+      handler(event.payload);
+    });
+  }
+  const typed = handler as (payload: unknown) => void;
+  events.handlers[channel].add(typed);
+  const unlisten = () => {
+    events.handlers[channel].delete(typed);
+    if (events.handlers["agent-event"].size === 0 && events.handlers.log.size === 0) events.close();
+  };
+  return events.open().then(
+    () => unlisten,
+    (reason: unknown) => {
+      unlisten();
+      throw reason;
+    },
+  );
+}
+
+const RECONNECT_MS = 3000;
+
+/** Server mode: one shared `EventSource` for every subscriber. */
+const events = {
+  handlers: { "agent-event": new Set<(payload: unknown) => void>(), log: new Set<(payload: unknown) => void>() },
+  source: null as EventSource | null,
+  /** Settles once the first connection opened or failed. */
+  opened: null as Promise<void> | null,
+  live: false,
+  retry: 0,
+
+  open(): Promise<void> {
+    this.opened ??= new Promise((resolve, reject) => {
+      this.connect(resolve, reject);
+    });
+    return this.opened;
+  },
+
+  connect(resolve?: () => void, reject?: (reason: IpcError) => void): void {
+    const source = new EventSource(`${ADMIN_API}events`);
+    this.source = source;
+    for (const channel of ["agent-event", "log"] as const) {
+      source.addEventListener(channel, (event: MessageEvent<string>) => {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(event.data);
+        } catch {
+          console.warn("malformed admin event", channel);
+          return;
+        }
+        for (const handler of this.handlers[channel]) handler(payload);
+      });
+    }
+    source.addEventListener("open", () => {
+      if (resolve) {
+        resolve();
+        resolve = undefined;
+        reject = undefined;
+      } else if (!this.live) {
+        for (const listener of liveListeners) listener(true);
+      }
+      this.live = true;
+    });
+    source.addEventListener("error", () => {
+      if (this.source !== source) return;
+      if (reject) {
+        // Never connected: report it once instead of retrying behind the
+        // caller's back; a 401 also shows the login screen.
+        this.close();
+        void this.diagnose().then(reject);
+        return;
+      }
+      if (this.live) {
+        this.live = false;
+        for (const listener of liveListeners) listener(false);
+      }
+      // CONNECTING: the browser retries by itself. CLOSED: the server refused
+      // the stream (e.g. 401), so check the session before trying again.
+      if (source.readyState !== EventSource.CLOSED) return;
+      void this.diagnose().then((error) => {
+        if (this.source !== source || error.code === "unauthorized") return;
+        this.retry = window.setTimeout(() => {
+          if (this.source === source) this.connect();
+        }, RECONNECT_MS);
+      });
+    });
+  },
+
+  /** Why the stream failed; signs out when the session is gone. */
+  async diagnose(): Promise<IpcError> {
+    try {
+      const session = await getAdminSession();
+      if (!session.authenticated) {
+        signedOut();
+        return new IpcError("unauthorized", "admin session ended");
+      }
+      return new IpcError("network_error", "event stream failed");
+    } catch (reason) {
+      return toIpcError(reason);
+    }
+  },
+
+  close(): void {
+    window.clearTimeout(this.retry);
+    this.source?.close();
+    this.source = null;
+    this.opened = null;
+    this.live = false;
+  },
+};
 
 export type { UnlistenFn };

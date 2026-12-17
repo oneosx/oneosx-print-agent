@@ -52,6 +52,10 @@ const messages = {
   bluetooth_unavailable: "Bluetooth ist nicht verfügbar.",
   invalid_frame: "Bluetooth-Übertragung fehlgeschlagen. Erneut versuchen.",
   job_deleted: "Der Auftrag wurde aus der Druckwarteschlange entfernt.",
+  html_unavailable: "Dieser Server kann kein HTML drucken. Chromium installieren.",
+  admin_auth_failed: "Falsches Passwort.",
+  rate_limited: "Zu viele Versuche. In einer Minute erneut versuchen.",
+  setup_code_invalid: "Ungültiger Einrichtungscode. Serverprotokoll prüfen.",
   agent_not_found: "Druckassistent nicht gefunden. Läuft er?",
   network_error: "Netzwerkfehler. Druckassistent nicht erreichbar.",
 } satisfies ErrorMessages;

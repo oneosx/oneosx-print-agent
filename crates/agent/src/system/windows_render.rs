@@ -274,7 +274,7 @@ pub(super) fn print(
     let job_id = dc.finish()?;
     Ok(DocumentOutcome {
         job_id: Some(job_id),
-        pages: pages_sent,
+        pages: Some(pages_sent),
     })
 }
 

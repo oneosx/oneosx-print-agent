@@ -20,6 +20,9 @@ export const ERROR_CODES = [
   "forbidden_host",
   "pairing_code_invalid",
   "lan_disabled",
+  "admin_auth_failed",
+  "rate_limited",
+  "setup_code_invalid",
   // Service
   "ports_exhausted",
   "listen_failed",
@@ -53,6 +56,7 @@ export const ERROR_CODES = [
   "unsupported_option",
   "documents_not_supported",
   "render_failed",
+  "html_unavailable",
   // Transport
   "connect_failed",
   "connect_timeout",

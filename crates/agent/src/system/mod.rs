@@ -7,15 +7,18 @@ use crate::model::{
     Capabilities, ColorMode, Duplex, Orientation, PrinterStatus, Scale, SpoolerJobStatus,
 };
 
-#[cfg(not(windows))]
-mod mock;
+#[cfg(unix)]
+mod cups;
 #[cfg(windows)]
 mod windows;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemPrinter {
-    /// Name as the OS knows it; unique among system printers.
+    /// Name as the OS knows it (the CUPS queue name); unique among system
+    /// printers, stable, used for ids and spooling.
     pub name: String,
+    /// What people see: CUPS `printer-info`, else `name`.
+    pub display_name: String,
     pub is_default: bool,
     pub status: PrinterStatus,
     pub driver: Option<String>,
@@ -100,8 +103,8 @@ pub enum PaperChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DocumentOutcome {
     pub job_id: Option<u32>,
-    /// Pages sent, per copy.
-    pub pages: u32,
+    /// Pages sent, per copy, when known (CUPS renders PDFs itself).
+    pub pages: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,16 +124,15 @@ pub enum SpoolerJob {
     Ended { canceled: bool, message: String },
 }
 
-/// The backend for this platform: winspool on Windows; elsewhere a mock that
-/// writes each document to `<data_dir>/mock-prints/` for development.
-pub fn platform_backend(data_dir: &std::path::Path) -> Box<dyn SystemPrinters> {
+/// The backend for this platform: winspool on Windows, CUPS on macOS and
+/// Linux.
+pub fn platform_backend() -> Box<dyn SystemPrinters> {
     #[cfg(windows)]
     {
-        let _ = data_dir;
         Box::new(windows::Winspool)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        Box::new(mock::MockPrinters::new(data_dir.join("mock-prints")))
+        Box::new(cups::Cups::from_env())
     }
 }

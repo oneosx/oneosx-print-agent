@@ -58,16 +58,22 @@ const messages = {
   sdkCommentPrinter: "bỏ trống để dùng máy in mặc định",
   sdkCommentIdempotency: "tránh in trùng",
   sdkCommentDone: "ném mã lỗi khi thất bại",
+  sdkCommentServer: "địa chỉ máy chủ này",
+  sdkCommentToken: "lấy từ pair() bằng mã ở “Truy cập → Ghép nối thiết bị”",
+  sdkHttpsNote:
+    "Trang HTTPS chỉ kết nối được máy chủ HTTPS: khởi động với --tls-cert và --tls-key (xem docs/server.md).",
   overviewHelpLink: "Hướng dẫn tích hợp",
 
   helpPhoneTitle: "In từ điện thoại",
   helpPhoneLanTitle: "Mạng LAN",
   helpPhoneLanText:
     "Bật “Truy cập qua LAN” trong “Cài đặt”, rồi vào “Truy cập → Ghép nối thiết bị” và quét mã bằng điện thoại. Điện thoại phải cùng mạng với máy tính.",
+  helpPhoneLanTextServer:
+    "Vào “Truy cập → Ghép nối thiết bị” và quét mã bằng điện thoại. Điện thoại phải cùng mạng với máy chủ.",
   helpPhoneLanAction: "Ghép nối",
   helpPhoneBluetoothTitle: "Bluetooth",
   helpPhoneBluetoothText:
-    "Khi bật “Truy cập qua Bluetooth” trong “Cài đặt”, ứng dụng và Chrome trên Android có thể ghép nối và in qua Bluetooth. Hỗ trợ Windows và macOS.",
+    "Khi bật “Truy cập qua Bluetooth” trong “Cài đặt”, ứng dụng và Chrome trên Android có thể ghép nối và in qua Bluetooth.",
   helpPhoneBluetoothAction: "Cài đặt",
   helpFaqTitle: "Câu hỏi thường gặp",
   faqNoResponseQ: "Bấm in trên web nhưng không có gì xảy ra",
@@ -239,6 +245,7 @@ const messages = {
   pairDevice: "Ghép nối thiết bị",
   pairTitle: "Ghép nối thiết bị mới",
   pairDescription: "Quét bằng điện thoại cùng mạng.",
+  pairDescriptionServer: "Quét bằng điện thoại cùng mạng với máy chủ.",
   pairDescriptionBluetooth: "Quét bằng ứng dụng hỗ trợ Bluetooth.",
   pairBluetoothName: "Tên Bluetooth",
   pairChannelsOff: "Cần bật LAN hoặc Bluetooth để ghép nối. Hãy cho phép nếu hệ thống hỏi.",
@@ -292,6 +299,30 @@ const messages = {
   portableBadge: "Bản di động",
   portableHint: "Dữ liệu lưu trong thư mục data cạnh chương trình.",
   versionTitle: "Phiên bản",
+
+  authLoginDescription: "Nhập mật khẩu quản trị.",
+  authSetupDescription: "Lần chạy đầu: hãy đặt mật khẩu quản trị.",
+  authPassword: "Mật khẩu quản trị",
+  authLogin: "Đăng nhập",
+  authSetupCode: "Mã thiết lập",
+  authSetupCodeHint: "Có trong nhật ký máy chủ khi khởi động",
+  authSetup: "Đặt mật khẩu",
+  authForgot: "Quên mật khẩu? Chạy {command} trên máy chủ rồi khởi động lại dịch vụ.",
+  validationSetupCode: "8 chữ số",
+  validationPasswordMismatch: "Mật khẩu không khớp",
+  passwordRule: "Ít nhất {min} ký tự",
+  passwordCurrent: "Mật khẩu hiện tại",
+  passwordNew: "Mật khẩu mới",
+  passwordConfirm: "Xác nhận mật khẩu mới",
+  adminPasswordTitle: "Mật khẩu quản trị",
+  adminPasswordDescription: "Dùng để đăng nhập trang quản trị này.",
+  changePassword: "Đổi",
+  changePasswordTitle: "Đổi mật khẩu quản trị",
+  changePasswordDescription: "Các trình duyệt khác sẽ bị đăng xuất.",
+  passwordChanged: "Đã đổi mật khẩu quản trị",
+  logoutTitle: "Đăng xuất",
+  logoutDescription: "Đăng xuất trang quản trị trên trình duyệt này.",
+  logout: "Đăng xuất",
 } satisfies DesktopMessages;
 
 export default messages;

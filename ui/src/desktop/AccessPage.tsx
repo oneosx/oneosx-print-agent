@@ -12,7 +12,7 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 
 import type { IpcError, Pairing } from "../api";
-import { toIpcError } from "../api";
+import { serverMode, toIpcError } from "../api";
 import { t } from "../i18n/desktop";
 import { errorText } from "../i18n/errors";
 import { CopyButton } from "./CopyButton";
@@ -365,7 +365,7 @@ function PairingCode({ pairing, onRegenerate }: { pairing: Pairing; onRegenerate
   return (
     <div className="flex flex-col items-center gap-4 [@media(max-height:560px)]:gap-3">
       <p className="text-center text-sm leading-5 text-fg-muted">
-        {pairing.url ? t("pairDescription") : t("pairDescriptionBluetooth")}
+        {pairing.url ? (serverMode ? t("pairDescriptionServer") : t("pairDescription")) : t("pairDescriptionBluetooth")}
       </p>
       {/* QR codes need a light quiet zone in both themes. */}
       <div className="relative rounded-2xl border border-line bg-[#fdfdfe] p-3.5 elevation-card">

@@ -4,10 +4,16 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::serve::ListenerExt;
-use tokio::net::TcpListener;
+use axum::Router;
+use axum::extract::connect_info::Connected;
+use axum::serve::{IncomingStream, Listener, ListenerExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 
 use crate::agent::Inner;
 use crate::error::{AgentError, ErrorCode};
@@ -96,32 +102,67 @@ impl ServerHandle {
     }
 }
 
-/// Binds and serves the HTTP API in the background.
+/// Binds and serves the HTTP API in the background, with `extra` routes
+/// merged in (see [`crate::http::router`]) and over TLS when `tls` is set.
 pub(crate) async fn start(
     inner: Arc<Inner>,
     ip: IpAddr,
     ports: Vec<u16>,
+    extra: Option<Router>,
+    tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<ServerHandle, BindError> {
     let listener = bind(ip, ports).await?;
     let addr = listener.local_addr().map_err(|source| BindError::Io {
         addr: SocketAddr::new(ip, 0),
         source,
     })?;
-    let (shutdown, mut shutdown_rx) = watch::channel(false);
+    let (shutdown, shutdown_rx) = watch::channel(false);
     let (closed_tx, closed) = oneshot::channel::<()>();
-    let app = crate::http::router(inner, shutdown_rx.clone())
-        .into_make_service_with_connect_info::<SocketAddr>();
-    // The closure owns `closed_tx`; axum drops it with the listener, which
+    let app = crate::http::router(inner, shutdown_rx.clone(), extra);
+    // The closures own `closed_tx`; axum drops it with the listener, which
     // tells `stop` that the port is free again.
-    let listener = listener.tap_io(move |stream| {
-        let _ = &closed_tx;
-        if let Err(err) = stream.set_nodelay(true) {
-            tracing::trace!(error = %err, "cannot set TCP_NODELAY");
-        }
-    });
+    match tls {
+        None => spawn_serve(
+            listener.tap_io(move |stream| {
+                let _ = &closed_tx;
+                set_nodelay(stream);
+            }),
+            app,
+            shutdown_rx,
+            addr,
+        ),
+        Some(config) => spawn_serve(
+            TlsListener::new(listener, config).tap_io(move |stream| {
+                let _ = &closed_tx;
+                set_nodelay(stream.get_ref().0);
+            }),
+            app,
+            shutdown_rx,
+            addr,
+        ),
+    }
+    Ok(ServerHandle {
+        port: addr.port(),
+        shutdown,
+        closed,
+    })
+}
+
+fn set_nodelay(stream: &TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        tracing::trace!(error = %err, "cannot set TCP_NODELAY");
+    }
+}
+
+fn spawn_serve<L>(listener: L, app: Router, mut shutdown: watch::Receiver<bool>, addr: SocketAddr)
+where
+    L: Listener<Addr = SocketAddr>,
+    for<'a> SocketAddr: Connected<IncomingStream<'a, L>>,
+{
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         let signal = async move {
-            let _ = shutdown_rx.wait_for(|stop| *stop).await;
+            let _ = shutdown.wait_for(|stop| *stop).await;
         };
         if let Err(err) = axum::serve(listener, app)
             .with_graceful_shutdown(signal)
@@ -130,11 +171,82 @@ pub(crate) async fn start(
             tracing::error!(%addr, error = %err, "HTTP service stopped");
         }
     });
-    Ok(ServerHandle {
-        port: addr.port(),
-        shutdown,
-        closed,
-    })
+}
+
+/// A TLS handshake that has not finished by then is dropped.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Accepts TCP connections and yields them once their TLS handshake
+/// completes. Handshakes run concurrently, so a stalled client cannot hold
+/// up others; dropping the listener closes the socket and aborts pending
+/// handshakes.
+struct TlsListener {
+    tcp: TcpListener,
+    acceptor: TlsAcceptor,
+    handshakes: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
+}
+
+impl TlsListener {
+    fn new(tcp: TcpListener, config: Arc<rustls::ServerConfig>) -> Self {
+        Self {
+            tcp,
+            acceptor: TlsAcceptor::from(config),
+            handshakes: JoinSet::new(),
+        }
+    }
+}
+
+impl Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            tokio::select! {
+                accepted = self.tcp.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        let acceptor = self.acceptor.clone();
+                        self.handshakes.spawn(async move {
+                            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                                Ok(Ok(stream)) => Some((stream, peer)),
+                                Ok(Err(err)) => {
+                                    tracing::debug!(%peer, error = %err, "TLS handshake failed");
+                                    None
+                                }
+                                Err(_) => {
+                                    tracing::debug!(%peer, "TLS handshake timed out");
+                                    None
+                                }
+                            }
+                        });
+                    }
+                    // Per-connection errors (reset before accept) are
+                    // harmless; others (out of file descriptors) need a
+                    // pause before retrying.
+                    Err(err) => {
+                        tracing::debug!(error = %err, "accept failed");
+                        if !matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionRefused
+                        ) {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                },
+                Some(done) = self.handshakes.join_next() => {
+                    if let Ok(Some(connection)) = done {
+                        return connection;
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
 }
 
 /// IPv4 addresses of this computer that a phone on the same LAN can reach,

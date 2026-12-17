@@ -53,6 +53,10 @@ const messages = {
   bluetooth_unavailable: "Bluetooth indisponible.",
   invalid_frame: "Échec du transfert Bluetooth. Réessayez.",
   job_deleted: "La tâche a été retirée de la file d'impression.",
+  html_unavailable: "Ce serveur ne peut pas imprimer le HTML. Installez-y Chromium.",
+  admin_auth_failed: "Mot de passe incorrect.",
+  rate_limited: "Trop de tentatives. Réessayez dans une minute.",
+  setup_code_invalid: "Code de configuration non valide. Consultez le journal du serveur.",
   agent_not_found: "Assistant d'impression introuvable. Vérifiez qu'il est en marche.",
   network_error: "Erreur réseau. Assistant d'impression injoignable.",
 } satisfies ErrorMessages;

@@ -3,9 +3,12 @@
 //!
 //! [`Agent::start`] loads the configuration, starts the per-printer job
 //! queues, printer status polling and the HTTP API; the shell drives
-//! everything else through the [`Agent`] methods and [`Event`]s.
+//! everything else through the [`Agent`] methods and [`Event`]s. The
+//! headless server (`crates/server`) embeds it the same way; [`admin`] holds
+//! the commands both expose.
 
 mod access;
+pub mod admin;
 mod agent;
 pub mod bluetooth;
 mod clock;
@@ -19,6 +22,7 @@ mod http;
 mod ids;
 pub mod ipp;
 mod job;
+pub mod logging;
 pub mod model;
 mod net;
 mod printers;
@@ -32,7 +36,8 @@ mod testing;
 
 pub use access::{ApprovedOrigin, Device, OriginRequest, Pairing};
 pub use agent::{
-    Agent, AgentOptions, ServiceStatus, Settings, SettingsUpdate, StaticAssets, resolve_data_dir,
+    Agent, AgentOptions, ServerMode, ServiceStatus, Settings, SettingsUpdate, StaticAssets,
+    launcher_path, resolve_data_dir,
 };
 pub use bluetooth::BluetoothStatus;
 pub use discovery::DiscoveredPrinter;

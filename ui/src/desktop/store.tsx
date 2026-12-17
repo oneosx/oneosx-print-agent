@@ -1,6 +1,7 @@
 // Desktop state: initial loads over IPC, then kept current purely by the
 // `agent-event` / `log` Tauri events and the results of the user's own
-// commands. There is no polling and no manual refresh.
+// commands. There is no polling and no manual refresh. On the server's admin
+// page, a dropped event stream reloads the snapshots once it is back.
 
 import {
   createContext,
@@ -64,6 +65,7 @@ export interface State {
   devices: Device[];
   devicesLoad: Load;
   settings: AgentSettings | null;
+  /** `null` until loaded, and always on the server (no autostart there). */
   autostart: boolean | null;
   settingsLoad: Load;
   /** Oldest first. */
@@ -115,6 +117,7 @@ type Action =
   | { type: "log"; line: LogLine }
   | { type: "loadFailed"; key: LoadKey; error: IpcError }
   | { type: "liveFailed"; error: IpcError }
+  | { type: "liveRestored" }
   | { type: "overviewLoaded"; overview: api.Overview }
   | { type: "printersLoaded"; printers: Printer[] }
   | { type: "jobsLoaded"; jobs: JobRecord[] }
@@ -194,6 +197,10 @@ function reduce(state: State, action: Action): State {
       return { ...state, [action.key]: { status: "error", error: action.error } };
     case "liveFailed":
       return { ...state, liveError: action.error };
+    case "liveRestored":
+      // Requests resolved while offline would linger in a merge; reload the
+      // list as if for the first time. The other snapshots replace or merge.
+      return { ...state, liveError: null, requestsLoad: loading, resolvedRequests: new Set() };
     case "overviewLoaded": {
       const { service, bluetooth, ...info } = action.overview;
       return { ...state, info, service, bluetooth, overviewLoad: ready };
@@ -215,7 +222,7 @@ function reduce(state: State, action: Action): State {
       return { ...state, devices: action.devices, devicesLoad: ready };
     case "settingsLoaded": {
       const { autostart, ...settings } = action.settings;
-      return { ...state, settings, autostart, settingsLoad: ready };
+      return { ...state, settings, autostart: autostart ?? null, settingsLoad: ready };
     }
     case "logsLoaded": {
       const seen = new Set(action.logs.map(logKey));
@@ -395,8 +402,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       dispatch({ type: "liveFailed", error: api.toIpcError(reason) });
     });
 
-    void subscriptions.then(() => {
-      if (disposed) return;
+    const loadAll = () => {
       load(dispatch, "overviewLoad", api.getOverview, (overview) => ({ type: "overviewLoaded", overview }));
       load(dispatch, "printersLoad", api.listPrinters, (printers) => ({ type: "printersLoaded", printers }));
       load(dispatch, "jobsLoad", api.listJobs, (jobs) => ({ type: "jobsLoaded", jobs }));
@@ -408,10 +414,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       load(dispatch, "devicesLoad", api.listDevices, (devices) => ({ type: "devicesLoaded", devices }));
       load(dispatch, "settingsLoad", api.getSettings, (settings) => ({ type: "settingsLoaded", settings }));
       load(dispatch, "logsLoad", api.getLogs, (logs) => ({ type: "logsLoaded", logs }));
+    };
+
+    void subscriptions.then(() => {
+      if (!disposed) loadAll();
+    });
+
+    // Server mode only: events missed while the stream was down are
+    // recovered from fresh snapshots.
+    const unlistenLive = api.onLiveChange((live) => {
+      if (live) {
+        dispatch({ type: "liveRestored" });
+        loadAll();
+      } else {
+        dispatch({ type: "liveFailed", error: new api.IpcError("network_error", "event stream disconnected") });
+      }
     });
 
     return () => {
       disposed = true;
+      unlistenLive();
       for (const fn of unlisten) fn();
     };
   }, []);

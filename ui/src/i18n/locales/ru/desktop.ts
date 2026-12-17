@@ -58,16 +58,22 @@ const messages = {
   sdkCommentPrinter: "если не указан — принтер по умолчанию",
   sdkCommentIdempotency: "защита от повторной печати",
   sdkCommentDone: "при сбое выбрасывает код ошибки",
+  sdkCommentServer: "адрес этого сервера",
+  sdkCommentToken: "из pair() с кодом из «Доступ → Привязать устройство»",
+  sdkHttpsNote:
+    "Страницы HTTPS подключаются только к серверу HTTPS: запустите его с --tls-cert и --tls-key (см. docs/server.md).",
   overviewHelpLink: "Как подключить",
 
   helpPhoneTitle: "Печать с телефона",
   helpPhoneLanTitle: "Локальная сеть",
   helpPhoneLanText:
     "Включите «Доступ по локальной сети» в «Настройках», затем откройте «Доступ → Привязать устройство» и отсканируйте код телефоном. Телефон и компьютер должны быть в одной сети.",
+  helpPhoneLanTextServer:
+    "Откройте «Доступ → Привязать устройство» и отсканируйте код телефоном. Телефон и сервер должны быть в одной сети.",
   helpPhoneLanAction: "Привязать",
   helpPhoneBluetoothTitle: "Bluetooth",
   helpPhoneBluetoothText:
-    "Когда в «Настройках» включён «Доступ по Bluetooth», приложения и Chrome на Android могут привязаться и печатать по Bluetooth. Поддерживаются Windows и macOS.",
+    "Когда в «Настройках» включён «Доступ по Bluetooth», приложения и Chrome на Android могут привязаться и печатать по Bluetooth.",
   helpPhoneBluetoothAction: "Настройки",
   helpFaqTitle: "Частые вопросы",
   faqNoResponseQ: "Сайт не реагирует на печать",
@@ -240,6 +246,7 @@ const messages = {
   pairDevice: "Привязать устройство",
   pairTitle: "Привязка нового устройства",
   pairDescription: "Отсканируйте телефоном, подключённым к той же сети.",
+  pairDescriptionServer: "Отсканируйте телефоном, подключённым к той же сети, что и сервер.",
   pairDescriptionBluetooth: "Отсканируйте в приложении с поддержкой Bluetooth.",
   pairBluetoothName: "Имя Bluetooth",
   pairChannelsOff: "Для привязки нужна локальная сеть или Bluetooth. Разрешите системный запрос, если он появится.",
@@ -293,6 +300,30 @@ const messages = {
   portableBadge: "Портативная версия",
   portableHint: "Данные хранятся в папке data рядом с программой.",
   versionTitle: "Версия",
+
+  authLoginDescription: "Введите пароль администратора.",
+  authSetupDescription: "Первый запуск: задайте пароль администратора.",
+  authPassword: "Пароль администратора",
+  authLogin: "Войти",
+  authSetupCode: "Код настройки",
+  authSetupCodeHint: "Выводится в журнал сервера при запуске",
+  authSetup: "Задать пароль",
+  authForgot: "Забыли пароль? Выполните на сервере {command} и перезапустите службу.",
+  validationSetupCode: "8 цифр",
+  validationPasswordMismatch: "Пароли не совпадают",
+  passwordRule: "Не менее {min} символов",
+  passwordCurrent: "Текущий пароль",
+  passwordNew: "Новый пароль",
+  passwordConfirm: "Повторите новый пароль",
+  adminPasswordTitle: "Пароль администратора",
+  adminPasswordDescription: "Нужен для входа на эту страницу управления.",
+  changePassword: "Изменить",
+  changePasswordTitle: "Смена пароля администратора",
+  changePasswordDescription: "В других браузерах будет выполнен выход.",
+  passwordChanged: "Пароль администратора изменён",
+  logoutTitle: "Выйти",
+  logoutDescription: "Выйти со страницы управления в этом браузере.",
+  logout: "Выйти",
 } satisfies DesktopMessages;
 
 export default messages;

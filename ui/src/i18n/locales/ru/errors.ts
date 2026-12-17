@@ -52,6 +52,10 @@ const messages = {
   bluetooth_unavailable: "Bluetooth недоступен.",
   invalid_frame: "Ошибка передачи по Bluetooth. Повторите.",
   job_deleted: "Задание удалено из очереди печати.",
+  html_unavailable: "Этот сервер не может печатать HTML. Установите на него Chromium.",
+  admin_auth_failed: "Неверный пароль.",
+  rate_limited: "Слишком много попыток. Повторите через минуту.",
+  setup_code_invalid: "Неверный код настройки. Проверьте журнал сервера.",
   agent_not_found: "Помощник печати не найден. Убедитесь, что он запущен.",
   network_error: "Ошибка сети. Нет связи с помощником печати.",
 } satisfies ErrorMessages;

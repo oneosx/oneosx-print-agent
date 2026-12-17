@@ -58,16 +58,22 @@ const messages = {
   sdkCommentPrinter: "省略すると既定のプリンター",
   sdkCommentIdempotency: "二重印刷を防止",
   sdkCommentDone: "失敗時はエラーコードをスロー",
+  sdkCommentServer: "このサーバーのアドレス",
+  sdkCommentToken: "「アクセス → デバイスをペアリング」のコードで pair() から取得",
+  sdkHttpsNote:
+    "HTTPS のページは HTTPS のサーバーにしか接続できません。--tls-cert と --tls-key を付けて起動してください（docs/server.md 参照）。",
   overviewHelpLink: "連携ガイド",
 
   helpPhoneTitle: "スマホから印刷",
   helpPhoneLanTitle: "LAN",
   helpPhoneLanText:
     "「設定」で LAN アクセスをオンにし、「アクセス → デバイスをペアリング」のコードをスマホで読み取ります。スマホはパソコンと同じ LAN に接続してください。",
+  helpPhoneLanTextServer:
+    "「アクセス → デバイスをペアリング」のコードをスマホで読み取ります。スマホはサーバーと同じ LAN に接続してください。",
   helpPhoneLanAction: "ペアリング",
   helpPhoneBluetoothTitle: "Bluetooth",
   helpPhoneBluetoothText:
-    "「設定」で Bluetooth アクセスをオンにすると、アプリや Android の Chrome から Bluetooth でペアリング・印刷できます。Windows と macOS に対応しています。",
+    "「設定」で Bluetooth アクセスをオンにすると、アプリや Android の Chrome から Bluetooth でペアリング・印刷できます。",
   helpPhoneBluetoothAction: "設定へ",
   helpFaqTitle: "よくある質問",
   faqNoResponseQ: "Web ページで印刷しても反応がない",
@@ -239,6 +245,7 @@ const messages = {
   pairDevice: "デバイスをペアリング",
   pairTitle: "新しいデバイスをペアリング",
   pairDescription: "スマホでコードを読み取ってください。スマホはこのパソコンと同じ LAN に接続してください。",
+  pairDescriptionServer: "スマホでコードを読み取ってください。スマホはサーバーと同じ LAN に接続してください。",
   pairDescriptionBluetooth: "Bluetooth 対応アプリでコードを読み取り、ペアリングします。",
   pairBluetoothName: "Bluetooth 名",
   pairChannelsOff: "ペアリングには LAN または Bluetooth をオンにしてください。システムの確認が表示されたら許可してください。",
@@ -292,6 +299,30 @@ const messages = {
   portableBadge: "ポータブル",
   portableHint: "データはプログラムと同じ場所の data フォルダーに保存されます。",
   versionTitle: "バージョン",
+
+  authLoginDescription: "管理者パスワードを入力してください。",
+  authSetupDescription: "初回起動です。管理者パスワードを設定してください。",
+  authPassword: "管理者パスワード",
+  authLogin: "ログイン",
+  authSetupCode: "セットアップコード",
+  authSetupCodeHint: "起動時にサーバーのログに出力されます",
+  authSetup: "設定を完了",
+  authForgot: "忘れた場合は、サーバーで {command} を実行してからサービスを再起動してください。",
+  validationSetupCode: "8 桁の数字",
+  validationPasswordMismatch: "パスワードが一致しません",
+  passwordRule: "{min} 文字以上",
+  passwordCurrent: "現在のパスワード",
+  passwordNew: "新しいパスワード",
+  passwordConfirm: "新しいパスワード（確認）",
+  adminPasswordTitle: "管理者パスワード",
+  adminPasswordDescription: "この管理ページへのログインに使います。",
+  changePassword: "変更",
+  changePasswordTitle: "管理者パスワードを変更",
+  changePasswordDescription: "ほかのブラウザーはログアウトされます。",
+  passwordChanged: "管理者パスワードを変更しました",
+  logoutTitle: "ログアウト",
+  logoutDescription: "このブラウザーで管理ページからログアウトします。",
+  logout: "ログアウト",
 } satisfies DesktopMessages;
 
 export default messages;

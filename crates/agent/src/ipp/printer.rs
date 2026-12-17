@@ -2,6 +2,7 @@
 //! agent's model (capabilities, status, paper sizes).
 
 use super::codec::{self, Attribute, Message, Value, group};
+use super::{JPEG, PDF, PNG, PWG_RASTER};
 use crate::model::{Capabilities, Paper, PrinterState, PrinterStatus, StatusDetail, Tray};
 
 /// Attributes requested from the printer.
@@ -23,6 +24,7 @@ pub(super) const REQUESTED: &[&str] = &[
     "printer-resolution-supported",
     "printer-resolution-default",
     "copies-supported",
+    "multiple-document-handling-supported",
     "orientation-requested-supported",
     "print-scaling-supported",
     "page-ranges-supported",
@@ -80,6 +82,7 @@ pub(super) struct PrinterAttributes {
     pub resolution_default: Option<(u32, u32)>,
     pub resolutions: Vec<(u32, u32)>,
     pub copies: Option<(i32, i32)>,
+    pub document_handling: Vec<String>,
     pub orientations: Vec<i32>,
     pub scalings: Vec<String>,
     pub page_ranges: bool,
@@ -132,7 +135,16 @@ fn member<'a>(members: &'a [Attribute], name: &str) -> Option<&'a Value> {
 
 impl PrinterAttributes {
     pub(super) fn from_message(message: &Message) -> Self {
-        let get = |name: &str| message.attribute(group::PRINTER, name);
+        Self::from_lookup(|name| message.attribute(group::PRINTER, name))
+    }
+
+    /// One printer group of a `CUPS-Get-Printers` response.
+    #[cfg(unix)]
+    pub(super) fn from_group(attributes: &[Attribute]) -> Self {
+        Self::from_lookup(|name| attributes.iter().find(|a| a.name == name))
+    }
+
+    fn from_lookup<'a>(get: impl Fn(&str) -> Option<&'a Attribute>) -> Self {
         let mut attributes = PrinterAttributes {
             name: first_string(get("printer-name")),
             model: first_string(get("printer-make-and-model")),
@@ -163,6 +175,7 @@ impl PrinterAttributes {
                     Value::Integer(n) => Some((1, *n)),
                     _ => None,
                 }),
+            document_handling: strings(get("multiple-document-handling-supported")),
             orientations: get("orientation-requested-supported")
                 .map(|a| a.values.iter().filter_map(Value::as_int).collect())
                 .unwrap_or_default(),
@@ -261,7 +274,9 @@ impl PrinterAttributes {
             .filter(|d| papers.iter().any(|p| &p.id == *d))
             .cloned();
         Capabilities {
-            documents: true,
+            documents: [PDF, JPEG, PNG, PWG_RASTER]
+                .iter()
+                .any(|format| self.supports_format(format)),
             papers,
             default_paper,
             custom_paper: self.custom_sizes,

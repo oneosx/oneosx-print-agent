@@ -1,0 +1,39 @@
+[package]
+name = "oneosx-print-server"
+description = "Headless print server: the print agent plus a browser admin UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "oneosx-print-server"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = "0.6"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+dirs = "7"
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.4"
+oneosx-print-agent = { path = "../agent" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = { version = "2.6", default-features = false }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+
+# Hands the DevTools pipe to the headless browser as fds 3 and 4.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

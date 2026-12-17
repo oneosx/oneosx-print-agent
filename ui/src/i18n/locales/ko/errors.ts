@@ -52,6 +52,10 @@ const messages = {
   bluetooth_unavailable: "블루투스를 사용할 수 없습니다.",
   invalid_frame: "블루투스 전송 오류입니다. 다시 시도하세요.",
   job_deleted: "작업이 인쇄 대기열에서 삭제되었습니다.",
+  html_unavailable: "이 서버에서는 HTML을 인쇄할 수 없습니다. Chromium을 설치하세요.",
+  admin_auth_failed: "비밀번호가 틀렸습니다.",
+  rate_limited: "시도 횟수가 너무 많습니다. 1분 후 다시 시도하세요.",
+  setup_code_invalid: "설정 코드가 올바르지 않습니다. 서버 로그를 확인하세요.",
   agent_not_found: "프린트 에이전트를 찾을 수 없습니다. 실행 중인지 확인하세요.",
   network_error: "네트워크 오류로 프린트 에이전트에 연결할 수 없습니다.",
 } satisfies ErrorMessages;

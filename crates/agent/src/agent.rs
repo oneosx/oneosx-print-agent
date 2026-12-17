@@ -13,7 +13,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
 
 use crate::access::{AccessState, ApprovedOrigin, Device, OriginRequest, Pairing};
-use crate::bluetooth::BluetoothStatus;
+use crate::bluetooth::{BluetoothPairing, BluetoothStatus};
 use crate::config::{Config, ConfigStore};
 use crate::discovery::{self, DiscoveredPrinter};
 use crate::error::{AgentError, ErrorCode};
@@ -34,13 +34,29 @@ const EVENT_CAPACITY: usize = 256;
 pub struct AgentOptions {
     /// Where `config.json` lives; see [`resolve_data_dir`].
     pub data_dir: PathBuf,
-    /// `system::platform_backend(&data_dir)` in production.
+    /// `system::platform_backend()` in production.
     pub system: Box<dyn SystemPrinters>,
     /// Pages served at `/`, `/m/` and `/assets/*`; 404 when absent.
     pub assets: Option<Arc<dyn StaticAssets>>,
-    /// Converts HTML jobs to PDF. Without it, HTML jobs fail with
-    /// `render_failed`.
+    /// Converts HTML jobs to PDF. Without it, HTML jobs are refused with
+    /// `html_unavailable`.
     pub html: Option<Arc<dyn crate::render::HtmlRenderer>>,
+    /// Headless server mode; `None` on the desktop.
+    pub server: Option<ServerMode>,
+}
+
+/// How the headless server (`oneosx-print-server`) runs the HTTP service.
+/// LAN access is always on: the stored setting is forced on at start and
+/// [`Agent::update_settings`] refuses to turn it off.
+pub struct ServerMode {
+    /// Listen on this port only instead of [`DEFAULT_PORTS`].
+    pub port: Option<u16>,
+    /// Serve HTTPS with this configuration instead of HTTP.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Builds routes merged into the network listener (never into
+    /// Bluetooth access), such as the admin API. They own `/` and must not
+    /// overlap the agent's routes. Called whenever the listener (re)binds.
+    pub routes: Arc<dyn Fn(&Agent) -> axum::Router + Send + Sync>,
 }
 
 /// Static files served without authentication: the phone page and its
@@ -95,6 +111,17 @@ pub struct SettingsUpdate {
     pub language: Option<Option<UiLanguage>>,
 }
 
+/// The file the user launched: the `.AppImage` file in a Linux AppImage
+/// (whose executable runs from a read-only mount, see `APPIMAGE`), else the
+/// executable. Portable `data/` lives next to it.
+pub fn launcher_path() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(appimage));
+    }
+    std::env::current_exe()
+}
+
 /// Where the agent keeps its data: `<exe dir>/data` when that directory
 /// exists (portable mode), else `default_dir`. Returns the directory and
 /// whether it is portable.
@@ -129,23 +156,18 @@ pub(crate) struct Backends {
     pub bluetooth: BluetoothStarter,
 }
 
-impl Default for Backends {
-    fn default() -> Self {
+impl Backends {
+    /// The real transports; `pairing` says who answers Bluetooth pairing
+    /// requests.
+    pub(crate) fn new(pairing: BluetoothPairing) -> Self {
         Self {
             ipp: Arc::new(Ipp),
-            bluetooth: Arc::new(start_bluetooth_service),
+            bluetooth: Arc::new(move |router, runtime, name: &str, on_status| {
+                crate::bluetooth::start(router, runtime, name, pairing, on_status)
+                    .map(|service| Box::new(service) as Box<dyn Send>)
+            }),
         }
     }
-}
-
-fn start_bluetooth_service(
-    router: axum::Router,
-    runtime: Handle,
-    name: &str,
-    on_status: StatusSink,
-) -> Result<Box<dyn Send>, AgentError> {
-    crate::bluetooth::start(router, runtime, name, on_status)
-        .map(|service| Box::new(service) as Box<dyn Send>)
 }
 
 /// Bluetooth access: its status and, while it runs, the service.
@@ -190,6 +212,7 @@ pub(crate) struct Inner {
     server: tokio::sync::Mutex<Option<ServerHandle>>,
     /// Ports to try, in order.
     ports: Vec<u16>,
+    pub(crate) server_mode: Option<ServerMode>,
 }
 
 impl Inner {
@@ -302,7 +325,7 @@ impl Inner {
         };
         self.set_bluetooth_status(Some(generation), BluetoothStatus::Starting);
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let router = crate::http::router(Arc::clone(self), shutdown_rx);
+        let router = crate::http::router(Arc::clone(self), shutdown_rx, None);
         let weak = Arc::downgrade(self);
         let on_status: StatusSink = Arc::new(move |status| {
             if let Some(inner) = weak.upgrade() {
@@ -372,7 +395,13 @@ impl Inner {
         } else {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         };
-        let state = match server::start(Arc::clone(self), ip, ports).await {
+        let extra = self.server_mode.as_ref().map(|mode| {
+            (mode.routes)(&Agent {
+                inner: Arc::clone(self),
+            })
+        });
+        let tls = self.server_mode.as_ref().and_then(|mode| mode.tls.clone());
+        let state = match server::start(Arc::clone(self), ip, ports, extra, tls).await {
             Ok(handle) => {
                 let port = handle.port();
                 tracing::info!(%ip, port, "HTTP service listening");
@@ -405,11 +434,21 @@ impl Agent {
     /// [`Agent::service`] reports it. Errors: `internal` when the data
     /// directory or the configuration cannot be read or created.
     pub async fn start(opts: AgentOptions) -> Result<Agent, AgentError> {
-        Self::start_on(opts, DEFAULT_PORTS.collect()).await
+        let ports = match opts.server.as_ref().and_then(|mode| mode.port) {
+            Some(port) => vec![port],
+            None => DEFAULT_PORTS.collect(),
+        };
+        Self::start_on(opts, ports).await
     }
 
     pub(crate) async fn start_on(opts: AgentOptions, ports: Vec<u16>) -> Result<Agent, AgentError> {
-        Self::start_with(opts, ports, Backends::default()).await
+        // Desktop environments run a pairing agent; headless servers do not.
+        let pairing = if opts.server.is_some() {
+            BluetoothPairing::JustWorks
+        } else {
+            BluetoothPairing::System
+        };
+        Self::start_with(opts, ports, Backends::new(pairing)).await
     }
 
     pub(crate) async fn start_with(
@@ -422,7 +461,9 @@ impl Agent {
             system,
             assets,
             html,
+            server: server_mode,
         } = opts;
+        let force_lan = server_mode.is_some();
         let (config, portable) = {
             let data_dir = data_dir.clone();
             tokio::task::spawn_blocking(move || {
@@ -434,8 +475,16 @@ impl Agent {
                 })?;
                 let store = ConfigStore::new(&data_dir);
                 let mut config = store.load()?;
+                let mut changed = false;
                 if config.install_id.is_none() {
                     config.install_id = Some(ids::hex(&ids::random_bytes::<16>()?));
+                    changed = true;
+                }
+                if force_lan && !config.lan_enabled {
+                    config.lan_enabled = true;
+                    changed = true;
+                }
+                if changed {
                     store.save(&config)?;
                 }
                 Ok::<_, AgentError>((config, is_portable(&data_dir)))
@@ -477,6 +526,7 @@ impl Agent {
             ))),
             server: tokio::sync::Mutex::new(None),
             ports,
+            server_mode,
         });
         // Printers are listed before the listener opens, so the first
         // request already sees them.
@@ -647,6 +697,12 @@ impl Agent {
     /// start is a status, not an error).
     pub async fn update_settings(&self, u: SettingsUpdate) -> Result<Settings, AgentError> {
         let inner = &self.inner;
+        if inner.server_mode.is_some() && u.lan_enabled == Some(false) {
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "LAN access is always on in server mode",
+            ));
+        }
         let mut slot = inner.server.lock().await;
         let before = inner.settings();
         let lan = u.lan_enabled.unwrap_or(before.lan_enabled);
@@ -712,7 +768,7 @@ impl Agent {
 }
 
 fn is_portable(data_dir: &Path) -> bool {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = launcher_path() else {
         return false;
     };
     let (resolved, portable) = resolve_data_dir(&exe, PathBuf::new());
@@ -982,6 +1038,100 @@ mod tests {
             t.agent.create_pairing().unwrap_err().code,
             ErrorCode::LanDisabled
         );
+    }
+
+    #[tokio::test]
+    async fn server_mode_serves_its_routes_over_tls_with_lan_forced_on() {
+        use rustls::pki_types::{PrivateKeyDer, ServerName};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::start_with(
+            AgentOptions {
+                data_dir: dir.path().to_path_buf(),
+                system: Box::new(FakeSystem::new(&[])),
+                assets: None,
+                html: None,
+                server: Some(ServerMode {
+                    port: None,
+                    tls: Some(Arc::new(server)),
+                    routes: Arc::new(|_: &Agent| {
+                        axum::Router::new().route("/", axum::routing::get(|| async { "admin" }))
+                    }),
+                }),
+            },
+            vec![0],
+            Backends::new(BluetoothPairing::JustWorks),
+        )
+        .await
+        .unwrap();
+        assert!(agent.settings().lan_enabled);
+        let ServiceStatus::Running {
+            port, lan: true, ..
+        } = agent.service()
+        else {
+            panic!("expected a LAN listener, got {:?}", agent.service());
+        };
+        assert_eq!(
+            agent
+                .update_settings(SettingsUpdate {
+                    lan_enabled: Some(false),
+                    ..SettingsUpdate::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let get = |path: &'static str| {
+            let connector = connector.clone();
+            async move {
+                let tcp = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .unwrap();
+                let name = ServerName::try_from("localhost").unwrap();
+                let mut tls = connector.connect(name, tcp).await.unwrap();
+                tls.write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+                let mut response = String::new();
+                tls.read_to_string(&mut response).await.unwrap();
+                response
+            }
+        };
+        let root = get("/").await;
+        assert!(root.starts_with("HTTP/1.1 200"), "{root}");
+        assert!(root.ends_with("admin"), "the routes own /: {root}");
+        let health = get("/api/v1/health").await;
+        assert!(health.contains(crate::SERVICE_NAME), "{health}");
     }
 
     #[test]

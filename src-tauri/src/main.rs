@@ -4,7 +4,6 @@
 mod assets;
 mod commands;
 mod i18n;
-mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
 mod render;
@@ -15,7 +14,8 @@ mod win32;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use oneosx_print_agent::{Agent, AgentOptions, Event, resolve_data_dir, system};
+use oneosx_print_agent::logging::{self, LogTail};
+use oneosx_print_agent::{Agent, AgentOptions, Event, launcher_path, resolve_data_dir, system};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tokio::sync::broadcast::error::RecvError;
@@ -63,10 +63,11 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let agent = tauri::async_runtime::block_on(Agent::start(AgentOptions {
-                system: system::platform_backend(&data_dir),
+                system: system::platform_backend(),
                 data_dir,
                 assets: Some(Arc::new(assets::EmbeddedAssets(handle.clone()))),
                 html: Some(Arc::new(render::HtmlRenderer::new(&handle))),
+                server: None,
             }))
             .inspect_err(|err| {
                 tracing::error!(error = %err, "agent failed to start");
@@ -137,9 +138,10 @@ fn main() {
     }
 }
 
-/// `<exe dir>/data` in portable mode, else the per-user config directory.
+/// `data/` next to the executable (the `.AppImage` on Linux) in portable
+/// mode, else the per-user config directory.
 fn data_dir() -> (PathBuf, bool) {
-    let exe = std::env::current_exe().unwrap_or_default();
+    let exe = launcher_path().unwrap_or_default();
     let default_dir = dirs::config_dir()
         .map(|dir| dir.join(APP_IDENTIFIER))
         // No per-user config directory (rare, e.g. a stripped service
@@ -188,7 +190,7 @@ fn forward_agent_events(app: &AppHandle, agent: &Agent) {
     });
 }
 
-fn forward_logs(app: &AppHandle, tail: &logging::LogTail) {
+fn forward_logs(app: &AppHandle, tail: &LogTail) {
     let mut lines = tail.subscribe();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

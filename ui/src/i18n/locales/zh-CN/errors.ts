@@ -50,6 +50,10 @@ const messages = {
   bluetooth_unavailable: "蓝牙不可用。",
   invalid_frame: "蓝牙传输出错，请重试。",
   job_deleted: "任务已从打印队列删除。",
+  html_unavailable: "服务器无法打印网页，请安装 Chromium。",
+  admin_auth_failed: "密码不正确。",
+  rate_limited: "尝试次数过多，请一分钟后再试。",
+  setup_code_invalid: "设置码无效，请查看服务器日志。",
   agent_not_found: "找不到打印助手，请确认已运行。",
   network_error: "网络异常，连不上打印助手。",
 };

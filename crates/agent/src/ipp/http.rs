@@ -1,12 +1,16 @@
 //! Minimal HTTP/1.1 client for IPP: one `POST` per connection
-//! (`Connection: close`), over TCP or TLS with a pinned certificate, with a
-//! single deadline covering connect, upload and response.
+//! (`Connection: close`), over TCP, TLS with a pinned certificate or a Unix
+//! domain socket (local CUPS), with a single deadline covering connect,
+//! upload and response.
 //!
 //! Error messages never contain the printer address: job errors are visible
 //! over HTTP, addresses only over IPC.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -91,9 +95,44 @@ impl Write for Stream {
     }
 }
 
-/// A TCP stream whose every read and write is bounded by one deadline.
+enum Socket {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl Socket {
+    fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
+        shut_down_is_fine(match self {
+            Socket::Tcp(s) => s.set_read_timeout(Some(timeout)),
+            #[cfg(unix)]
+            Socket::Unix(s) => s.set_read_timeout(Some(timeout)),
+        })
+    }
+
+    fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
+        shut_down_is_fine(match self {
+            Socket::Tcp(s) => s.set_write_timeout(Some(timeout)),
+            #[cfg(unix)]
+            Socket::Unix(s) => s.set_write_timeout(Some(timeout)),
+        })
+    }
+}
+
+/// macOS refuses socket options with `EINVAL` once the peer closed the
+/// connection (CUPS does right after answering). Reads then return the
+/// buffered answer and end of stream without blocking, and writes fail, so
+/// the missing timeout cannot stall anything.
+fn shut_down_is_fine(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
+/// A socket whose every read and write is bounded by one deadline.
 struct TimedStream {
-    tcp: TcpStream,
+    socket: Socket,
     deadline: Instant,
 }
 
@@ -111,20 +150,32 @@ impl TimedStream {
 impl Read for TimedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let remaining = self.remaining()?;
-        self.tcp.set_read_timeout(Some(remaining))?;
-        self.tcp.read(buf)
+        self.socket.set_read_timeout(remaining)?;
+        match &mut self.socket {
+            Socket::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Socket::Unix(s) => s.read(buf),
+        }
     }
 }
 
 impl Write for TimedStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let remaining = self.remaining()?;
-        self.tcp.set_write_timeout(Some(remaining))?;
-        self.tcp.write(buf)
+        self.socket.set_write_timeout(remaining)?;
+        match &mut self.socket {
+            Socket::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Socket::Unix(s) => s.write(buf),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.tcp.flush()
+        match &mut self.socket {
+            Socket::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Socket::Unix(s) => s.flush(),
+        }
     }
 }
 
@@ -137,11 +188,17 @@ impl Connection {
         let start = Instant::now();
         let deadline = start + timeout;
         let host = bare_host(&target.host);
-        let tcp = connect(host, target.port, deadline.min(start + CONNECT_TIMEOUT))?;
-        // Small IPP requests are latency-bound; the body is written in large
-        // blocks anyway.
-        tcp.set_nodelay(true).map_err(connect_failed)?;
-        let plain = TimedStream { tcp, deadline };
+        let socket = match &target.socket {
+            Some(path) => connect_unix(path)?,
+            None => {
+                let tcp = connect(host, target.port, deadline.min(start + CONNECT_TIMEOUT))?;
+                // Small IPP requests are latency-bound; the body is written
+                // in large blocks anyway.
+                tcp.set_nodelay(true).map_err(connect_failed)?;
+                Socket::Tcp(tcp)
+            }
+        };
+        let plain = TimedStream { socket, deadline };
         let (stream, pin) = if target.tls {
             let (stream, pin) = handshake(host, target.pin.clone(), plain)?;
             (Stream::Tls(Box::new(stream)), Some(pin))
@@ -564,6 +621,22 @@ fn is_timeout(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     )
+}
+
+/// Connects to a local Unix domain socket; a local connect does not wait.
+#[cfg(unix)]
+fn connect_unix(path: &Path) -> Result<Socket, AgentError> {
+    UnixStream::connect(path)
+        .map(Socket::Unix)
+        .map_err(connect_failed)
+}
+
+#[cfg(not(unix))]
+fn connect_unix(_path: &Path) -> Result<Socket, AgentError> {
+    Err(AgentError::new(
+        ErrorCode::ConnectFailed,
+        "Unix domain sockets are not available on this system",
+    ))
 }
 
 /// Tries every resolved address until `deadline`.

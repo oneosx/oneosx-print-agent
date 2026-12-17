@@ -58,16 +58,22 @@ const messages = {
   sdkCommentPrinter: "omita para usar a impressora padrão",
   sdkCommentIdempotency: "evita impressões duplicadas",
   sdkCommentDone: "lança um código de erro em caso de falha",
+  sdkCommentServer: "endereço deste servidor",
+  sdkCommentToken: "de pair() com um código de Acesso → Parear dispositivo",
+  sdkHttpsNote:
+    "Páginas HTTPS só alcançam um servidor HTTPS: inicie-o com --tls-cert e --tls-key (veja docs/server.md).",
   overviewHelpLink: "Guia de integração",
 
   helpPhoneTitle: "Imprimir pelo celular",
   helpPhoneLanTitle: "LAN",
   helpPhoneLanText:
     "Ative o acesso LAN em Configurações e escaneie o código em Acesso → Parear dispositivo. O celular precisa estar na mesma rede.",
+  helpPhoneLanTextServer:
+    "Escaneie o código em Acesso → Parear dispositivo com um celular na mesma rede do servidor.",
   helpPhoneLanAction: "Parear",
   helpPhoneBluetoothTitle: "Bluetooth",
   helpPhoneBluetoothText:
-    "Com o acesso Bluetooth ativado em Configurações, apps e o Chrome no Android podem parear e imprimir via Bluetooth. Apenas Windows e macOS.",
+    "Com o acesso Bluetooth ativado em Configurações, apps e o Chrome no Android podem parear e imprimir via Bluetooth.",
   helpPhoneBluetoothAction: "Configurações",
   helpFaqTitle: "Perguntas frequentes",
   faqNoResponseQ: "Nada acontece quando uma página imprime",
@@ -240,6 +246,7 @@ const messages = {
   pairDevice: "Parear dispositivo",
   pairTitle: "Parear novo dispositivo",
   pairDescription: "Escaneie com um celular na mesma rede.",
+  pairDescriptionServer: "Escaneie com um celular na mesma rede do servidor.",
   pairDescriptionBluetooth: "Escaneie com um app compatível com Bluetooth.",
   pairBluetoothName: "Nome Bluetooth",
   pairChannelsOff: "Parear requer LAN ou Bluetooth. Permita qualquer aviso do sistema que aparecer.",
@@ -293,6 +300,30 @@ const messages = {
   portableBadge: "Portátil",
   portableHint: "Os dados ficam na pasta data ao lado do programa.",
   versionTitle: "Versão",
+
+  authLoginDescription: "Digite a senha de administrador.",
+  authSetupDescription: "Primeira execução: defina uma senha de administrador.",
+  authPassword: "Senha de administrador",
+  authLogin: "Entrar",
+  authSetupCode: "Código de configuração",
+  authSetupCodeHint: "Exibido no log do servidor ao iniciar",
+  authSetup: "Definir senha",
+  authForgot: "Esqueceu? Execute {command} no servidor e reinicie o serviço.",
+  validationSetupCode: "8 dígitos",
+  validationPasswordMismatch: "As senhas não coincidem",
+  passwordRule: "Pelo menos {min} caracteres",
+  passwordCurrent: "Senha atual",
+  passwordNew: "Nova senha",
+  passwordConfirm: "Confirmar nova senha",
+  adminPasswordTitle: "Senha de administrador",
+  adminPasswordDescription: "Usada para entrar nesta página de administração.",
+  changePassword: "Alterar",
+  changePasswordTitle: "Alterar senha de administrador",
+  changePasswordDescription: "Outros navegadores serão desconectados.",
+  passwordChanged: "Senha de administrador alterada",
+  logoutTitle: "Sair",
+  logoutDescription: "Sair da página de administração neste navegador.",
+  logout: "Sair",
 } satisfies DesktopMessages;
 
 export default messages;

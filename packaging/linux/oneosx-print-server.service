@@ -1,0 +1,55 @@
+# systemd unit of the headless print server. See docs/server.md.
+#
+# Install:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin oneosx-print
+#   sudo install -m 0755 oneosx-print-server /usr/local/bin/
+#   sudo install -m 0644 oneosx-print-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now oneosx-print-server
+#   journalctl -u oneosx-print-server | grep 'setup code'
+
+[Unit]
+Description=oneosx Print Agent server
+Documentation=https://github.com/oneosx/oneosx-print-agent/blob/main/docs/server.md
+Wants=network-online.target
+After=network-online.target cups.service bluetooth.service
+
+[Service]
+Type=exec
+User=oneosx-print
+Group=oneosx-print
+ExecStart=/usr/local/bin/oneosx-print-server --data-dir /var/lib/oneosx-print-server --port 19100
+# Configuration, admin password and logs; created and owned by User.
+StateDirectory=oneosx-print-server
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+
+# Hardening. Still allowed: the CUPS socket and D-Bus (BlueZ) via AF_UNIX,
+# the LAN via AF_INET/AF_INET6, interface listing via AF_NETLINK, and the
+# headless browser for HTML jobs (it needs user namespaces for its sandbox
+# and a writable JIT, so RestrictNamespaces and MemoryDenyWriteExecute stay
+# off).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

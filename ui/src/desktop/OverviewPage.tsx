@@ -1,7 +1,7 @@
 import { ArrowRight, ArrowUpRight, Server } from "lucide-react";
 import type { ReactNode } from "react";
 
-import type { BluetoothStatus, ServiceStatus } from "../api";
+import { serverMode, type BluetoothStatus, type ServiceStatus } from "../api";
 import { t } from "../i18n/desktop";
 import { errorText } from "../i18n/errors";
 import type { Page } from "./App";
@@ -148,8 +148,13 @@ function ServiceDetail({
   const addresses = service.addresses ?? [];
   return (
     <dl className="grid grid-cols-[7rem_1fr] items-baseline gap-x-6 gap-y-3 text-sm">
-      <dt className="text-fg-muted">{t("serviceLocalAddress")}</dt>
-      <dd className="font-mono text-[13px] text-fg select-all">{`http://127.0.0.1:${port}`}</dd>
+      {/* The server's loopback address is useless to a browser on another machine. */}
+      {!serverMode && (
+        <>
+          <dt className="text-fg-muted">{t("serviceLocalAddress")}</dt>
+          <dd className="font-mono text-[13px] text-fg select-all">{`http://127.0.0.1:${port}`}</dd>
+        </>
+      )}
       <dt className="text-fg-muted">{t("serviceLanAddresses")}</dt>
       <dd>
         {!service.lan && <span className="text-fg-subtle">{t("serviceLanOff")}</span>}

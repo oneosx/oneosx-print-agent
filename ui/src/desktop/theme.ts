@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Monitor, Moon, Sun, type LucideIcon } from "lucide-react";
 import { useSyncExternalStore } from "react";
 
+import { serverMode } from "../api";
 import { t } from "../i18n/desktop";
 import { getThemePreference, onThemeChange, setThemePreference, type ThemePreference } from "../theme";
 import type { SegmentOption } from "./ui";
@@ -19,8 +20,9 @@ export const THEME_OPTIONS: readonly SegmentOption<ThemePreference>[] = THEME_PR
   icon: THEME_ICONS[value],
 }));
 
-/** Makes the native title bar follow the preference (`null` = follow the OS). */
+/** Makes the native title bar follow the preference (`null` = follow the OS). No-op in a browser. */
 export function syncWindowTheme(preference: ThemePreference): void {
+  if (serverMode) return;
   getCurrentWindow()
     .setTheme(preference === "system" ? null : preference)
     .catch((reason: unknown) => {

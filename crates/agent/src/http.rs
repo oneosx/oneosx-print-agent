@@ -51,9 +51,16 @@ struct AppState {
     shutdown: watch::Receiver<bool>,
 }
 
-pub(crate) fn router(inner: Arc<Inner>, shutdown: watch::Receiver<bool>) -> Router {
+/// The agent API and the phone page. `extra` (headless server: the admin
+/// API and UI) is merged in after them, untouched by their CORS and body
+/// limit layers, and owns `/`.
+pub(crate) fn router(
+    inner: Arc<Inner>,
+    shutdown: watch::Receiver<bool>,
+    extra: Option<Router>,
+) -> Router {
     let state = AppState { inner, shutdown };
-    Router::new()
+    let mut router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/authorize", post(authorize))
         .route("/api/v1/pair", post(pair))
@@ -69,8 +76,11 @@ pub(crate) fn router(inner: Arc<Inner>, shutdown: watch::Receiver<bool>) -> Rout
                 .layer(DefaultBodyLimit::max(MAX_JOB_BODY_BYTES)),
         )
         .route("/api/v1/jobs/{id}", get(get_job).delete(cancel_job))
-        .route("/api/v1/events", get(events))
-        .route("/", get(root))
+        .route("/api/v1/events", get(events));
+    if extra.is_none() {
+        router = router.route("/", get(root));
+    }
+    let router = router
         .route("/m", get(mobile_page))
         .route("/m/", get(mobile_page))
         .route("/assets/{file}", get(asset))
@@ -78,7 +88,11 @@ pub(crate) fn router(inner: Arc<Inner>, shutdown: watch::Receiver<bool>) -> Rout
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), cors))
-        .with_state(state)
+        .with_state(state);
+    match extra {
+        Some(extra) => router.merge(extra),
+        None => router,
+    }
 }
 
 /// An [`AgentError`] rendered as `{"error": {"code", "message"}}`.
@@ -98,57 +112,11 @@ struct ErrorBody<'a> {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (status_for(self.0.code), Json(ErrorBody { error: &self.0 })).into_response()
-    }
-}
-
-fn status_for(code: ErrorCode) -> StatusCode {
-    use ErrorCode as C;
-    match code {
-        C::BadRequest
-        | C::EmptyContent
-        | C::InvalidBase64
-        | C::UnknownEncoding
-        | C::UnencodableText
-        | C::InvalidLabel
-        | C::LabelOverflow
-        | C::InvalidBarcode
-        | C::UnsupportedLanguage
-        | C::InvalidPrinterConfig
-        | C::InvalidDocument
-        | C::InvalidPageRange
-        | C::TooManyPages
-        | C::UnsupportedOption
-        | C::DocumentsNotSupported
-        | C::MediaRequired
-        | C::InvalidFrame => StatusCode::BAD_REQUEST,
-        C::Unauthorized => StatusCode::UNAUTHORIZED,
-        C::OriginNotAuthorized
-        | C::OriginDenied
-        | C::ForbiddenHost
-        | C::PairingCodeInvalid
-        | C::LanDisabled
-        | C::SystemPrinterReadOnly => StatusCode::FORBIDDEN,
-        C::NotFound | C::PrinterNotFound | C::JobNotFound => StatusCode::NOT_FOUND,
-        C::AuthorizationTimeout | C::WaitTimeout => StatusCode::REQUEST_TIMEOUT,
-        C::JobNotCancelable | C::JobCanceled | C::ClientDisconnected | C::JobDeleted => {
-            StatusCode::CONFLICT
-        }
-        C::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        C::QueueFull => StatusCode::TOO_MANY_REQUESTS,
-        C::PrinterOffline
-        | C::PrinterPaused
-        | C::PrinterError
-        | C::ConnectFailed
-        | C::ConnectTimeout
-        | C::WriteFailed
-        | C::SpoolerError
-        | C::IppRejected
-        | C::TlsPinMismatch
-        | C::BluetoothUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-        C::Internal | C::PortsExhausted | C::ListenFailed | C::RenderFailed => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        (
+            self.0.code.http_status(),
+            Json(ErrorBody { error: &self.0 }),
+        )
+            .into_response()
     }
 }
 

@@ -58,16 +58,22 @@ const messages = {
   sdkCommentPrinter: "kosongkan untuk printer default",
   sdkCommentIdempotency: "mencegah cetak ganda",
   sdkCommentDone: "melempar kode galat jika gagal",
+  sdkCommentServer: "alamat server ini",
+  sdkCommentToken: "dari pair() dengan kode dari “Akses → Pasangkan perangkat”",
+  sdkHttpsNote:
+    "Halaman HTTPS hanya bisa menjangkau server HTTPS: jalankan dengan --tls-cert dan --tls-key (lihat docs/server.md).",
   overviewHelpLink: "Panduan integrasi",
 
   helpPhoneTitle: "Cetak dari ponsel",
   helpPhoneLanTitle: "LAN",
   helpPhoneLanText:
     "Aktifkan “Akses LAN” di “Pengaturan”, lalu buka “Akses → Pasangkan perangkat” dan pindai kodenya dengan ponsel. Ponsel harus berada di jaringan yang sama.",
+  helpPhoneLanTextServer:
+    "Buka “Akses → Pasangkan perangkat” dan pindai kodenya dengan ponsel. Ponsel harus berada di jaringan yang sama dengan server.",
   helpPhoneLanAction: "Pasangkan",
   helpPhoneBluetoothTitle: "Bluetooth",
   helpPhoneBluetoothText:
-    "Jika “Akses Bluetooth” aktif di “Pengaturan”, aplikasi dan Chrome di Android dapat dipasangkan dan mencetak lewat Bluetooth. Didukung di Windows dan macOS.",
+    "Jika “Akses Bluetooth” aktif di “Pengaturan”, aplikasi dan Chrome di Android dapat dipasangkan dan mencetak lewat Bluetooth.",
   helpPhoneBluetoothAction: "Pengaturan",
   helpFaqTitle: "Tanya jawab",
   faqNoResponseQ: "Tidak ada respons saat halaman web mencetak",
@@ -239,6 +245,7 @@ const messages = {
   pairDevice: "Pasangkan perangkat",
   pairTitle: "Pasangkan perangkat baru",
   pairDescription: "Pindai dengan ponsel di jaringan yang sama.",
+  pairDescriptionServer: "Pindai dengan ponsel di jaringan yang sama dengan server.",
   pairDescriptionBluetooth: "Pindai dengan aplikasi yang mendukung Bluetooth.",
   pairBluetoothName: "Nama Bluetooth",
   pairChannelsOff: "Pemasangan memerlukan LAN atau Bluetooth. Izinkan jika muncul permintaan sistem.",
@@ -292,6 +299,30 @@ const messages = {
   portableBadge: "Portabel",
   portableHint: "Data disimpan di folder data di samping program.",
   versionTitle: "Versi",
+
+  authLoginDescription: "Masukkan kata sandi admin.",
+  authSetupDescription: "Pertama kali dijalankan: atur kata sandi admin.",
+  authPassword: "Kata sandi admin",
+  authLogin: "Masuk",
+  authSetupCode: "Kode penyiapan",
+  authSetupCodeHint: "Tercetak di log server saat mulai",
+  authSetup: "Atur kata sandi",
+  authForgot: "Lupa? Jalankan {command} di server, lalu mulai ulang layanannya.",
+  validationSetupCode: "8 digit",
+  validationPasswordMismatch: "Kata sandi tidak cocok",
+  passwordRule: "Minimal {min} karakter",
+  passwordCurrent: "Kata sandi saat ini",
+  passwordNew: "Kata sandi baru",
+  passwordConfirm: "Konfirmasi kata sandi baru",
+  adminPasswordTitle: "Kata sandi admin",
+  adminPasswordDescription: "Untuk masuk ke halaman admin ini.",
+  changePassword: "Ubah",
+  changePasswordTitle: "Ubah kata sandi admin",
+  changePasswordDescription: "Browser lain akan dikeluarkan.",
+  passwordChanged: "Kata sandi admin diubah",
+  logoutTitle: "Keluar",
+  logoutDescription: "Keluar dari halaman admin di browser ini.",
+  logout: "Keluar",
 } satisfies DesktopMessages;
 
 export default messages;

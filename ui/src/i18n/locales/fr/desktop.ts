@@ -59,16 +59,22 @@ const messages = {
   sdkCommentPrinter: "omettre pour l'imprimante par défaut",
   sdkCommentIdempotency: "évite les impressions en double",
   sdkCommentDone: "lève un code d'erreur en cas d'échec",
+  sdkCommentServer: "adresse de ce serveur",
+  sdkCommentToken: "via pair() avec un code d'Accès → Associer un appareil",
+  sdkHttpsNote:
+    "Les pages HTTPS ne joignent qu'un serveur HTTPS\u00a0: lancez-le avec --tls-cert et --tls-key (voir docs/server.md).",
   overviewHelpLink: "Guide d'intégration",
 
   helpPhoneTitle: "Imprimer depuis un téléphone",
   helpPhoneLanTitle: "LAN",
   helpPhoneLanText:
     "Activez l'accès LAN dans Réglages, puis scannez le code depuis Accès → Associer un appareil. Le téléphone doit être sur le même réseau.",
+  helpPhoneLanTextServer:
+    "Scannez le code depuis Accès → Associer un appareil avec un téléphone sur le même réseau que le serveur.",
   helpPhoneLanAction: "Associer",
   helpPhoneBluetoothTitle: "Bluetooth",
   helpPhoneBluetoothText:
-    "Avec l'accès Bluetooth activé dans Réglages, les applis et Chrome sur Android peuvent s'associer et imprimer en Bluetooth. Windows et macOS uniquement.",
+    "Avec l'accès Bluetooth activé dans Réglages, les applis et Chrome sur Android peuvent s'associer et imprimer en Bluetooth.",
   helpPhoneBluetoothAction: "Réglages",
   helpFaqTitle: "FAQ",
   faqNoResponseQ: "Rien ne se passe quand une page web imprime",
@@ -241,6 +247,7 @@ const messages = {
   pairDevice: "Associer un appareil",
   pairTitle: "Associer un nouvel appareil",
   pairDescription: "Scannez avec un téléphone sur le même réseau.",
+  pairDescriptionServer: "Scannez avec un téléphone sur le même réseau que le serveur.",
   pairDescriptionBluetooth: "Scannez avec une appli compatible Bluetooth.",
   pairBluetoothName: "Nom Bluetooth",
   pairChannelsOff: "L'association nécessite le LAN ou le Bluetooth. Acceptez toute demande du système.",
@@ -294,6 +301,30 @@ const messages = {
   portableBadge: "Portable",
   portableHint: "Les données sont conservées dans le dossier data à côté du programme.",
   versionTitle: "Version",
+
+  authLoginDescription: "Saisissez le mot de passe administrateur.",
+  authSetupDescription: "Premier démarrage\u00a0: définissez un mot de passe administrateur.",
+  authPassword: "Mot de passe administrateur",
+  authLogin: "Se connecter",
+  authSetupCode: "Code de configuration",
+  authSetupCodeHint: "Affiché dans le journal du serveur au démarrage",
+  authSetup: "Définir le mot de passe",
+  authForgot: "Oublié\u00a0? Exécutez {command} sur le serveur, puis redémarrez le service.",
+  validationSetupCode: "8 chiffres",
+  validationPasswordMismatch: "Les mots de passe ne correspondent pas",
+  passwordRule: "Au moins {min} caractères",
+  passwordCurrent: "Mot de passe actuel",
+  passwordNew: "Nouveau mot de passe",
+  passwordConfirm: "Confirmer le nouveau mot de passe",
+  adminPasswordTitle: "Mot de passe administrateur",
+  adminPasswordDescription: "Pour se connecter à cette page d'administration.",
+  changePassword: "Modifier",
+  changePasswordTitle: "Modifier le mot de passe administrateur",
+  changePasswordDescription: "Les autres navigateurs seront déconnectés.",
+  passwordChanged: "Mot de passe administrateur modifié",
+  logoutTitle: "Se déconnecter",
+  logoutDescription: "Quitter la page d'administration dans ce navigateur.",
+  logout: "Déconnexion",
 } satisfies DesktopMessages;
 
 export default messages;

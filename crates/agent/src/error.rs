@@ -4,6 +4,7 @@
 //! translates them (`ui/src/i18n/errors.ts`) and the SDK lists them
 //! (`sdk/js/src/errors.ts`); add new codes to both.
 
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,6 +24,14 @@ pub enum ErrorCode {
     ForbiddenHost,
     PairingCodeInvalid,
     LanDisabled,
+    /// Headless server: wrong admin password.
+    AdminAuthFailed,
+    /// Headless server: too many failed admin password or setup code
+    /// attempts from one address; retry after a minute.
+    RateLimited,
+    /// Headless server: wrong setup code, or the admin password is already
+    /// set.
+    SetupCodeInvalid,
 
     // Service
     PortsExhausted,
@@ -61,6 +70,9 @@ pub enum ErrorCode {
     UnsupportedOption,
     DocumentsNotSupported,
     RenderFailed,
+    /// HTML jobs cannot be rendered here (headless server without
+    /// Chromium, Chrome or Edge).
+    HtmlUnavailable,
 
     // Transport
     ConnectFailed,
@@ -79,6 +91,61 @@ pub enum ErrorCode {
     /// The job left the spooler without printing (deleted by a user or the
     /// driver).
     JobDeleted,
+}
+
+impl ErrorCode {
+    /// HTTP status of an API response carrying this code.
+    pub fn http_status(self) -> StatusCode {
+        use ErrorCode as C;
+        match self {
+            C::BadRequest
+            | C::EmptyContent
+            | C::InvalidBase64
+            | C::UnknownEncoding
+            | C::UnencodableText
+            | C::InvalidLabel
+            | C::LabelOverflow
+            | C::InvalidBarcode
+            | C::UnsupportedLanguage
+            | C::InvalidPrinterConfig
+            | C::InvalidDocument
+            | C::InvalidPageRange
+            | C::TooManyPages
+            | C::UnsupportedOption
+            | C::DocumentsNotSupported
+            | C::MediaRequired
+            | C::InvalidFrame => StatusCode::BAD_REQUEST,
+            C::Unauthorized | C::AdminAuthFailed => StatusCode::UNAUTHORIZED,
+            C::OriginNotAuthorized
+            | C::OriginDenied
+            | C::ForbiddenHost
+            | C::PairingCodeInvalid
+            | C::SetupCodeInvalid
+            | C::LanDisabled
+            | C::SystemPrinterReadOnly => StatusCode::FORBIDDEN,
+            C::NotFound | C::PrinterNotFound | C::JobNotFound => StatusCode::NOT_FOUND,
+            C::AuthorizationTimeout | C::WaitTimeout => StatusCode::REQUEST_TIMEOUT,
+            C::JobNotCancelable | C::JobCanceled | C::ClientDisconnected | C::JobDeleted => {
+                StatusCode::CONFLICT
+            }
+            C::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            C::QueueFull | C::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            C::PrinterOffline
+            | C::PrinterPaused
+            | C::PrinterError
+            | C::ConnectFailed
+            | C::ConnectTimeout
+            | C::WriteFailed
+            | C::SpoolerError
+            | C::IppRejected
+            | C::TlsPinMismatch
+            | C::BluetoothUnavailable
+            | C::HtmlUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            C::Internal | C::PortsExhausted | C::ListenFailed | C::RenderFailed => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
 }
 
 /// An error with a stable code and an English message for logs and API

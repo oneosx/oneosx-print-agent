@@ -221,6 +221,8 @@ impl NetworkPrinterConfig {
                 .unwrap_or_else(|| DEFAULT_IPP_PATH.to_owned()),
             tls: self.protocol == NetworkProtocol::Ipps,
             pin: self.tls_pin.clone(),
+            socket: None,
+            user: None,
         }
     }
 
@@ -551,7 +553,10 @@ impl IppClient for Ipp {
 #[derive(Debug, Clone)]
 struct SystemEntry {
     id: String,
+    /// Queue name: what the backend is called with.
     name: String,
+    /// Shown as `Printer::name`.
+    display_name: String,
     is_default: bool,
     status: PrinterStatus,
 }
@@ -619,7 +624,7 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
         });
     let system = cache.system.iter().map(|p| Printer {
         id: p.id.clone(),
-        name: p.name.clone(),
+        name: p.display_name.clone(),
         kind: PrinterKind::System,
         is_default: default_id == Some(p.id.as_str()),
         status: p.status.clone(),
@@ -754,6 +759,7 @@ impl Inner {
                 seen.insert(id.clone()).then_some(SystemEntry {
                     id,
                     name: p.name,
+                    display_name: p.display_name,
                     is_default: p.is_default,
                     status: p.status,
                 })
@@ -825,7 +831,13 @@ impl Inner {
                 if let Some(capabilities) = lock(&self.printers).capabilities.get(id).cloned() {
                     return Ok(capabilities);
                 }
-                let capabilities = self.system.capabilities(&printer.name)?;
+                let queue = lock(&self.printers)
+                    .system
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.name.clone())
+                    .ok_or_else(|| not_found(id))?;
+                let capabilities = self.system.capabilities(&queue)?;
                 lock(&self.printers)
                     .capabilities
                     .insert(id.to_owned(), capabilities.clone());
@@ -1359,6 +1371,8 @@ mod tests {
                 path: "/ipp/print".to_owned(),
                 tls: true,
                 pin: Some("ab".repeat(32)),
+                socket: None,
+                user: None,
             }
         );
         assert!(!entry(NetworkProtocol::Ipp).ipp_target().tls);

@@ -1,20 +1,24 @@
 //! IPP/IPPS client for driverless network printers (IPP Everywhere,
-//! AirPrint, Mopria). Blocking; call from a blocking thread.
+//! AirPrint, Mopria) and the local CUPS scheduler. Blocking; call from a
+//! blocking thread.
 //!
 //! Every request uses its own connection. `ipps` printers are trusted on
 //! first use: [`probe`] reports the certificate fingerprint, later calls
 //! refuse any other certificate (`tls_pin_mismatch`).
 
 mod codec;
+#[cfg(unix)]
+pub(crate) mod cups;
 mod http;
 mod printer;
 mod pwg;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tls;
 
 use std::io::Cursor;
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -39,6 +43,11 @@ pub struct IppTarget {
     /// Lowercase hex SHA-256 of the printer certificate (DER) pinned when
     /// the printer was added; `None` before the first contact.
     pub pin: Option<String>,
+    /// Connect through this Unix domain socket instead of `host:port` (the
+    /// local CUPS scheduler); `host` and `port` still form the URIs.
+    pub socket: Option<PathBuf>,
+    /// `requesting-user-name`; `None` sends `oneosx`.
+    pub user: Option<String>,
 }
 
 /// What `Get-Printer-Attributes` told us.
@@ -74,6 +83,8 @@ const JPEG: &str = "image/jpeg";
 const PNG: &str = "image/png";
 const PWG_RASTER: &str = "image/pwg-raster";
 const OCTET_STREAM: &str = "application/octet-stream";
+/// Copies are always collated.
+const COLLATED: &str = "separate-documents-collated-copies";
 
 /// Page size when neither the job nor the printer names one.
 const FALLBACK_PAGE: Size = Size { x: 21000, y: 29700 };
@@ -157,9 +168,19 @@ pub fn print_document(
 /// Sends bytes as `application/octet-stream` (the printer auto-detects the
 /// language). Returns the IPP job id.
 pub fn print_raw(target: &IppTarget, document_name: &str, data: &[u8]) -> Result<u32, AgentError> {
+    print_bytes(target, document_name, OCTET_STREAM, data)
+}
+
+/// `Print-Job` with `data` unchanged in `format`, falling back to IPP/1.1.
+fn print_bytes(
+    target: &IppTarget,
+    document_name: &str,
+    format: &str,
+    data: &[u8],
+) -> Result<u32, AgentError> {
     let mut version = IPP_2_0;
     loop {
-        let request = print_job_request(target, version, document_name, OCTET_STREAM, Vec::new());
+        let request = print_job_request(target, version, document_name, format, Vec::new());
         let (response, _) = exchange(target, http::PRINT_TIMEOUT, &request, Body::Bytes(data))?;
         if response.code == STATUS_VERSION_NOT_SUPPORTED && version == IPP_2_0 {
             version = IPP_1_1;
@@ -310,7 +331,12 @@ fn request(
             Value::NaturalLanguage("en".to_owned()),
         ),
         Attribute::new("printer-uri", Value::Uri(printer_uri(target))),
-        Attribute::new("requesting-user-name", Value::Name(USER_NAME.to_owned())),
+        Attribute::new(
+            "requesting-user-name",
+            Value::Name(
+                truncate(target.user.as_deref().unwrap_or(USER_NAME), MAX_NAME_BYTES).to_owned(),
+            ),
+        ),
     ];
     extra(&mut attributes);
     Message {
@@ -641,6 +667,12 @@ fn common_job_attributes(
             None => return Err(unsupported("this printer does not support copies")),
         }
         job.push(Attribute::new("copies", Value::Integer(copies)));
+        if printer.document_handling.iter().any(|h| h == COLLATED) {
+            job.push(Attribute::new(
+                "multiple-document-handling",
+                Value::Keyword(COLLATED.to_owned()),
+            ));
+        }
     }
     if let Some(duplex) = settings.duplex {
         let sides = match duplex {

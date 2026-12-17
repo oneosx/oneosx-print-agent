@@ -13,19 +13,32 @@ use serde::Serialize;
 
 use crate::error::{AgentError, ErrorCode};
 
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 mod dispatch;
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 mod frame;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 mod session;
 #[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
 use self::windows as platform;
+#[cfg(target_os = "linux")]
+use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
@@ -54,16 +67,27 @@ pub enum BluetoothStatus {
     },
 }
 
+/// Who answers Bluetooth pairing requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BluetoothPairing {
+    /// The system's pairing agent (desktop environments provide one).
+    System,
+    /// The agent itself: it accepts Just Works pairing from devices
+    /// connected while it advertises, for headless servers that run no
+    /// pairing agent. Linux only; macOS and Windows always use the system.
+    JustWorks,
+}
+
 /// Runs while alive; stops advertising and disconnects clients on drop.
 pub struct BluetoothService {
     _peripheral: Peripheral,
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 type Peripheral = platform::Peripheral;
 
 /// No peripheral exists where Bluetooth access is unsupported.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 enum Peripheral {}
 
 /// Starts advertising `name` and serving requests through `router`.
@@ -71,35 +95,45 @@ enum Peripheral {}
 /// before this returns.
 ///
 /// Blocks until the platform accepted the service (on macOS this includes
-/// the user answering the Bluetooth permission prompt, at most 30 s); call
-/// it from a blocking context. Windows cannot advertise a custom name, so
-/// clients see the computer's Bluetooth name there, which the
-/// `Advertising` status reports.
+/// the user answering the Bluetooth permission prompt, at most 30 s; on
+/// Linux BlueZ registering the service and the advertisement, at most
+/// 15 s); call it from a blocking context. Windows cannot advertise a
+/// custom name, so clients see the computer's Bluetooth name there, which
+/// the `Advertising` status reports. Linux serves one device at a time
+/// because BlueZ notifies every subscribed device.
 ///
 /// Errors: `bluetooth_unavailable`.
 pub fn start(
     router: axum::Router,
     runtime: tokio::runtime::Handle,
     name: &str,
+    pairing: BluetoothPairing,
     on_status: Arc<dyn Fn(BluetoothStatus) + Send + Sync>,
 ) -> Result<BluetoothService, AgentError> {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
+        // The Linux peripheral runs its D-Bus connection on the runtime.
+        #[cfg(target_os = "linux")]
+        let spawner = runtime.clone();
         let hub = session::Hub::new(runtime, dispatch::Dispatcher::new(router));
         on_status(BluetoothStatus::Starting);
-        let peripheral = platform::Peripheral::start(hub, name, on_status)?;
+        #[cfg(target_os = "linux")]
+        let peripheral = platform::Peripheral::start(hub, &spawner, name, pairing, on_status)?;
+        #[cfg(not(target_os = "linux"))]
+        let peripheral = {
+            let _ = pairing;
+            platform::Peripheral::start(hub, name, on_status)?
+        };
         Ok(BluetoothService {
             _peripheral: peripheral,
         })
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
-        let _ = (router, runtime, name, on_status);
-        Err(unavailable(if cfg!(target_os = "linux") {
-            "Bluetooth access is not supported on Linux yet"
-        } else {
-            "Bluetooth access is not supported on this system"
-        }))
+        let _ = (router, runtime, name, pairing, on_status);
+        Err(unavailable(
+            "Bluetooth access is not supported on this system",
+        ))
     }
 }
 
@@ -108,7 +142,10 @@ fn unavailable(message: impl Into<String>) -> AgentError {
 }
 
 /// The value of the `INFO_UUID` characteristic.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 fn info() -> Vec<u8> {
     serde_json::to_vec(&crate::http::Health {
         name: crate::SERVICE_NAME,
@@ -119,7 +156,10 @@ fn info() -> Vec<u8> {
 }
 
 /// State shared by a running peripheral and its platform callbacks.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 struct Context {
     hub: session::Hub,
     /// The name clients see.
@@ -129,7 +169,10 @@ struct Context {
     stopped: AtomicBool,
 }
 
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 impl Context {
     fn new(
         hub: session::Hub,
@@ -244,13 +287,14 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     #[tokio::test]
     async fn unsupported_platforms_report_unavailable() {
         let result = start(
             axum::Router::new(),
             tokio::runtime::Handle::current(),
             "oneosx-0000",
+            BluetoothPairing::System,
             Arc::new(|_| {}),
         );
         // `BluetoothService` is uninhabited here, so `Err` is the only case.

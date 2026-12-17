@@ -45,11 +45,12 @@ export function languageName(tag: Lang): string {
   return LANGUAGES.find((language) => language.tag === tag)?.name ?? tag;
 }
 
-// The phone page keeps its preference per browser profile; the desktop
-// window keeps it in the agent config (`get_settings`).
+// The phone page and the server's admin page keep their preference per
+// browser profile; the desktop window keeps it in the agent config
+// (`get_settings`).
 const STORAGE_KEY = "oneosx.language";
 
-/** The phone page's stored preference; `null` follows the browser. */
+/** The browser's stored preference (phone page, server admin page); `null` follows the browser. */
 export function getStoredLanguage(): Lang | null {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);

@@ -52,6 +52,10 @@ const messages = {
   bluetooth_unavailable: "Bluetooth を利用できません。",
   invalid_frame: "Bluetooth の転送に失敗しました。もう一度お試しください。",
   job_deleted: "ジョブが印刷キューから削除されました。",
+  html_unavailable: "このサーバーでは HTML を印刷できません。Chromium をインストールしてください。",
+  admin_auth_failed: "パスワードが違います。",
+  rate_limited: "試行回数が多すぎます。1 分後にもう一度お試しください。",
+  setup_code_invalid: "セットアップコードが無効です。サーバーのログを確認してください。",
   agent_not_found: "プリントエージェントが見つかりません。起動しているか確認してください。",
   network_error: "ネットワークエラーのため、プリントエージェントに接続できません。",
 } satisfies ErrorMessages;

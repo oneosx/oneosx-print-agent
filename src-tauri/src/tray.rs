@@ -31,15 +31,92 @@ fn glyph() -> Result<(Image<'static>, bool)> {
 fn glyph() -> Result<(Image<'static>, bool)> {
     #[cfg(windows)]
     let light_taskbar = crate::win32::taskbar_is_light();
-    // Linux panels are dark by default in GNOME and KDE.
-    #[cfg(not(windows))]
-    let light_taskbar = false;
+    #[cfg(target_os = "linux")]
+    let light_taskbar = linux_panel::is_light();
     let bytes: &'static [u8] = if light_taskbar {
         include_bytes!("../icons/tray-black-32.png")
     } else {
         include_bytes!("../icons/tray-white-32.png")
     };
     Ok((Image::from_bytes(bytes)?, false))
+}
+
+/// Which glyph contrasts with the Linux panel that shows the tray
+/// (AppIndicator / StatusNotifierItem). GNOME Shell, Cinnamon, Budgie,
+/// Pantheon and most other desktops draw a dark panel in light and dark
+/// mode; KDE Plasma's panel follows the Plasma style.
+#[cfg(any(target_os = "linux", test))]
+mod linux_panel {
+    #[cfg(target_os = "linux")]
+    pub fn is_light() -> bool {
+        let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
+            desktops
+                .split(':')
+                .any(|name| name.eq_ignore_ascii_case("KDE"))
+        });
+        if !kde {
+            return false;
+        }
+        let Some(config) = dirs::config_dir() else {
+            return false;
+        };
+        let read = |name: &str| std::fs::read_to_string(config.join(name)).unwrap_or_default();
+        plasma_panel_is_light(&read("plasmarc"), &read("kdeglobals"))
+    }
+
+    /// Plasma styles such as Breeze Dark and Breeze Light fix the panel
+    /// colors (Breeze Twilight uses Breeze Dark's); the default Breeze style
+    /// follows the color scheme's window background, Breeze Light when
+    /// nothing is configured.
+    pub(super) fn plasma_panel_is_light(plasmarc: &str, kdeglobals: &str) -> bool {
+        let style = ini_value(plasmarc, "Theme", "name")
+            .unwrap_or("default")
+            .to_ascii_lowercase();
+        if style.contains("dark") {
+            return false;
+        }
+        if style.contains("light") {
+            return true;
+        }
+        ini_value(kdeglobals, "Colors:Window", "BackgroundNormal")
+            .and_then(luminance)
+            .is_none_or(|luminance| luminance > 0.5)
+    }
+
+    /// The first `key=value` in `[section]` of a KDE config file.
+    fn ini_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
+        let mut in_section = false;
+        for line in text.lines().map(str::trim) {
+            if let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                in_section = name == section;
+            } else if in_section
+                && let Some((name, value)) = line.split_once('=')
+                && name.trim() == key
+            {
+                return Some(value.trim());
+            }
+        }
+        None
+    }
+
+    /// Relative luminance (0–1) of a KDE `r,g,b` color.
+    fn luminance(rgb: &str) -> Option<f32> {
+        let mut channels = rgb
+            .split(',')
+            .map(|channel| channel.trim().parse::<u8>().ok());
+        let (Some(Some(r)), Some(Some(g)), Some(Some(b)), None) = (
+            channels.next(),
+            channels.next(),
+            channels.next(),
+            channels.next(),
+        ) else {
+            return None;
+        };
+        Some((0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0)
+    }
 }
 
 /// Re-picks the glyph after the system theme changed.
@@ -123,4 +200,55 @@ pub fn create(app: &AppHandle, lang: Lang) -> Result<()> {
         .build(app)?;
     app.manage(TrayMenu { show, quit });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linux_panel::plasma_panel_is_light;
+
+    const BREEZE_LIGHT_COLORS: &str = "[General]\nColorScheme=BreezeLight\n\n[Colors:View]\nBackgroundNormal=255,255,255\n\n[Colors:Window]\nBackgroundAlternate=227,229,231\nBackgroundNormal=239,240,241\n";
+    const BREEZE_DARK_COLORS: &str =
+        "[Colors:Window]\nBackgroundNormal=32,35,38\n[WM]\nactiveBackground=39,44,49\n";
+
+    #[test]
+    fn default_plasma_style_follows_the_color_scheme() {
+        assert!(plasma_panel_is_light("", BREEZE_LIGHT_COLORS));
+        assert!(!plasma_panel_is_light(
+            "[Theme]\nname=default\n",
+            BREEZE_DARK_COLORS
+        ));
+        // Fresh profile: Breeze Light.
+        assert!(plasma_panel_is_light("", ""));
+    }
+
+    #[test]
+    fn named_plasma_styles_override_the_color_scheme() {
+        // Breeze Twilight: light windows, dark panel.
+        assert!(!plasma_panel_is_light(
+            "[Theme]\nname=breeze-dark\n",
+            BREEZE_LIGHT_COLORS
+        ));
+        assert!(plasma_panel_is_light(
+            "[Theme]\nname=breeze-light\n",
+            BREEZE_DARK_COLORS
+        ));
+    }
+
+    #[test]
+    fn keys_of_other_sections_and_malformed_colors_are_ignored() {
+        let plasmarc = "[Wallpapers]\nname=dark-forest\n[Theme]\nname = default\n";
+        assert!(plasma_panel_is_light(plasmarc, BREEZE_LIGHT_COLORS));
+        assert!(plasma_panel_is_light(
+            "",
+            "[Colors:Window]\nBackgroundNormal=32,35\n"
+        ));
+        assert!(plasma_panel_is_light(
+            "",
+            "[Colors:Window]\nBackgroundNormal=32,35,38,4\n"
+        ));
+        assert!(!plasma_panel_is_light(
+            "",
+            "[Colors:Window]\nBackgroundNormal = 32, 35, 38\n"
+        ));
+    }
 }

@@ -6,6 +6,8 @@
 	<string>oneosx Print Agent</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>oneosx Print Agent uses Bluetooth so phones nearby can send print jobs. 混沌打印助手使用蓝牙接收附近手机发来的打印任务。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>oneosx Print Agent connects to network printers and finds them on the local network. 混沌打印助手连接并查找局域网里的网络打印机。</string>
 	<key>LSUIElement</key>
 	<false/>
 </dict>

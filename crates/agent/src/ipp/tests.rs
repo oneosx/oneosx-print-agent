@@ -1,5 +1,6 @@
 //! End-to-end tests against a fake IPP printer on a local TcpListener (HTTP
-//! and HTTPS), plus document planning without a network.
+//! and HTTPS) or a Unix domain socket (a fake CUPS scheduler), plus document
+//! planning without a network.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -72,6 +73,34 @@ impl FakePrinter {
         printer
     }
 
+    /// Serves plain HTTP on a Unix domain socket at `path`.
+    #[cfg(unix)]
+    fn start_unix(
+        path: &std::path::Path,
+        handler: impl Fn(&Message) -> Reply + Send + Sync + 'static,
+    ) -> Self {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        let handler: Arc<Handler> = Arc::new(handler);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let handler = Arc::clone(&handler);
+                let log = Arc::clone(&log);
+                thread::spawn(move || {
+                    let _ = serve(stream, &*handler, &log);
+                });
+            }
+        });
+        FakePrinter {
+            port: 0,
+            received,
+            tls: false,
+            cert: Vec::new(),
+        }
+    }
+
     fn spawn(handler: Arc<Handler>, tls: Option<Arc<rustls::ServerConfig>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -107,6 +136,8 @@ impl FakePrinter {
             path: "/ipp/print".to_owned(),
             tls: self.tls,
             pin: None,
+            socket: None,
+            user: None,
         }
     }
 
@@ -425,6 +456,8 @@ fn unreachable_printers_are_connect_failed() {
         path: "/ipp/print".to_owned(),
         tls: false,
         pin: None,
+        socket: None,
+        user: None,
     };
     assert_eq!(probe(&target).unwrap_err().code, ErrorCode::ConnectFailed);
 }
@@ -975,6 +1008,293 @@ fn printer_uris_bracket_ipv6() {
         path: "/ipp/print".to_owned(),
         tls: true,
         pin: None,
+        socket: None,
+        user: None,
     };
     assert_eq!(printer_uri(&target), "ipps://[fe80::1]:631/ipp/print");
+}
+
+// ---------------------------------------------------------------------------
+// Fake CUPS scheduler on a Unix domain socket
+// ---------------------------------------------------------------------------
+
+/// A request the fake scheduler received.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) struct CupsCall {
+    pub operation: u16,
+    /// HTTP request target.
+    pub resource: String,
+    pub printer_uri: Option<String>,
+    pub user: Option<String>,
+    pub format: Option<String>,
+    /// Job template attributes, values in `Debug` form.
+    pub job: Vec<(String, String)>,
+    pub document: Vec<u8>,
+}
+
+/// A CUPS scheduler with two queues: `Office_A4` ("办公室 A4", the default,
+/// PDF/JPEG/PNG) and `Label_Raw` (raw queue, no `printer-info`, rejecting
+/// jobs). Print-Job answers job 7; job 7 is completed.
+#[cfg(unix)]
+pub(crate) struct FakeCups {
+    pub socket: std::path::PathBuf,
+    scheduler: FakePrinter,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl FakeCups {
+    pub(crate) fn start() -> Self {
+        Self::start_with(true)
+    }
+
+    /// `queues: false`: no queue exists (CUPS then answers not-found).
+    pub(crate) fn start_with(queues: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cups.sock");
+        let scheduler = FakePrinter::start_unix(&socket, move |request| fake_cups(request, queues));
+        FakeCups {
+            socket,
+            scheduler,
+            _dir: dir,
+        }
+    }
+
+    pub(crate) fn calls(&self) -> Vec<CupsCall> {
+        self.scheduler
+            .received()
+            .into_iter()
+            .map(|r| CupsCall {
+                operation: r.message.code,
+                resource: r.head.split(' ').nth(1).unwrap_or_default().to_owned(),
+                printer_uri: operation_string(&r.message, "printer-uri"),
+                user: operation_string(&r.message, "requesting-user-name"),
+                format: operation_string(&r.message, "document-format"),
+                job: r
+                    .message
+                    .groups
+                    .iter()
+                    .filter(|g| g.tag == group::JOB)
+                    .flat_map(|g| &g.attributes)
+                    .map(|a| (a.name.clone(), format!("{:?}", a.values)))
+                    .collect(),
+                document: r.document,
+            })
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+fn office_queue() -> Vec<Attribute> {
+    let mut attributes = printer_attributes_with(
+        &[
+            "application/pdf",
+            "image/jpeg",
+            "image/png",
+            "application/vnd.cups-raw",
+        ],
+        vec![
+            Attribute::new("printer-name", Value::Name("Office_A4".into())),
+            Attribute::new("printer-info", Value::Text("办公室 A4".into())),
+            Attribute::new("printer-is-accepting-jobs", Value::Boolean(true)),
+            Attribute::new("queued-job-count", Value::Integer(2)),
+            Attribute::new(
+                "device-uri",
+                Value::Uri("ipp://alice:secret@10.0.0.5/ipp/print".into()),
+            ),
+            Attribute::new(
+                "copies-supported",
+                Value::Range {
+                    lower: 1,
+                    upper: 9999,
+                },
+            ),
+            Attribute::with_values(
+                "multiple-document-handling-supported",
+                vec![
+                    kw("separate-documents-uncollated-copies"),
+                    kw("separate-documents-collated-copies"),
+                ],
+            ),
+            Attribute::with_values(
+                "orientation-requested-supported",
+                vec![Value::Enum(3), Value::Enum(4)],
+            ),
+            Attribute::with_values(
+                "print-scaling-supported",
+                vec![kw("auto"), kw("fit"), kw("fill"), kw("none")],
+            ),
+            Attribute::new("page-ranges-supported", Value::Boolean(true)),
+        ],
+    );
+    std::mem::take(&mut attributes.groups[0].attributes)
+}
+
+#[cfg(unix)]
+fn raw_queue() -> Vec<Attribute> {
+    vec![
+        Attribute::new("printer-name", Value::Name("Label_Raw".into())),
+        Attribute::new(
+            "printer-make-and-model",
+            Value::Text("Local Raw Printer".into()),
+        ),
+        Attribute::new("printer-state", Value::Enum(3)),
+        Attribute::new("printer-state-reasons", kw("none")),
+        Attribute::new("printer-is-accepting-jobs", Value::Boolean(false)),
+        Attribute::new("device-uri", Value::Uri("socket://10.0.0.9:9100".into())),
+        Attribute::with_values(
+            "document-format-supported",
+            vec![
+                mime("application/octet-stream"),
+                mime("application/pdf"),
+                mime("application/vnd.cups-raw"),
+            ],
+        ),
+    ]
+}
+
+#[cfg(unix)]
+fn fake_cups(request: &Message, queues: bool) -> Reply {
+    let printer_group = |attributes: Vec<Attribute>| Group {
+        tag: group::PRINTER,
+        attributes,
+    };
+    let not_found = || Reply::Ipp(response(request, STATUS_NOT_FOUND, Vec::new()));
+    let queue = || {
+        let uri = operation_string(request, "printer-uri")?;
+        match uri.strip_prefix("ipp://localhost:631/printers/")? {
+            "Office_A4" if queues => Some(office_queue()),
+            "Label_Raw" if queues => Some(raw_queue()),
+            _ => None,
+        }
+    };
+    match request.code {
+        0x4002 if queues => Reply::Ipp(response(
+            request,
+            0,
+            vec![printer_group(office_queue()), printer_group(raw_queue())],
+        )),
+        0x4001 if queues => Reply::Ipp(response(
+            request,
+            0,
+            vec![printer_group(vec![Attribute::new(
+                "printer-name",
+                Value::Name("Office_A4".into()),
+            )])],
+        )),
+        OP_GET_PRINTER_ATTRIBUTES => match queue() {
+            Some(attributes) => Reply::Ipp(response(request, 0, vec![printer_group(attributes)])),
+            None => not_found(),
+        },
+        OP_PRINT_JOB => match queue() {
+            Some(_) => Reply::Ipp(response(
+                request,
+                0,
+                vec![Group {
+                    tag: group::JOB,
+                    attributes: vec![
+                        Attribute::new("job-id", Value::Integer(7)),
+                        Attribute::new("job-state", Value::Enum(3)),
+                    ],
+                }],
+            )),
+            None => not_found(),
+        },
+        OP_GET_JOB_ATTRIBUTES => {
+            let job = request
+                .attribute(group::OPERATION, "job-id")
+                .and_then(|a| a.values.first())
+                .and_then(Value::as_int);
+            if queue().is_some() && job == Some(7) {
+                Reply::Ipp(response(
+                    request,
+                    0,
+                    vec![Group {
+                        tag: group::JOB,
+                        attributes: vec![
+                            Attribute::new("job-state", Value::Enum(9)),
+                            Attribute::new("job-state-reasons", kw("job-completed-successfully")),
+                        ],
+                    }],
+                ))
+            } else {
+                not_found()
+            }
+        }
+        _ => not_found(),
+    }
+}
+
+#[cfg(unix)]
+fn cups_server(fake: &FakeCups) -> IppTarget {
+    IppTarget {
+        host: "localhost".to_owned(),
+        port: 631,
+        path: "/".to_owned(),
+        tls: false,
+        pin: None,
+        socket: Some(fake.socket.clone()),
+        user: Some("alice".to_owned()),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cups_lists_queues_over_a_unix_socket() {
+    let fake = FakeCups::start();
+    let queues = cups::printers(&cups_server(&fake)).unwrap();
+    assert_eq!(queues.len(), 2);
+    let office = &queues[0];
+    assert_eq!(office.name, "Office_A4");
+    assert_eq!(office.info.as_deref(), Some("办公室 A4"));
+    assert_eq!(office.model.as_deref(), Some("HP LaserJet M404"));
+    assert_eq!(office.device.as_deref(), Some("ipp://10.0.0.5/ipp/print"));
+    assert_eq!(office.status.state, PrinterState::Ready);
+    assert_eq!(office.status.spooler_jobs, Some(2));
+    let raw = &queues[1];
+    assert_eq!(raw.info, None);
+    assert_eq!(
+        raw.status.state,
+        PrinterState::Paused,
+        "a queue rejecting jobs is not ready"
+    );
+    assert_eq!(
+        cups::default_printer(&cups_server(&fake))
+            .unwrap()
+            .as_deref(),
+        Some("Office_A4")
+    );
+
+    let calls = fake.calls();
+    assert_eq!(calls[0].operation, 0x4002);
+    assert_eq!(calls[0].resource, "/");
+    assert_eq!(
+        calls[0].printer_uri, None,
+        "scheduler operations name no printer"
+    );
+    assert_eq!(calls[0].user.as_deref(), Some("alice"));
+    assert_eq!(calls[1].operation, 0x4001);
+}
+
+#[cfg(unix)]
+#[test]
+fn cups_without_queues_lists_nothing() {
+    let fake = FakeCups::start_with(false);
+    assert!(cups::printers(&cups_server(&fake)).unwrap().is_empty());
+    assert_eq!(cups::default_printer(&cups_server(&fake)).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_sockets_are_connect_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = IppTarget {
+        socket: Some(dir.path().join("absent.sock")),
+        ..cups_server(&FakeCups::start())
+    };
+    assert_eq!(
+        cups::printers(&target).unwrap_err().code,
+        ErrorCode::ConnectFailed
+    );
 }

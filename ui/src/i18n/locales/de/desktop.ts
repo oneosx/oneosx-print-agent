@@ -58,16 +58,22 @@ const messages = {
   sdkCommentPrinter: "weglassen für Standarddrucker",
   sdkCommentIdempotency: "verhindert doppelte Drucke",
   sdkCommentDone: "wirft bei Fehler einen Fehlercode",
+  sdkCommentServer: "Adresse dieses Servers",
+  sdkCommentToken: "von pair() mit einem Code aus Freigaben → Gerät koppeln",
+  sdkHttpsNote:
+    "HTTPS-Seiten erreichen nur einen HTTPS-Server: mit --tls-cert und --tls-key starten (siehe docs/server.md).",
   overviewHelpLink: "Integrationsanleitung",
 
   helpPhoneTitle: "Vom Handy drucken",
   helpPhoneLanTitle: "LAN",
   helpPhoneLanText:
     "LAN-Zugriff in den Einstellungen aktivieren, dann den Code unter Freigaben → Gerät koppeln scannen. Das Handy muss im selben Netzwerk sein.",
+  helpPhoneLanTextServer:
+    "Den Code unter Freigaben → Gerät koppeln mit einem Handy im selben Netzwerk wie der Server scannen.",
   helpPhoneLanAction: "Koppeln",
   helpPhoneBluetoothTitle: "Bluetooth",
   helpPhoneBluetoothText:
-    "Ist Bluetooth-Zugriff in den Einstellungen aktiv, können Apps und Chrome unter Android per Bluetooth koppeln und drucken. Nur Windows und macOS.",
+    "Ist Bluetooth-Zugriff in den Einstellungen aktiv, können Apps und Chrome unter Android per Bluetooth koppeln und drucken.",
   helpPhoneBluetoothAction: "Einstellungen",
   helpFaqTitle: "FAQ",
   faqNoResponseQ: "Beim Drucken aus einer Webseite passiert nichts",
@@ -240,6 +246,7 @@ const messages = {
   pairDevice: "Gerät koppeln",
   pairTitle: "Neues Gerät koppeln",
   pairDescription: "Mit einem Handy im selben Netzwerk scannen.",
+  pairDescriptionServer: "Mit einem Handy im selben Netzwerk wie der Server scannen.",
   pairDescriptionBluetooth: "Mit einer App mit Bluetooth-Unterstützung scannen.",
   pairBluetoothName: "Bluetooth-Name",
   pairChannelsOff: "Zum Koppeln wird LAN oder Bluetooth benötigt. Systemabfragen bitte erlauben.",
@@ -293,6 +300,30 @@ const messages = {
   portableBadge: "Portabel",
   portableHint: "Daten liegen im Ordner data neben dem Programm.",
   versionTitle: "Version",
+
+  authLoginDescription: "Admin-Passwort eingeben.",
+  authSetupDescription: "Erster Start: Admin-Passwort festlegen.",
+  authPassword: "Admin-Passwort",
+  authLogin: "Anmelden",
+  authSetupCode: "Einrichtungscode",
+  authSetupCodeHint: "Steht beim Start im Serverprotokoll",
+  authSetup: "Passwort festlegen",
+  authForgot: "Passwort vergessen? Auf dem Server {command} ausführen und den Dienst neu starten.",
+  validationSetupCode: "8 Ziffern",
+  validationPasswordMismatch: "Passwörter stimmen nicht überein",
+  passwordRule: "Mindestens {min} Zeichen",
+  passwordCurrent: "Aktuelles Passwort",
+  passwordNew: "Neues Passwort",
+  passwordConfirm: "Neues Passwort bestätigen",
+  adminPasswordTitle: "Admin-Passwort",
+  adminPasswordDescription: "Für die Anmeldung an dieser Verwaltungsseite.",
+  changePassword: "Ändern",
+  changePasswordTitle: "Admin-Passwort ändern",
+  changePasswordDescription: "Andere Browser werden abgemeldet.",
+  passwordChanged: "Admin-Passwort geändert",
+  logoutTitle: "Abmelden",
+  logoutDescription: "Die Verwaltungsseite in diesem Browser verlassen.",
+  logout: "Abmelden",
 } satisfies DesktopMessages;
 
 export default messages;

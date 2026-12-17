@@ -63,6 +63,7 @@ impl FakeSystem {
             .enumerate()
             .map(|(i, (name, state))| SystemPrinter {
                 name: (*name).to_owned(),
+                display_name: (*name).to_owned(),
                 is_default: i == 0,
                 status: PrinterStatus {
                     state: *state,
@@ -230,7 +231,7 @@ impl SystemPrinters for Arc<FakeSystem> {
         ));
         Ok(DocumentOutcome {
             job_id: Some(job_id),
-            pages: 1,
+            pages: Some(1),
         })
     }
 
@@ -571,6 +572,7 @@ impl TestAgent {
                 system: Box::new(Arc::clone(&fake)),
                 assets: Some(Arc::new(FakeAssets)),
                 html,
+                server: None,
             },
             vec![0],
             Backends {
@@ -591,7 +593,11 @@ impl TestAgent {
     }
 
     pub(crate) fn router(&self) -> axum::Router {
-        crate::http::router(Arc::clone(self.agent.inner()), self.shutdown.subscribe())
+        crate::http::router(
+            Arc::clone(self.agent.inner()),
+            self.shutdown.subscribe(),
+            None,
+        )
     }
 
     pub(crate) fn stop_streams(&self) {

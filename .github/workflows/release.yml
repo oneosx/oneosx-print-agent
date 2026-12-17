@@ -1,35 +1,68 @@
+# Builds every release artifact, checksums and attests them.
+# A `v*` tag publishes a GitHub release; a manual run (workflow_dispatch)
+# builds the same files as workflow artifacts and publishes nothing.
+# Signing secrets and the release flow: docs/release.md.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  windows:
-    name: Windows x64
-    runs-on: windows-latest
-    permissions:
-      contents: write # create the GitHub release
-      id-token: write # sign the build provenance attestation
-      attestations: write
-    steps:
-      - uses: actions/checkout@v4
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
-      - name: Check tag matches the crate version
-        shell: bash
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Read the version and check the tag
+        id: version
         run: |
           version=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "oneosx-print-agent-desktop") | .version')
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match crate version $version"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version"
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+  windows:
+    name: Windows ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -38,31 +71,369 @@ jobs:
       - name: Install Rust toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
 
-      # No installer: the product is a single portable exe.
+      # No installer: the product is a single portable exe (static CRT, see
+      # .cargo/config.toml). Built natively on each architecture.
       - name: Build
         run: pnpm tauri build --no-bundle -- --locked
 
-      - name: Collect artifacts
-        id: artifacts
-        shell: bash
-        run: |
-          mkdir release
-          exe="oneosx-print-agent-${GITHUB_REF_NAME}-windows-x64.exe"
-          cp target/release/oneosx-print-agent.exe "release/$exe"
-          (cd release && sha256sum "$exe" > SHA256SUMS.txt)
-          echo "exe=release/$exe" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: ${{ steps.artifacts.outputs.exe }}
-
-      # Releases stay prereleases until code signing is in place (see AGENTS.md).
-      - name: Publish prerelease
+      - name: Stage
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release/* \
-            --prerelease \
-            --title "$GITHUB_REF_NAME" \
-            --notes "Unsigned prerelease: Windows SmartScreen will warn before the first run. Verify the download against SHA256SUMS.txt or with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
+          mkdir dist
+          cp target/release/oneosx-print-agent.exe "dist/oneosx-print-agent-$VERSION-windows-$ARCH.exe"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The signing action runs only on x64 Windows runners, so both executables
+  # are signed here. Without the Azure secrets the files pass through unsigned.
+  sign-windows:
+    name: Sign Windows
+    needs: windows
+    runs-on: windows-latest
+    environment: release
+    outputs:
+      signed: ${{ steps.config.outputs.signed }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: unsigned-windows-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check the signing configuration
+        id: config
+        shell: bash
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERTIFICATE_PROFILE: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+        run: |
+          names=(AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET
+            AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_CERTIFICATE_PROFILE)
+          missing=()
+          for name in "${names[@]}"; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -eq "${#names[@]}" ]; then
+            echo "::warning::Windows signing is not configured: the executables stay unsigned"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          elif [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Windows signing is partly configured, missing: ${missing[*]}"
+            exit 1
+          else
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sign with Azure Artifact Signing
+        if: steps.config.outputs.signed == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: oneosx Print Agent
+          description-url: ${{ github.server_url }}/${{ github.repository }}
+          # Actions caches are not a security boundary.
+          cache-dependencies: false
+
+      - name: Verify signatures
+        if: steps.config.outputs.signed == 'true'
+        shell: pwsh
+        run: |
+          foreach ($exe in Get-ChildItem dist\*.exe) {
+            $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+            if ($sig.Status -ne 'Valid') { throw "$($exe.Name): signature status is $($sig.Status)" }
+            if (-not $sig.TimeStamperCertificate) { throw "$($exe.Name): the signature has no timestamp" }
+            Write-Output "$($exe.Name): signed by $($sig.SignerCertificate.Subject)"
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal
+    needs: prepare
+    runs-on: macos-latest
+    environment: release
+    outputs:
+      notarized: ${{ steps.config.outputs.notarized }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Check the signing configuration
+        id: config
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          names=(APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID)
+          missing=()
+          for name in "${names[@]}"; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -eq "${#names[@]}" ]; then
+            echo "::warning::macOS signing is not configured: the app is ad-hoc signed and not notarized"
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+          elif [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::macOS signing is partly configured, missing: ${missing[*]}"
+            exit 1
+          else
+            echo "notarized=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # With the Apple secrets the Tauri bundler imports the certificate into
+      # a temporary keychain, signs with the hardened runtime, notarizes and
+      # staples. Without them it signs ad hoc (`signingIdentity: "-"` in
+      # tauri.conf.json); empty variables must not reach it.
+      - name: Build
+        env:
+          NOTARIZE: ${{ steps.config.outputs.notarized }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ "$NOTARIZE" != true ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+              APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          pnpm tauri build --target universal-apple-darwin --bundles app -- --locked
+
+      - name: Verify and package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NOTARIZE: ${{ steps.config.outputs.notarized }}
+        run: |
+          app="target/universal-apple-darwin/release/bundle/macos/oneosx Print Agent.app"
+          lipo "$app/Contents/MacOS/oneosx-print-agent" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict --verbose=2 "$app"
+          if [ "$NOTARIZE" = true ]; then
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+          fi
+          mkdir dist
+          # ditto keeps the signature, the stapled ticket and the symlinks intact.
+          ditto -c -k --keepParent "$app" "dist/oneosx-print-agent-$VERSION-macos-universal.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
+
+  # Ubuntu 22.04 (glibc 2.35) so the AppImage and the server run on older
+  # distributions too.
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Build the AppImage
+        run: pnpm tauri build --bundles appimage -- --locked
+
+      # Embeds ui/dist, built by the step above.
+      - name: Build the server
+        run: cargo build --release --locked --bin oneosx-print-server
+
+      - name: Stage
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir dist
+          appimages=(target/release/bundle/appimage/*.AppImage)
+          if [ "${#appimages[@]}" -ne 1 ]; then
+            echo "::error::expected one AppImage, found: ${appimages[*]}"
+            exit 1
+          fi
+          appimage="dist/oneosx-print-agent-$VERSION-linux-$ARCH.AppImage"
+          cp "${appimages[0]}" "$appimage"
+          chmod 755 "$appimage"
+
+          # HTML jobs print to PDF through GTK's "Print to File" backend, so
+          # the AppImage must carry it and point GTK_PATH at it.
+          check="$RUNNER_TEMP/appimage-check"
+          mkdir "$check"
+          (cd "$check" && "$GITHUB_WORKSPACE/$appimage" --appimage-extract > /dev/null)
+          backend=$(find "$check/squashfs-root" -path '*/gtk-3.0/*/printbackends/libprintbackend-file.so')
+          if [ -z "$backend" ]; then
+            echo "::error::the AppImage lacks GTK's file print backend"
+            exit 1
+          fi
+          grep -q GTK_PATH "$check"/squashfs-root/apprun-hooks/*gtk*.sh
+
+          server="oneosx-print-server-$VERSION-linux-$ARCH"
+          mkdir "$server"
+          install -m 755 target/release/oneosx-print-server "$server/"
+          install -m 644 packaging/linux/oneosx-print-server.service "$server/"
+          install -m 644 docs/server.md "$server/README.md"
+          install -m 644 LICENSE "$server/"
+          tar --owner=0 --group=0 --numeric-owner -czf "dist/$server.tar.gz" "$server"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Checksums, provenance, release
+    needs: [prepare, sign-windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # sign the build provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          # The glob expands before the redirection creates SHA256SUMS.
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      # SLSA build provenance for every file listed in SHA256SUMS.
+      - uses: actions/attest@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+      # Releases stay prereleases until both the Windows and the macOS builds
+      # are signed (AGENTS.md: 发布版本).
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          WINDOWS_SIGNED: ${{ needs.sign-windows.outputs.signed }}
+          MACOS_NOTARIZED: ${{ needs.macos.outputs.notarized }}
+        run: |
+          prerelease=()
+          if [[ "$VERSION" == *-* ]] || [ "$WINDOWS_SIGNED" != true ] || [ "$MACOS_NOTARIZED" != true ]; then
+            prerelease=(--prerelease)
+          fi
+
+          if [ "$WINDOWS_SIGNED" = true ]; then
+            windows_note='已用代码签名证书签名。'
+          else
+            windows_note='未签名。第一次运行时 Windows SmartScreen 会提示“Windows 已保护你的电脑”，点“更多信息”→“仍要运行”。'
+          fi
+          if [ "$MACOS_NOTARIZED" = true ]; then
+            macos_note='已用 Developer ID 签名并经过 Apple 公证。'
+          else
+            macos_note='未经 Apple 公证（仅临时签名）。第一次打开时 macOS 会拦截：在“系统设置”→“隐私与安全性”底部点“仍要打开”。'
+          fi
+
+          cat > notes.md <<EOF
+          ## 下载
+
+          | 系统 | 文件 |
+          | --- | --- |
+          | Windows 10 / 11 x64 | \`oneosx-print-agent-$VERSION-windows-x64.exe\` |
+          | Windows 11 ARM64 | \`oneosx-print-agent-$VERSION-windows-arm64.exe\` |
+          | macOS 11 及以上（Apple 芯片和 Intel） | \`oneosx-print-agent-$VERSION-macos-universal.zip\` |
+          | Linux x64 | \`oneosx-print-agent-$VERSION-linux-x64.AppImage\` |
+          | Linux ARM64 | \`oneosx-print-agent-$VERSION-linux-arm64.AppImage\` |
+          | 服务器（Linux x64，无界面） | \`oneosx-print-server-$VERSION-linux-x64.tar.gz\` |
+          | 服务器（Linux ARM64，如树莓派） | \`oneosx-print-server-$VERSION-linux-arm64.tar.gz\` |
+
+          ## 签名
+
+          - Windows：$windows_note
+          - macOS：$macos_note
+          - Linux：AppImage 和服务器程序没有平台签名，请用下面的校验和与构建来源证明核对。
+
+          ## 校验
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS --ignore-missing
+          gh attestation verify <文件> --repo $GH_REPO
+          \`\`\`
+          EOF
+
+          gh release create "v$VERSION" dist/* \
+            --verify-tag \
+            "${prerelease[@]}" \
+            --title "v$VERSION" \
+            --notes-file notes.md

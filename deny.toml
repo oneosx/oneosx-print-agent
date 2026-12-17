@@ -36,6 +36,11 @@ crate = "oneosx-print-agent-desktop"
 expression = "MIT"
 license-files = []
 
+[[licenses.clarify]]
+crate = "oneosx-print-server"
+expression = "MIT"
+license-files = []
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"

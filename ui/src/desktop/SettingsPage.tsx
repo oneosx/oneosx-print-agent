@@ -1,16 +1,30 @@
-import { useId, type ReactNode } from "react";
+import { KeyRound, LogOut } from "lucide-react";
+import { useId, useState, type ReactNode, type SubmitEvent } from "react";
 
-import type { SettingsUpdate } from "../api";
-import { isLang, LANGUAGES, languageName, resolveLanguage, type Lang } from "../i18n";
+import { changeAdminPassword, logout, serverMode, type SettingsUpdate } from "../api";
+import {
+  getStoredLanguage,
+  isLang,
+  LANGUAGES,
+  languageName,
+  resolveLanguage,
+  setStoredLanguage,
+  type Lang,
+} from "../i18n";
 import { t } from "../i18n/desktop";
 import { useAction } from "./hooks";
+import { NewPasswordFields, PasswordInput, validateNewPassword } from "./password";
 import { bluetoothText, bluetoothTone } from "./status";
 import { useStore } from "./store";
 import { THEME_OPTIONS, useThemePreference } from "./theme";
+import { useToast } from "./toast";
 import {
   Badge,
+  Button,
   Card,
+  Dialog,
   ErrorMessage,
+  Field,
   LoadError,
   LoadingRegion,
   PageHeader,
@@ -38,42 +52,46 @@ export function SettingsPage() {
           <LanguageRow />
         </Card>
 
-        <Card className="divide-y divide-line">
-          {state.settingsLoad.status === "error" && (
-            <div className="p-5">
-              <LoadError error={state.settingsLoad.error} />
-            </div>
-          )}
-          {state.settingsLoad.status === "loading" && (
-            <LoadingRegion>
-              {[0, 1].map((i) => (
-                <div key={i} className="flex items-center gap-6 px-5 py-4">
-                  <div className="flex flex-1 flex-col gap-2">
-                    <Skeleton className="h-4 w-28" />
-                    <Skeleton className="h-3.5 w-80 max-w-full" />
+        {/* The server keeps LAN access always on and has no autostart. */}
+        {serverMode && state.settingsLoad.status === "error" && <LoadError error={state.settingsLoad.error} />}
+        {!serverMode && (
+          <Card className="divide-y divide-line">
+            {state.settingsLoad.status === "error" && (
+              <div className="p-5">
+                <LoadError error={state.settingsLoad.error} />
+              </div>
+            )}
+            {state.settingsLoad.status === "loading" && (
+              <LoadingRegion>
+                {[0, 1].map((i) => (
+                  <div key={i} className="flex items-center gap-6 px-5 py-4">
+                    <div className="flex flex-1 flex-col gap-2">
+                      <Skeleton className="h-4 w-28" />
+                      <Skeleton className="h-3.5 w-80 max-w-full" />
+                    </div>
+                    <Skeleton className="h-6 w-10.5 rounded-full" />
                   </div>
-                  <Skeleton className="h-6 w-10.5 rounded-full" />
-                </div>
-              ))}
-            </LoadingRegion>
-          )}
-          {state.settings && state.autostart !== null && (
-            <>
-              <ToggleRow
-                title={t("lanTitle")}
-                description={t("lanDescription")}
-                checked={state.settings.lanEnabled}
-                update={(lanEnabled) => ({ lanEnabled })}
-              />
-              <ToggleRow
-                title={t("autostartTitle")}
-                description={t("autostartDescription")}
-                checked={state.autostart}
-                update={(autostart) => ({ autostart })}
-              />
-            </>
-          )}
-        </Card>
+                ))}
+              </LoadingRegion>
+            )}
+            {state.settings && state.autostart !== null && (
+              <>
+                <ToggleRow
+                  title={t("lanTitle")}
+                  description={t("lanDescription")}
+                  checked={state.settings.lanEnabled}
+                  update={(lanEnabled) => ({ lanEnabled })}
+                />
+                <ToggleRow
+                  title={t("autostartTitle")}
+                  description={t("autostartDescription")}
+                  checked={state.autostart}
+                  update={(autostart) => ({ autostart })}
+                />
+              </>
+            )}
+          </Card>
+        )}
 
         {state.settings && (
           <Card>
@@ -95,9 +113,142 @@ export function SettingsPage() {
           </Card>
         )}
 
+        {serverMode && <AdminCard />}
+
         <InfoCard />
       </div>
     </>
+  );
+}
+
+/** Server mode: the admin password and this browser's session. */
+function AdminCard() {
+  const [changing, setChanging] = useState(false);
+  const signOut = useAction(logout);
+  const passwordId = useId();
+  const passwordDescriptionId = useId();
+  const logoutId = useId();
+  const logoutDescriptionId = useId();
+
+  return (
+    <>
+      <Card className="divide-y divide-line">
+        <Row
+          titleId={passwordId}
+          title={t("adminPasswordTitle")}
+          description={t("adminPasswordDescription")}
+          descriptionId={passwordDescriptionId}
+        >
+          <Button
+            size="sm"
+            icon={KeyRound}
+            aria-describedby={passwordDescriptionId}
+            onClick={() => {
+              setChanging(true);
+            }}
+          >
+            {t("changePassword")}
+          </Button>
+        </Row>
+        <div>
+          <Row
+            titleId={logoutId}
+            title={t("logoutTitle")}
+            description={t("logoutDescription")}
+            descriptionId={logoutDescriptionId}
+          >
+            <Button
+              size="sm"
+              icon={LogOut}
+              busy={signOut.busy}
+              aria-describedby={logoutDescriptionId}
+              onClick={() => {
+                void signOut.run();
+              }}
+            >
+              {t("logout")}
+            </Button>
+          </Row>
+          <ErrorMessage error={signOut.error} detail className="-mt-1 px-5 pb-4" />
+        </div>
+      </Card>
+      <ChangePasswordDialog
+        open={changing}
+        onClose={() => {
+          setChanging(false);
+        }}
+      />
+    </>
+  );
+}
+
+function ChangePasswordDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      icon={KeyRound}
+      title={t("changePasswordTitle")}
+      description={t("changePasswordDescription")}
+      size="sm"
+    >
+      <ChangePasswordForm onDone={onClose} />
+    </Dialog>
+  );
+}
+
+function ChangePasswordForm({ onDone }: { onDone: () => void }) {
+  const notify = useToast();
+  const [current, setCurrent] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [submitted, setSubmitted] = useState(false);
+  const save = useAction(async () => {
+    await changeAdminPassword(current, password);
+    notify(t("passwordChanged"));
+  });
+
+  const errors = {
+    current: current.length === 0 ? t("validationRequired") : null,
+    ...validateNewPassword(password, confirm),
+  };
+  const valid = !errors.current && !errors.password && !errors.confirm;
+  const onSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSubmitted(true);
+    if (!valid) return;
+    void save.run().then((ok) => {
+      if (ok) onDone();
+    });
+  };
+
+  return (
+    <form noValidate onSubmit={onSubmit} className="flex flex-col gap-3">
+      <Field label={t("passwordCurrent")} error={submitted ? errors.current : null}>
+        {(control) => (
+          <PasswordInput control={control} value={current} autoComplete="current-password" onChange={setCurrent} />
+        )}
+      </Field>
+      <NewPasswordFields
+        password={password}
+        confirm={confirm}
+        errors={submitted ? errors : null}
+        onPassword={setPassword}
+        onConfirm={setConfirm}
+      />
+
+      <ErrorMessage error={save.error} />
+
+      {/* The scroll area has 1.5rem bottom padding; -bottom-6 pins the bar to its edge. */}
+      <div className="sticky -bottom-6 -mx-6 -mb-6 mt-1 flex justify-end gap-2 border-t border-line bg-well px-6 py-3.5">
+        <Button onClick={onDone} disabled={save.busy}>
+          {t("cancel")}
+        </Button>
+        <Button type="submit" variant="primary" busy={save.busy}>
+          {t("save")}
+        </Button>
+      </div>
+    </form>
   );
 }
 
@@ -131,14 +282,19 @@ function Row({
   );
 }
 
-/** The language applies on reload; the window comes back to this page. */
+/**
+ * The language applies on reload; the window comes back to this page. The
+ * desktop keeps it in the agent config; the server's admin page per browser.
+ */
 function LanguageRow() {
   const { state, actions } = useStore();
   const save = useAction(async (language: Lang | null) => {
-    await actions.updateSettings({ language });
+    if (serverMode) setStoredLanguage(language);
+    else await actions.updateSettings({ language });
     location.reload();
   });
   const titleId = useId();
+  const current = serverMode ? getStoredLanguage() : state.settings?.language;
 
   return (
     <div>
@@ -146,8 +302,8 @@ function LanguageRow() {
         <Select
           aria-labelledby={titleId}
           className="w-56 max-w-full"
-          value={state.settings?.language ?? ""}
-          disabled={!state.settings || save.busy}
+          value={current ?? ""}
+          disabled={(!serverMode && !state.settings) || save.busy}
           onChange={(event) => {
             const value = event.target.value;
             void save.run(isLang(value) ? value : null);

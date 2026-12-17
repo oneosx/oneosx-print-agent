@@ -243,8 +243,10 @@ fn parse_printer_infos(buffer: &[u64], count: u32) -> Result<Vec<SystemPrinter>,
                     pwstr_to_string(info.pPortName),
                 )
             };
+            let name = name?;
             Some(SystemPrinter {
-                name: name?,
+                display_name: name.clone(),
+                name,
                 is_default: false,
                 status: map_status(info.Status, info.Attributes, info.cJobs),
                 driver,
@@ -1458,7 +1460,7 @@ mod tests {
             &settings,
             &pdf_output,
         );
-        assert_eq!(outcome.pages, 1);
+        assert_eq!(outcome.pages, Some(1));
         wait_for_job(PRINTER, outcome.job_id.unwrap(), &pdf_output);
         let bytes = std::fs::read(&pdf_output).unwrap();
         assert!(bytes.starts_with(b"%PDF-"), "output is not a PDF");
@@ -1480,7 +1482,7 @@ mod tests {
             &settings,
             &image_output,
         );
-        assert_eq!(outcome.pages, 1);
+        assert_eq!(outcome.pages, Some(1));
         wait_for_job(PRINTER, outcome.job_id.unwrap(), &image_output);
         let bytes = std::fs::read(&image_output).unwrap();
         assert!(bytes.starts_with(b"%PDF-"), "output is not a PDF");

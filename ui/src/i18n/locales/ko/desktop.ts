@@ -58,16 +58,22 @@ const messages = {
   sdkCommentPrinter: "생략하면 기본 프린터 사용",
   sdkCommentIdempotency: "중복 인쇄 방지",
   sdkCommentDone: "실패 시 오류 코드 발생",
+  sdkCommentServer: "이 서버 주소",
+  sdkCommentToken: "‘권한 → 기기 페어링’의 코드로 pair()에서 받음",
+  sdkHttpsNote:
+    "HTTPS 페이지는 HTTPS 서버에만 연결할 수 있습니다. --tls-cert와 --tls-key로 시작하세요(docs/server.md 참고).",
   overviewHelpLink: "연동 안내",
 
   helpPhoneTitle: "휴대폰 인쇄",
   helpPhoneLanTitle: "LAN",
   helpPhoneLanText:
     "‘설정’에서 LAN 접근을 켠 다음 ‘권한 → 기기 페어링’에서 휴대폰으로 코드를 스캔하세요. 휴대폰과 컴퓨터가 같은 LAN에 있어야 합니다.",
+  helpPhoneLanTextServer:
+    "‘권한 → 기기 페어링’에서 휴대폰으로 코드를 스캔하세요. 휴대폰과 서버가 같은 LAN에 있어야 합니다.",
   helpPhoneLanAction: "페어링",
   helpPhoneBluetoothTitle: "블루투스",
   helpPhoneBluetoothText:
-    "‘설정’에서 블루투스 접근을 켜면 앱이나 Android Chrome에서 블루투스로 페어링하고 인쇄할 수 있습니다. Windows와 macOS를 지원합니다.",
+    "‘설정’에서 블루투스 접근을 켜면 앱이나 Android Chrome에서 블루투스로 페어링하고 인쇄할 수 있습니다.",
   helpPhoneBluetoothAction: "설정으로",
   helpFaqTitle: "자주 묻는 질문",
   faqNoResponseQ: "웹페이지에서 인쇄해도 반응이 없음",
@@ -239,6 +245,7 @@ const messages = {
   pairDevice: "기기 페어링",
   pairTitle: "새 기기 페어링",
   pairDescription: "휴대폰으로 스캔하세요. 휴대폰이 이 컴퓨터와 같은 LAN에 있어야 합니다.",
+  pairDescriptionServer: "휴대폰으로 스캔하세요. 휴대폰이 서버와 같은 LAN에 있어야 합니다.",
   pairDescriptionBluetooth: "블루투스를 지원하는 앱으로 스캔해 페어링하세요.",
   pairBluetoothName: "블루투스 이름",
   pairChannelsOff: "페어링하려면 LAN 또는 블루투스를 켜세요. 시스템 알림이 표시되면 허용하세요.",
@@ -292,6 +299,30 @@ const messages = {
   portableBadge: "포터블",
   portableHint: "데이터는 프로그램 옆 data 폴더에 저장됩니다.",
   versionTitle: "버전",
+
+  authLoginDescription: "관리자 비밀번호를 입력하세요.",
+  authSetupDescription: "처음 실행입니다. 관리자 비밀번호를 설정하세요.",
+  authPassword: "관리자 비밀번호",
+  authLogin: "로그인",
+  authSetupCode: "설정 코드",
+  authSetupCodeHint: "시작할 때 서버 로그에 출력됩니다",
+  authSetup: "설정 완료",
+  authForgot: "잊은 경우 서버에서 {command} 실행 후 서비스를 다시 시작하세요.",
+  validationSetupCode: "숫자 8자리",
+  validationPasswordMismatch: "비밀번호가 일치하지 않습니다",
+  passwordRule: "{min}자 이상",
+  passwordCurrent: "현재 비밀번호",
+  passwordNew: "새 비밀번호",
+  passwordConfirm: "새 비밀번호 확인",
+  adminPasswordTitle: "관리자 비밀번호",
+  adminPasswordDescription: "이 관리 페이지에 로그인할 때 사용합니다.",
+  changePassword: "변경",
+  changePasswordTitle: "관리자 비밀번호 변경",
+  changePasswordDescription: "다른 브라우저는 로그아웃됩니다.",
+  passwordChanged: "관리자 비밀번호를 변경했습니다",
+  logoutTitle: "로그아웃",
+  logoutDescription: "이 브라우저에서 관리 페이지를 로그아웃합니다.",
+  logout: "로그아웃",
 } satisfies DesktopMessages;
 
 export default messages;

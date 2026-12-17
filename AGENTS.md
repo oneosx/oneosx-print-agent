@@ -5,7 +5,7 @@
 ## 当前状态
 
 - M1–M3 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机和蓝牙设备上验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
-- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧、转进 HTTP 路由）、`system`（winspool、Windows.Data.Pdf 渲染、开发用的模拟打印机）、`render`（HTML 转 PDF 的接口）、`http`、`config`、`events`。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
+- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧、转进 HTTP 路由）、`system`（Windows 上是 winspool 和 Windows.Data.Pdf 渲染，macOS、Linux 上通过 IPP 直连本机 CUPS）、`render`（HTML 转 PDF 的接口、`sandbox_html`）、`admin`（桌面 IPC 命令和服务器管理接口共用的命令层）、`logging`（日志初始化和界面用的日志尾巴）、`http`、`server`、`config`、`events`。`crates/server` 是无界面服务器版（`oneosx-print-server`）：管理接口、登录、无头 Chromium 渲染 HTML、内嵌界面资源。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
 - 下面的目录结构是目标形态，表里的模块按里程碑逐个建，没建的模块不要先建空壳。代码和本文件有出入时以代码为准，并在同一个 PR 里更新本文件。
 - 技术选型已确定：桌面外壳用 Tauri 2，界面用 React。要换选型，先改 README 和本文件，再动代码。
 - 项目没有历史包袱。不需要兼容雏形的端口、接口路径或任何旧客户端。
@@ -32,14 +32,16 @@
 
 ```text
 Cargo.toml        workspace
-crates/agent/     核心库：任务、队列、渲染、指令编码、输出通道、HTTP 服务、配置
+crates/agent/     核心库：任务、队列、渲染、指令编码、输出通道、HTTP 服务、配置、共用的管理命令
+crates/server/    无界面服务器版：管理 HTTP 接口、登录、HTML 渲染（无头 Chromium）、内嵌界面
 src-tauri/        桌面外壳：窗口、托盘、开机启动、单实例、IPC 命令、HTML 渲染
+packaging/linux/  服务器版的 systemd 服务文件
 ui/               前端：桌面界面和手机端页面
 sdk/js/           浏览器接入用的 JS SDK
 relay/            云端中转的参考实现（M6 才建）
 ```
 
-依赖方向只有一个：`src-tauri` 依赖 `crates/agent`，反过来不行。`crates/agent` 不依赖任何 GUI 库，必须能脱离外壳单独测试。HTML 转 PDF 需要 WebView，由 `crates/agent` 定义接口、`src-tauri` 实现。
+依赖方向只有一个：`src-tauri` 和 `crates/server` 依赖 `crates/agent`，反过来不行，两者之间也不互相依赖。`crates/agent` 不依赖任何 GUI 库，必须能脱离外壳单独测试。HTML 转 PDF 由 `crates/agent` 定义接口：桌面版用系统 WebView 实现（Windows 是 WebView2，macOS 是 WKWebView，Linux 是 WebKitGTK），服务器版用无头 Chromium 实现；两者都先经过 `render::sandbox_html`。
 
 `crates/agent` 内部按职责分模块：
 
@@ -48,10 +50,10 @@ relay/            云端中转的参考实现（M6 才建）
 | `job` | 任务、内容类型、打印参数、状态机、最近记录 |
 | `queue` | 每台打印机一条串行队列，超时、取消、幂等 |
 | `printer` | 打印机注册表（系统打印机加用户配置的网络和蓝牙打印机）、档案（指令集、分辨率、纸张）、能力查询、状态 |
-| `render` | HTML 转 PDF 的接口（实现在 `src-tauri/src/render.rs`，用系统 WebView） |
+| `render` | HTML 转 PDF 的接口和 `sandbox_html`（实现在 `src-tauri/src/render.rs` 和 `crates/server`） |
 | `raster` | PDF 和图片到打印机分辨率的位图（`hayro`），给 RAW 和 IPP 打印机用；系统打印机由 `system` 后端渲染 |
 | `encode` | 标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL 字节 |
-| `transport` | 输出通道：系统打印队列（`system`）、RAW TCP（`net`）、IPP（`ipp`）、模拟打印机 |
+| `transport` | 输出通道：系统打印队列（`system`：winspool 或 CUPS）、RAW TCP（`net`）、IPP（`ipp`） |
 | `discovery` | 局域网打印机发现（mDNS） |
 | `http` | 网络接入：axum 路由、来源授权、令牌、跨域、事件推送 |
 | `bluetooth` | 蓝牙接入：助手作为外设提供服务，分帧接收请求，转进和 HTTP 相同的路由 |
@@ -119,10 +121,10 @@ relay/            云端中转的参考实现（M6 才建）
 - 蓝牙设备同样需要在桌面界面上确认后才能提交任务。
 - 经中转的任务内容端到端加密，密钥在配对时由助手和客户端直接约定。中转服务只转发密文。
 - 非浏览器客户端使用访问令牌。令牌首次启动时随机生成，比较时用常数时间算法。
-- 管理操作（改设置、管理授权、重置令牌、开机启动、退出）只走 Tauri IPC，不提供 HTTP 接口。
+- 管理操作（改设置、管理授权、重置令牌、开机启动、退出）在桌面版只走 Tauri IPC，不提供 HTTP 接口。唯一的例外是服务器版的 `/admin/api`：必须登录（Argon2id 密码、HttpOnly + SameSite=Strict 会话 Cookie），每个请求带 `X-Oneosx-Admin` 头，失败次数限速，永远不经蓝牙暴露。
 - 无需授权的接口只有探活，返回内容不包含主机名、网卡地址和打印机名。
 - 助手不替任务抓取远程地址。HTML 内容由任务直接携带。
-- 添加、修改、删除打印机是管理操作，只走 IPC。任务不能携带目标地址，助手只连接配置里已有的打印机，否则网页可以借助手向局域网任意主机发数据。
+- 添加、修改、删除打印机是管理操作，只走 IPC（服务器版走登录后的管理接口）。任务不能携带目标地址，助手只连接配置里已有的打印机，否则网页可以借助手向局域网任意主机发数据。
 - 渲染任务 HTML 的 WebView 与界面的 WebView 隔离，不拥有任何 IPC 权限。
 - 请求体有大小上限，PDF 页数和位图尺寸有上限。
 - 日志和任务记录不保存打印内容，也不打印令牌。任务内容在任务结束后即释放。
@@ -132,7 +134,7 @@ relay/            云端中转的参考实现（M6 才建）
 - 平台相关代码只放在 `transport`、`render` 的平台实现和 `src-tauri` 里，用 `cfg` 隔离。
 - `unsafe` 只允许出现在 FFI 封装里。workspace 默认 `deny(unsafe_code)`，FFI 模块在模块顶部显式放开，每一处 `unsafe` 都写 `// SAFETY:` 说明。句柄和设备上下文用 RAII 类型管理，保证出错路径也能释放。
 - 阻塞的系统调用和渲染不能跑在异步运行时的工作线程上，放进 `spawn_blocking` 或专用线程。
-- 整个 workspace 必须能在 macOS 和 Linux 上编译并通过测试，此时输出通道使用 `mock`。
+- 整个 workspace 必须能在 Windows、macOS、Linux 上编译并通过测试；测试里系统打印机用 `testing.rs` 的替身，CUPS 和 IPP 用测试内的假服务器。
 
 ### 界面
 
@@ -198,15 +200,21 @@ pnpm --dir sdk/js build
 
 ```bash
 pnpm tauri dev                   # 开发模式，界面热更新
-pnpm tauri build --no-bundle     # 单文件可执行程序，不生成安装包
+pnpm tauri build --no-bundle     # Windows 单文件 exe
+pnpm tauri build --target universal-apple-darwin --bundles app   # macOS 通用版 .app
+pnpm tauri build --bundles appimage                               # Linux AppImage
+cargo build --release --bin oneosx-print-server                   # 服务器版（先 pnpm --dir ui build）
+ONEOSX_TEST_HTML_RENDER=1 cargo test -p oneosx-print-agent-desktop --test html_render   # 真实 HTML 渲染，Linux 上套 xvfb-run -a
 ```
+
+Linux 发布构建固定在 Ubuntu 22.04，保证 glibc 兼容范围。
 
 提交前跑与改动相关的检查。只改 Rust 就不必跑前端检查，反之亦然。
 
 `cfg(windows)` 的代码在 macOS 和 Linux 上不会被编译。改了这部分代码，在 macOS 或 Linux 上用 `scripts/check-windows.sh`（参数传给 `cargo clippy`，如 `-p oneosx-print-agent`）做 Windows 目标的类型检查。它需要 `rustup target add x86_64-pc-windows-msvc` 和 clang，只检查不链接；以 CI 的 Windows 任务为准。
 发布配置是 `panic = "unwind"`：第三方解析库（如 `hayro`）的 panic 由 `raster` 捕获，变成任务失败，不能让整个助手退出。不要改回 `abort`。
 
-发布：版本号在根 `Cargo.toml` 的 `workspace.package.version`，推送同名的 `v*` 标签触发 `.github/workflows/release.yml`。
+发布：版本号在根 `Cargo.toml` 的 `workspace.package.version`，推送同名的 `v*` 标签触发 `.github/workflows/release.yml`；手动运行它（`workflow_dispatch`）只构建不发布，用于预演。签名证书放在 `release` 环境的 secrets 里，步骤见 `docs/release.md`。Windows 和 macOS 都签好名之前，发布一律标为预发布。
 
 ## 代码约定
 
@@ -215,7 +223,8 @@ pnpm tauri build --no-bundle     # 单文件可执行程序，不生成安装包
 - 日志用 `tracing`，带上任务 ID 和打印机名这类结构化字段。
 - 标识符、代码注释和提交信息用英文；面向用户的文档用中文。
 - 英文品牌名一律小写 `oneosx`，产品英文名 `oneosx Print Agent`。中文品牌名是“混沌”，产品中文名“混沌打印助手”，中文界面和中文文档用中文名。代码标识符、包名和服务名（`oneosx-print-agent`）不变。
-- 前端和 SDK 开启 TypeScript 严格模式。界面和 Rust 之间的 IPC 类型集中在 `ui/src/api.ts`，每个类型注明对应的 Rust 定义。
+- 前端和 SDK 开启 TypeScript 严格模式。界面和 Rust 之间的类型集中在 `ui/src/api.ts`，每个类型注明对应的 Rust 定义；它也是唯一的传输切换点：在 Tauri 里走 IPC，在浏览器里走服务器版的 `/admin/api`。服务器版的管理页语言存在浏览器里。
+- `ui` 构建里 `index.html` 用相对资源路径（同时服务 Tauri 和 `/admin/`），`mobile.html` 用绝对路径（`/m`）。
 - 界面文字：每种语言一个目录 `ui/src/i18n/locales/<tag>/`，桌面在 `desktop.ts`，手机页在 `mobile.ts`，错误码翻译在 `errors.ts`。`zh-CN` 是源，它的键就是键集；其他语言用 `satisfies` 对应的 `*Messages` 类型，缺键或多键都是类型错误，所以加键要同时加进全部语言。`ui/src/i18n/index.ts` 是唯一决定语言的地方（跟随系统或手动选择；桌面存在配置的 `language` 里，手机页存在 `localStorage`），日期和数字格式都用它的 `lang`。原生文字（托盘、对话框、窗口标题）在 `src-tauri/src/i18n.rs`，同样覆盖全部语言。新增错误码必须同时加进 `crates/agent/src/error.rs`、`sdk/js/src/errors.ts` 和每种语言的 `locales/<tag>/errors.ts`。
 - 主题：`ui/src/theme.ts` 是唯一决定深浅色的地方（跟随系统或手动选择），样式用 class 方式的 `dark` 变体。浅色和深色都要逐页检查。
 - 只在 Rust 和 SDK 两边都出现的常量（服务名、端口范围），两边互相注明出处，改一边必须同时改另一边。
@@ -227,7 +236,7 @@ pnpm tauri build --no-bundle     # 单文件可执行程序，不生成安装包
 - 纯逻辑（指令生成、队列、状态机、授权）写单元测试，在任何系统上都要能跑。
 - 指令编码用字节级的期望值断言，覆盖中文、引号、空行和超长文本。
 - 渲染用基准图比对，覆盖标签纸和 A4，覆盖条码。
-- 自动化测试只用 `mock` 通道，不向真实打印机发任务。
+- 自动化测试只用测试替身和测试内的假服务器（IPP、CUPS、蓝牙对端），不向真实打印机发任务。真实 HTML 渲染测试是 `src-tauri/tests/html_render.rs`，需显式开启（WebKit 必须跑在主线程，所以不用默认测试框架）。
 - 涉及真实设备的改动需要手测，并在 PR 里写明打印机型号、系统版本、连接方式和结果。原始指令和标签模板的改动至少在验收设备上测过。
 - 浏览器接入的改动需要在受支持的浏览器上逐个验证，并在 PR 里写明浏览器和版本。
 

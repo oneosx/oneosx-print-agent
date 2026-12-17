@@ -58,16 +58,22 @@ const messages = {
   sdkCommentPrinter: "omitir para usar la impresora predeterminada",
   sdkCommentIdempotency: "evita impresiones duplicadas",
   sdkCommentDone: "lanza un código de error si falla",
+  sdkCommentServer: "dirección de este servidor",
+  sdkCommentToken: "de pair() con un código de Acceso → Vincular dispositivo",
+  sdkHttpsNote:
+    "Las páginas HTTPS solo llegan a un servidor HTTPS: inícialo con --tls-cert y --tls-key (ver docs/server.md).",
   overviewHelpLink: "Guía de integración",
 
   helpPhoneTitle: "Imprimir desde el móvil",
   helpPhoneLanTitle: "LAN",
   helpPhoneLanText:
     "Activa el acceso LAN en Ajustes y escanea el código en Acceso → Vincular dispositivo. El móvil debe estar en la misma red.",
+  helpPhoneLanTextServer:
+    "Escanea el código de Acceso → Vincular dispositivo con un móvil en la misma red que el servidor.",
   helpPhoneLanAction: "Vincular",
   helpPhoneBluetoothTitle: "Bluetooth",
   helpPhoneBluetoothText:
-    "Con el acceso Bluetooth activado en Ajustes, las apps y Chrome en Android pueden vincularse e imprimir por Bluetooth. Solo Windows y macOS.",
+    "Con el acceso Bluetooth activado en Ajustes, las apps y Chrome en Android pueden vincularse e imprimir por Bluetooth.",
   helpPhoneBluetoothAction: "Ajustes",
   helpFaqTitle: "Preguntas frecuentes",
   faqNoResponseQ: "No pasa nada al imprimir desde una web",
@@ -239,6 +245,7 @@ const messages = {
   pairDevice: "Vincular dispositivo",
   pairTitle: "Vincular nuevo dispositivo",
   pairDescription: "Escanea con un móvil en la misma red.",
+  pairDescriptionServer: "Escanea con un móvil en la misma red que el servidor.",
   pairDescriptionBluetooth: "Escanea con una app compatible con Bluetooth.",
   pairBluetoothName: "Nombre Bluetooth",
   pairChannelsOff: "Para vincular se necesita LAN o Bluetooth. Permite cualquier aviso del sistema que aparezca.",
@@ -292,6 +299,30 @@ const messages = {
   portableBadge: "Portátil",
   portableHint: "Los datos se guardan en la carpeta data junto al programa.",
   versionTitle: "Versión",
+
+  authLoginDescription: "Introduce la contraseña de administrador.",
+  authSetupDescription: "Primer inicio: define una contraseña de administrador.",
+  authPassword: "Contraseña de administrador",
+  authLogin: "Iniciar sesión",
+  authSetupCode: "Código de configuración",
+  authSetupCodeHint: "Aparece en el registro del servidor al iniciar",
+  authSetup: "Definir contraseña",
+  authForgot: "¿La olvidaste? Ejecuta {command} en el servidor y reinicia el servicio.",
+  validationSetupCode: "8 dígitos",
+  validationPasswordMismatch: "Las contraseñas no coinciden",
+  passwordRule: "Al menos {min} caracteres",
+  passwordCurrent: "Contraseña actual",
+  passwordNew: "Contraseña nueva",
+  passwordConfirm: "Confirmar contraseña nueva",
+  adminPasswordTitle: "Contraseña de administrador",
+  adminPasswordDescription: "Para iniciar sesión en esta página de administración.",
+  changePassword: "Cambiar",
+  changePasswordTitle: "Cambiar contraseña de administrador",
+  changePasswordDescription: "Se cerrará la sesión en otros navegadores.",
+  passwordChanged: "Contraseña de administrador cambiada",
+  logoutTitle: "Cerrar sesión",
+  logoutDescription: "Cierra la sesión de administración en este navegador.",
+  logout: "Cerrar sesión",
 } satisfies DesktopMessages;
 
 export default messages;

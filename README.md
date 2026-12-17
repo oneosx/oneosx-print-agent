@@ -4,7 +4,7 @@ Lightweight Rust desktop print agent: browsers and phones push jobs over the net
 
 **混沌打印助手**是一个轻量的桌面打印助手：浏览器、手机和其他设备通过网络或蓝牙把打印任务推给它，它静默打到标签机、面单机或普通 A4 打印机上，不弹系统打印对话框。打印机可以装在本机，也可以是局域网里的网络打印机。
 
-> **状态：开发早期。** M1–M3 的功能已经实现：网页、手机（局域网或蓝牙）推送原始指令、标签、PDF、图片和 HTML 任务，打到系统打印机、RAW TCP 或 IPP 网络打印机。还没有在真实 Windows 电脑、打印机和蓝牙设备上验收，也还没有发布版本。进度见[路线图](#路线图)。
+> **状态：开发早期。** M1–M4 的功能已经实现：Windows、macOS、Linux 桌面版和无界面服务器版；网页、手机（局域网或蓝牙）推送原始指令、标签、PDF、图片和 HTML 任务，打到系统打印机（Windows 打印队列或 CUPS）、RAW TCP 或 IPP 网络打印机。还没有在真实 Windows 电脑、打印机和蓝牙手机上验收，也还没有正式版本。进度见[路线图](#路线图)。
 
 ## 能做什么
 
@@ -165,11 +165,13 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 
 ### M4 全平台
 
-- [ ] macOS、Linux 的系统打印机（CUPS）：列表、状态、能力查询、文档打印、打印队列跟踪
-- [ ] Linux 桌面：HTML 渲染（WebKitGTK）、蓝牙接入（BlueZ）、托盘、开机启动
-- [ ] 发布物：Windows x64 / ARM64 单文件 exe；macOS 通用版 `.app`（Apple 芯片和 Intel），签名并公证；Linux x64 / ARM64 AppImage（单文件，免安装）
-- [ ] 无界面服务模式：在树莓派、NAS、服务器上作为局域网集中打印服务器运行，管理界面用浏览器访问，需要管理员口令
-- [ ] 界面 12 种语言：简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil)、Русский、Tiếng Việt、Bahasa Indonesia；默认跟随系统，可手动切换
+- [x] macOS、Linux 的系统打印机（CUPS）：列表、状态、能力查询、文档打印、打印队列跟踪
+- [x] Linux 桌面：HTML 渲染（WebKitGTK）、蓝牙接入（BlueZ）、托盘、开机启动；macOS 的 HTML 也按纸张分页
+- [x] 发布流水线：Windows x64 / ARM64 单文件 exe；macOS 通用版 `.app`（Apple 芯片和 Intel），配好证书时自动签名并公证；Linux x64 / ARM64 AppImage（单文件，免安装）；服务器版压缩包
+- [x] 无界面服务器版：在树莓派、NAS、服务器上作为局域网集中打印服务器运行，浏览器管理，管理员密码，可选 HTTPS，无头 Chromium 渲染 HTML，蓝牙配对无需桌面环境（见 [docs/server.md](docs/server.md)）
+- [x] 界面 12 种语言：简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil)、Русский、Tiếng Việt、Bahasa Indonesia；默认跟随系统，可手动切换
+- [ ] 申请代码签名证书（Apple Developer ID、Windows），发布第一个正式版本
+- [ ] 在真实设备上验收：Windows ARM64、树莓派、蓝牙手机
 
 ### M5 排版、模板与校准
 
@@ -220,26 +222,44 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 
 任务状态：`queued` 排队 → `sending` 发送中 → `submitted` 已送达系统打印队列或打印机 → `printed` 已出纸；失败时为 `failed`、`canceled` 或 `expired`，并附错误码。系统打印机的任务在队列里时 `tracking: true`，`spooler` 字段实时显示队列状态（打印中、缺纸、已暂停等）；`submitted` 本身不代表已经出纸。直连打印机拿不到出纸结果，停在 `submitted`。
 
+## 下载
+
+在 [Releases](https://github.com/oneosx/oneosx-print-agent/releases) 页面下载，不需要安装，也不需要管理员权限：
+
+| 系统 | 文件 | 用法 |
+| --- | --- | --- |
+| Windows x64 / ARM64 | `oneosx-print-agent-<版本>-windows-x64.exe` / `-windows-arm64.exe` | 放到任意文件夹，双击运行 |
+| macOS（Apple 芯片和 Intel） | `oneosx-print-agent-<版本>-macos-universal.zip` | 解压，把 `oneosx Print Agent.app` 拖进“应用程序”，双击打开 |
+| Linux x64 / ARM64 | `oneosx-print-agent-<版本>-linux-x64.AppImage` / `-linux-arm64.AppImage` | `chmod +x` 后双击或在终端运行 |
+| 服务器（Linux x64 / ARM64，无界面） | `oneosx-print-server-<版本>-linux-x64.tar.gz` / `-linux-arm64.tar.gz` | 见[服务器部署](docs/server.md) |
+
+每个版本附 `SHA256SUMS` 和构建来源证明，核对方法和代码签名状态见[发布说明](docs/release.md)。预发布版本可能未签名：Windows 第一次运行时 SmartScreen 会提示，点“更多信息”→“仍要运行”；macOS 会拦截未公证的程序，到“系统设置”→“隐私与安全性”底部点“仍要打开”。
+
 ## 系统要求
 
-- Windows 10 / 11 x64。界面和 HTML 渲染依赖 WebView2 运行时：Windows 11 自带，Windows 10 一般已随系统更新安装。PDF 由系统自带的 Windows.Data.Pdf 渲染，不需要额外安装组件。
-- 走系统打印机时，打印机已安装驱动，并能在系统里打印测试页。助手以 RAW 方式送数据，绕过驱动排版。
+| 系统 | 要求 |
+| --- | --- |
+| Windows | Windows 10 / 11 x64，Windows 11 ARM64。界面和 HTML 渲染依赖 WebView2 运行时：Windows 11 自带，Windows 10 一般已随系统更新安装。PDF 由系统自带的 Windows.Data.Pdf 渲染 |
+| macOS | macOS 11 及以上，Apple 芯片或 Intel。第一次使用蓝牙和局域网打印机时，系统会询问是否允许 |
+| Linux 桌面 | x64 或 ARM64，glibc 2.35 及以上（Ubuntu 22.04、Debian 12、Fedora 36、Raspberry Pi OS Bookworm 64 位及以后）。AppImage 需要 FUSE 2（Ubuntu 22.04：`sudo apt install libfuse2`；24.04 起：`libfuse2t64`）。托盘图标需要桌面支持 AppIndicator（GNOME 要装 AppIndicator 扩展） |
+| Linux 服务器 | x64 或 ARM64，glibc 2.35 及以上；HTML 任务需要本机装有 Chromium 或 Chrome。见[服务器部署](docs/server.md) |
+
+- 走系统打印机时，打印机已添加到系统（Windows 装好驱动；macOS、Linux 在 CUPS 里有打印队列），并能在系统里打印测试页。
 - 发送原始指令时，打印机处于对应的指令模式。
-- 蓝牙接入需要电脑的蓝牙适配器支持外设模式。
+- 蓝牙接入需要电脑的蓝牙适配器支持外设模式；Linux 需要 BlueZ 5.62 及以上（Ubuntu 22.04、Debian 12、Raspberry Pi OS Bookworm 自带），见[蓝牙接入](docs/bluetooth.md)。
 
-目标是 Windows、macOS、Linux 全平台（含 ARM64），见路线图 M4。目前 macOS 和 Linux 上的系统打印机还是一台模拟打印机，任务写到数据目录的 `mock-prints/` 下；网络打印机和蓝牙接入在 macOS 上已经可以真实使用。
-
-数据目录默认在当前用户的配置目录（Windows 为 `%APPDATA%\com.oneosx.printagent`）。可执行文件旁边有 `data` 文件夹时改用它，便于整体拷到 U 盘随身使用。目录里有配置 `config.json` 和按天滚动的日志 `logs/`（保留 7 天）。
+数据目录默认在当前用户的配置目录：Windows 为 `%APPDATA%\com.oneosx.printagent`，macOS 为 `~/Library/Application Support/com.oneosx.printagent`，Linux 为 `~/.config/com.oneosx.printagent`。可执行文件旁边有 `data` 文件夹时改用它，便于整体拷到 U 盘随身使用。目录里有配置 `config.json` 和按天滚动的日志 `logs/`（保留 7 天）。
 
 ## 技术栈
 
 - 核心：Rust、tokio、axum
 - 桌面外壳：Tauri 2（窗口、托盘、开机启动、单实例）
 - 界面：TypeScript、React、Vite、Tailwind CSS
-- 文档渲染：系统打印机上由 Windows.Data.Pdf 渲染 PDF，经 GDI 输出到驱动；网络打印机上由 `hayro`（纯 Rust）按打印机分辨率把 PDF 渲染成位图；图片用 `image` 解码；HTML 先由系统 WebView 转成 PDF
+- 文档渲染：Windows 系统打印机上由 Windows.Data.Pdf 渲染 PDF，经 GDI 输出到驱动；macOS、Linux 上交给 CUPS；网络打印机上由 `hayro`（纯 Rust）按打印机分辨率把 PDF 渲染成位图；图片用 `image` 解码；HTML 先转成 PDF：桌面版用系统 WebView（WebView2、WKWebView、WebKitGTK），服务器版用无头 Chromium
 - 网络打印机：RAW TCP；IPP 客户端自己实现，IPPS 用 `rustls`；设备发现用 `mdns-sd`
-- 蓝牙：macOS 用 CoreBluetooth，Windows 用 WinRT 的 GATT 服务端
-- Windows 打印：通过 `windows` crate 调用 winspool 和 GDI
+- 蓝牙：macOS 用 CoreBluetooth，Windows 用 WinRT 的 GATT 服务端，Linux 通过 D-Bus（`zbus`）使用 BlueZ
+- 系统打印：Windows 通过 `windows` crate 调用 winspool 和 GDI；macOS、Linux 用同一个 IPP 客户端直连本机 CUPS，不依赖 libcups
+- 服务器版：同一个核心库，加管理接口（Argon2id 密码、会话 Cookie）和内嵌的同一套界面
 - 浏览器接入：TypeScript 编写的 JS SDK
 
 ## 安全说明
@@ -247,6 +267,7 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 助手监听本机和局域网端口，同一网络里的设备和本机打开的网页都可能访问它。
 
 - 网页来源必须先在助手的桌面界面上确认授权，授权可以随时撤销。
+- 服务器版的管理界面需要管理员密码。首次启动时日志里打印一次性设置码，用它设置密码；密码用 Argon2id 保存，登录失败有频率限制。局域网外访问请开启 HTTPS。
 - App 和其他设备使用访问令牌。令牌首次启动时自动生成，请只分享给需要打印的设备。
 - 修改设置、管理授权、重置令牌、退出程序等操作只能在本机界面完成，不提供网络接口。
 - 助手不会按任务里给出的地址去抓取远程内容。
@@ -264,17 +285,23 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 
 - Rust：版本由 `rust-toolchain.toml` 固定，装好 [rustup](https://rustup.rs/) 后会自动安装。
 - Node.js 22 或更高，pnpm（版本见 `package.json` 的 `packageManager`）。
-- Linux 另需 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`。
+- Linux 另需 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`（Debian / Ubuntu 的包名）。
 
 ```bash
 pnpm install
 pnpm tauri dev                     # 启动界面开发服务器和桌面程序
-pnpm tauri build --no-bundle       # 构建单文件可执行程序，输出在 target/release/
 ```
 
-macOS 和 Linux 上能开发和运行界面；系统打印机在这两个系统上暂时是模拟实现（M4 接入 CUPS）。正式发布物由 CI 构建，推送 `v*` 标签时触发，目前只出 Windows 版。
+构建：
 
-macOS 上要打出带图标、能申请蓝牙权限的 `.app`：`pnpm tauri build --bundles app`。Windows 用 `--no-bundle` 出单个 exe。
+| 目标 | 命令 | 输出 |
+| --- | --- | --- |
+| Windows 单个 exe | `pnpm tauri build --no-bundle` | `target/release/` |
+| macOS 通用版 `.app` | `pnpm tauri build --target universal-apple-darwin --bundles app`（先 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`） | `target/universal-apple-darwin/release/bundle/macos/` |
+| Linux AppImage | `pnpm tauri build --bundles appimage` | `target/release/bundle/appimage/` |
+| 服务器 | `cargo build --release --bin oneosx-print-server`（先有 `ui/dist`） | `target/release/` |
+
+本地构建只用于开发；正式发布物由 CI 构建，推送 `v*` 标签时触发，流程和签名配置见 [docs/release.md](docs/release.md)。
 
 架构约束、交付标准、检查命令和代码约定见 [AGENTS.md](AGENTS.md)。
 

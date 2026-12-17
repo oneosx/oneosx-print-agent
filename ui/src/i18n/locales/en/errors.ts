@@ -52,6 +52,10 @@ const messages = {
   bluetooth_unavailable: "Bluetooth is unavailable.",
   invalid_frame: "Bluetooth transfer failed. Try again.",
   job_deleted: "The job was removed from the print queue.",
+  html_unavailable: "This server can't print HTML. Install Chromium on it.",
+  admin_auth_failed: "Wrong password.",
+  rate_limited: "Too many attempts. Try again in a minute.",
+  setup_code_invalid: "Invalid setup code. Check the server log.",
   agent_not_found: "Print agent not found. Make sure it's running.",
   network_error: "Network error. Can't reach the print agent.",
 } satisfies ErrorMessages;

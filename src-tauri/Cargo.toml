@@ -11,6 +11,11 @@ publish = false
 name = "oneosx-print-agent"
 path = "src/main.rs"
 
+# WebKit needs the process's main thread, which libtest does not give tests.
+[[test]]
+name = "html_render"
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -23,11 +28,8 @@ sys-locale = "0.3"
 tauri = { version = "2", features = ["image-png", "tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
-time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["sync"] }
 tracing = "0.1"
-tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Same versions as wry uses, so the WebView2 and Win32 types line up.
 [target.'cfg(windows)'.dependencies]
@@ -44,12 +46,18 @@ windows = { version = "0.62", features = [
 # Same versions as tauri uses.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
   "NSApplication",
+  "NSGraphics",
   "NSImage",
+  "NSPrintInfo",
+  "NSPrintOperation",
   "NSResponder",
+  "NSView",
+  "NSWindow",
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
   "std",
@@ -57,13 +65,18 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
+  "block2",
   "NSData",
   "NSDate",
+  "NSDictionary",
+  "NSError",
   "NSGeometry",
   "NSObject",
   "NSObjCRuntime",
   "NSRunLoop",
   "NSString",
+  "NSURL",
+  "NSValue",
 ] }
 objc2-web-kit = { version = "0.3", default-features = false, features = [
   "std",
@@ -76,7 +89,13 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
   "WKNavigationDelegate",
   "WKWebView",
   "WKWebViewConfiguration",
+  "WKWebsiteDataStore",
 ] }
+
+# Same versions and WebKitGTK API level as wry uses (HTML rendering).
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+webkit2gtk = { version = "3", features = ["v2_38"] }
 
 [lints]
 workspace = true

@@ -253,6 +253,9 @@ impl Inner {
                     settings,
                     halftone,
                 },
+                PreparedDocument::Html { .. } if self.html.is_none() => {
+                    return Err(html_unavailable());
+                }
                 PreparedDocument::Html {
                     html,
                     page,
@@ -690,9 +693,7 @@ fn render_html(
     source: &str,
     page: HtmlPage,
 ) -> Result<Document, AgentError> {
-    let renderer = renderer.ok_or_else(|| {
-        AgentError::new(ErrorCode::RenderFailed, "HTML rendering is not available")
-    })?;
+    let renderer = renderer.ok_or_else(html_unavailable)?;
     let pdf = renderer
         .render(source, page, HTML_RENDER_TIMEOUT)
         .map_err(|err| {
@@ -709,6 +710,13 @@ fn render_html(
         ));
     }
     Ok(Document::Pdf(pdf))
+}
+
+fn html_unavailable() -> AgentError {
+    AgentError::new(
+        ErrorCode::HtmlUnavailable,
+        "HTML rendering is not available on this computer",
+    )
 }
 
 /// A payload ready for a transport: HTML is rendered to PDF.
@@ -758,7 +766,7 @@ fn send_to_system(
         // Drivers handle grays themselves; the halftone does not apply.
         Content::Document(document, settings, _) => {
             let outcome = system.print_document(&name, document_name, &document, &settings)?;
-            (outcome.job_id, Some(outcome.pages))
+            (outcome.job_id, outcome.pages)
         }
     };
     let poll = system_job_id
@@ -1856,7 +1864,7 @@ mod tests {
         };
         assert!(bytes.starts_with(b"%PDF-"));
 
-        // No renderer configured: the job fails in the worker.
+        // No renderer configured: refused at submit, no job is created.
         let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
         let request = document(
             JobContent::Html {
@@ -1864,9 +1872,11 @@ mod tests {
             },
             None,
         );
-        let record = t.agent.submit(request, Source::Local).unwrap();
-        let failed = wait_state(&t, &record.id, JobState::Failed).await;
-        assert_eq!(failed.error.unwrap().code, ErrorCode::RenderFailed);
+        assert_eq!(
+            t.agent.submit(request, Source::Local).unwrap_err().code,
+            ErrorCode::HtmlUnavailable
+        );
+        assert!(t.agent.jobs().is_empty());
 
         let renderer = crate::testing::FakeHtmlRenderer::failing(AgentError::new(
             ErrorCode::RenderFailed,
