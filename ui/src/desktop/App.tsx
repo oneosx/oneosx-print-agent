@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import { t } from "../i18n/desktop";
 import { AccessPage } from "./AccessPage";
+import { HelpPage } from "./HelpPage";
 import { JobsPage } from "./JobsPage";
 import { LogsPage } from "./LogsPage";
 import { OriginRequests } from "./OriginRequests";
@@ -14,7 +15,7 @@ import { StoreProvider, useStore } from "./store";
 import { ToastProvider } from "./toast";
 import { ErrorMessage } from "./ui";
 
-export type Page = "overview" | "printers" | "jobs" | "access" | "logs" | "settings";
+export type Page = "overview" | "printers" | "jobs" | "access" | "logs" | "help" | "settings";
 
 export function App() {
   return (
@@ -47,6 +48,7 @@ function Shell() {
           {page === "jobs" && <JobsPage />}
           {page === "access" && <AccessPage />}
           {page === "logs" && <LogsPage />}
+          {page === "help" && <HelpPage onNavigate={setPage} />}
           {page === "settings" && <SettingsPage />}
         </div>
       </main>

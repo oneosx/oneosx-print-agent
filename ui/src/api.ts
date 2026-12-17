@@ -30,8 +30,10 @@ export type AgentErrorCode =
   | "unsupported_language"
   | "system_printer_read_only"
   | "invalid_printer_config"
+  | "media_required"
   | "job_not_found"
   | "job_not_cancelable"
+  | "job_canceled"
   | "queue_full"
   | "wait_timeout"
   | "client_disconnected"
@@ -42,10 +44,21 @@ export type AgentErrorCode =
   | "invalid_label"
   | "label_overflow"
   | "invalid_barcode"
+  | "invalid_document"
+  | "invalid_page_range"
+  | "too_many_pages"
+  | "unsupported_option"
+  | "documents_not_supported"
+  | "render_failed"
   | "connect_failed"
   | "connect_timeout"
   | "write_failed"
-  | "spooler_error";
+  | "spooler_error"
+  | "ipp_rejected"
+  | "tls_pin_mismatch"
+  | "bluetooth_unavailable"
+  | "invalid_frame"
+  | "job_deleted";
 
 /** Mirrors `AgentError` in `crates/agent/src/error.rs`. */
 export interface AgentError {
@@ -102,7 +115,22 @@ export interface PrinterProfile {
   dpi: number;
   /** WHATWG encoding label, e.g. `gbk`, `utf-8`. */
   encoding: string;
+  /** Loaded label or receipt stock; needed to print documents on RAW printers. */
+  media?: Media;
 }
+
+/** Mirrors `Media` in `crates/agent/src/model.rs`. */
+export interface Media {
+  /** Printable width, 10..=300 mm. */
+  widthMm: number;
+  /** Label height, 10..=2000 mm. Absent: continuous roll. */
+  heightMm?: number;
+  /** Gap between labels, 0..=20 mm. Ignored for continuous rolls. */
+  gapMm: number;
+}
+
+/** Mirrors `Halftone` in `crates/agent/src/model.rs`. */
+export type Halftone = "threshold" | "dither";
 
 /** Mirrors `Paper` in `crates/agent/src/model.rs`. */
 export interface Paper {
@@ -169,6 +197,8 @@ export interface PrintOptions {
   pages?: string;
   /** A tray id from the printer's capabilities. */
   tray?: string;
+  /** 1-bit conversion for RAW printers; default `threshold`. */
+  halftone?: Halftone;
 }
 
 /** Mirrors `PrinterState` in `crates/agent/src/model.rs`. */
@@ -208,6 +238,9 @@ export type SpoolerJobStatus =
 /** Mirrors `PrinterKind` in `crates/agent` (`Printer::kind`). */
 export type PrinterKind = "system" | "network";
 
+/** Mirrors `NetworkProtocol` in `crates/agent` (network printers). */
+export type NetworkProtocol = "raw" | "ipp" | "ipps";
+
 /** Mirrors `Printer` in `crates/agent` (contract §2). */
 export interface Printer {
   /** `sys-…` or `net-…`, stable. */
@@ -219,22 +252,57 @@ export interface Printer {
   profile: PrinterProfile;
   /** `host:port`, network printers only (IPC only, never over HTTP). */
   address?: string;
+  /** Network printers only. */
+  protocol?: NetworkProtocol;
 }
 
 /** Mirrors `NewNetworkPrinter` in `crates/agent`. */
 export interface NewNetworkPrinter {
   name: string;
   host: string;
-  /** Defaults to 9100. */
+  /** Defaults to 9100 for `raw`, 631 for `ipp` and `ipps`. */
   port?: number;
-  /** Defaults to TSPL / 203 dpi / gbk. */
+  /** Defaults to `raw`. IPP printers are queried before they are added. */
+  protocol?: NetworkProtocol;
+  /** IPP resource path, defaults to `/ipp/print`. Refused for `raw`. */
+  path?: string;
+  /**
+   * Defaults to TSPL / 203 dpi / gbk for `raw`; no command language, utf-8
+   * and the printer's resolution for IPP.
+   */
   profile?: PrinterProfile;
 }
 
-/** Mirrors `PrinterUpdate` in `crates/agent`. `name` applies to network printers only. */
+/** Mirrors `DiscoveredPrinter` in `crates/agent` (mDNS discovery). */
+export interface DiscoveredPrinter {
+  /** Advertised service name. */
+  name: string;
+  /** IPv4 address when known, else a host name. */
+  host: string;
+  port: number;
+  protocol: NetworkProtocol;
+  /** IPP resource path with a leading `/` (TXT `rp`). */
+  path?: string;
+  /** Make and model (TXT `ty`). */
+  model?: string;
+  /** A network printer with the same host, port and protocol exists. */
+  added: boolean;
+}
+
+/** Mirrors `PrinterUpdate` in `crates/agent`. `name` and the connection fields apply to network printers only. */
 export interface PrinterUpdate {
   name?: string;
   profile?: PrinterProfile;
+  /**
+   * Connection fields. Giving any re-checks the printer (IPP printers must
+   * answer; `ipps` trusts the current certificate). A changed protocol
+   * without a port uses that protocol's default port.
+   */
+  host?: string;
+  port?: number;
+  protocol?: NetworkProtocol;
+  /** IPP resource path; refused for `raw`. */
+  path?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -324,16 +392,36 @@ export interface Device {
 export interface Pairing {
   /** One-time code, 22 chars base64url. */
   code: string;
-  /** `http://<lan-ipv4>:<port>/m/#pair=<code>`. */
-  url: string;
-  /** Standalone SVG markup of a QR code for `url`. */
+  /** `http://<lan-ipv4>:<port>/m/#pair=<code>`; only with LAN access. */
+  url?: string;
+  /** Advertised Bluetooth name; only while Bluetooth is advertising. */
+  bluetoothName?: string;
+  /**
+   * Standalone SVG markup of a QR code for `url`, else for
+   * `oneosx-print://pair?code=<code>&bt=<bluetoothName>`.
+   */
   qrSvg: string;
   expiresAt: string;
 }
 
+/** Mirrors `BluetoothStatus` in `crates/agent/src/bluetooth` (internally tagged `state`). */
+export type BluetoothStatus =
+  | { state: "off" }
+  | { state: "starting" }
+  | {
+      state: "advertising";
+      /** Advertised name, `oneosx-xxxx`. */
+      name: string;
+      /** Connected phones or apps. */
+      clients: number;
+    }
+  | { state: "unavailable"; error: AgentError };
+
 /** Mirrors `Settings` in `crates/agent` (as carried by the `settings` event). */
 export interface AgentSettings {
   lanEnabled: boolean;
+  /** Accept requests over Bluetooth LE. */
+  bluetoothEnabled: boolean;
   /** User-chosen default printer id; `null` falls back to the OS default. */
   defaultPrinter: string | null;
 }
@@ -347,6 +435,7 @@ export interface Settings extends AgentSettings {
 /** Mirrors the `update_settings` command argument in `src-tauri`. */
 export interface SettingsUpdate {
   lanEnabled?: boolean;
+  bluetoothEnabled?: boolean;
   autostart?: boolean;
 }
 
@@ -354,6 +443,7 @@ export interface SettingsUpdate {
 export interface Overview {
   version: string;
   service: ServiceStatus;
+  bluetooth: BluetoothStatus;
   dataDir: string;
   /** Data lives in `<exe dir>/data`. */
   portable: boolean;
@@ -379,7 +469,8 @@ export type AgentEvent =
   | { type: "originRequestResolved"; id: string }
   | { type: "devices"; devices: Device[] }
   | { type: "origins"; origins: ApprovedOrigin[] }
-  | { type: "settings"; settings: AgentSettings };
+  | { type: "settings"; settings: AgentSettings }
+  | { type: "bluetooth"; bluetooth: BluetoothStatus };
 
 // ---------------------------------------------------------------------------
 // Commands
@@ -401,6 +492,11 @@ export function addNetworkPrinter(printer: NewNetworkPrinter): Promise<Printer> 
   return call("add_network_printer", { printer });
 }
 
+/** Browses the LAN (mDNS) for `seconds` (default 4, 1..=15). Never adds anything. */
+export function discoverPrinters(seconds?: number): Promise<DiscoveredPrinter[]> {
+  return call("discover_printers", seconds === undefined ? {} : { seconds });
+}
+
 export function updatePrinter(id: string, update: PrinterUpdate): Promise<Printer> {
   return call("update_printer", { id, update });
 }
@@ -414,7 +510,10 @@ export async function setDefaultPrinter(id: string | null): Promise<void> {
   await call<null>("set_default_printer", { id });
 }
 
-/** Queues a 60x40 mm TSPL test label. Non-TSPL printers reject with `unsupported_language`. */
+/**
+ * Queues a test label (printers with a command language, sized to the media)
+ * or a one-page A4 test document (other printers; needs document support).
+ */
 export function testPrint(id: string): Promise<JobRecord> {
   return call("test_print", { id });
 }
@@ -447,7 +546,7 @@ export function listDevices(): Promise<Device[]> {
   return call("list_devices");
 }
 
-/** Requires LAN access; rejects with `lan_disabled` otherwise. */
+/** Requires LAN access or Bluetooth advertising; rejects with `lan_disabled` otherwise. */
 export function createPairing(): Promise<Pairing> {
   return call("create_pairing");
 }

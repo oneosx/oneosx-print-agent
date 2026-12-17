@@ -27,6 +27,13 @@ pub(crate) struct Config {
     pub version: u32,
     #[serde(default)]
     pub lan_enabled: bool,
+    /// Bluetooth access (advertising the agent's GATT service).
+    #[serde(default)]
+    pub bluetooth_enabled: bool,
+    /// Random per-install id (32 lowercase hex chars), created on first
+    /// start; names the agent over Bluetooth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_id: Option<String>,
     /// User-chosen default printer id.
     #[serde(default)]
     pub default_printer: Option<String>,
@@ -46,6 +53,8 @@ impl Default for Config {
         Self {
             version: CONFIG_VERSION,
             lan_enabled: false,
+            bluetooth_enabled: false,
+            install_id: None,
             default_printer: None,
             origins: Vec::new(),
             devices: Vec::new(),
@@ -66,9 +75,22 @@ pub(crate) struct StoredDevice {
     pub token_sha256: String,
 }
 
+/// Whether `id` is an install id as the agent writes it.
+pub(crate) fn is_install_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 impl Config {
     /// Drops entries a hand-edited file may have broken, keeping the rest.
     fn sanitize(mut self) -> Self {
+        if let Some(id) = &self.install_id
+            && !keep(is_install_id(id), "install id", id)
+        {
+            self.install_id = None;
+        }
         let mut seen = HashSet::new();
         self.origins.retain(|entry| {
             let valid = access::normalize_origin(&entry.origin).is_ok_and(|o| o == entry.origin);
@@ -230,7 +252,8 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::CommandLanguage;
+    use crate::model::{CommandLanguage, Media};
+    use crate::printers::NetworkProtocol;
 
     use super::*;
 
@@ -250,12 +273,39 @@ mod tests {
             paired_at: "2026-12-16T08:00:00.000Z".to_owned(),
             token_sha256: crate::ids::sha256_hex(b"token"),
         });
+        config.install_id = Some("0123456789abcdef0123456789abcdef".to_owned());
+        config.bluetooth_enabled = true;
         config.network_printers.push(NetworkPrinterConfig {
             id: "net-0123456789ab".to_owned(),
             name: "Warehouse".to_owned(),
             host: "192.168.1.50".to_owned(),
             port: 9100,
-            profile: PrinterProfile::default(),
+            protocol: NetworkProtocol::Raw,
+            path: None,
+            tls_pin: None,
+            profile: PrinterProfile {
+                media: Some(Media {
+                    width_mm: 100.0,
+                    height_mm: Some(150.0),
+                    gap_mm: 3.0,
+                }),
+                ..PrinterProfile::default()
+            },
+        });
+        config.network_printers.push(NetworkPrinterConfig {
+            id: "net-0123456789ac".to_owned(),
+            name: "Office".to_owned(),
+            host: "printer.lan".to_owned(),
+            port: 631,
+            protocol: NetworkProtocol::Ipps,
+            path: Some("/ipp/print".to_owned()),
+            tls_pin: Some("0f".repeat(32)),
+            profile: PrinterProfile {
+                language: CommandLanguage::None,
+                dpi: 300,
+                encoding: "utf-8".to_owned(),
+                media: None,
+            },
         });
         config.profiles.insert(
             "sys-3f9a1c0d2b7e".to_owned(),
@@ -348,8 +398,42 @@ mod tests {
         bad_printer.id = "net-ffffffffffff".to_owned();
         bad_printer.port = 0;
         config.network_printers.push(bad_printer);
+        let mut bad_media = config.network_printers[0].clone();
+        bad_media.id = "net-fffffffffffe".to_owned();
+        bad_media.profile.media = Some(Media {
+            width_mm: 500.0,
+            height_mm: None,
+            gap_mm: 0.0,
+        });
+        config.network_printers.push(bad_media);
+        let mut unpinned = config.network_printers[1].clone();
+        unpinned.id = "net-fffffffffffd".to_owned();
+        unpinned.tls_pin = None;
+        config.network_printers.push(unpinned);
         let store = ConfigStore::new(dir.path());
         store.save(&config).unwrap();
         assert_eq!(store.load().unwrap(), sample());
+
+        config.install_id = Some("not-hex".to_owned());
+        store.save(&config).unwrap();
+        assert_eq!(store.load().unwrap().install_id, None);
+    }
+
+    #[test]
+    fn m2_network_printers_load_as_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            br#"{"version":1,"lanEnabled":true,"networkPrinters":[{"id":"net-0123456789ab","name":"Warehouse","host":"192.168.1.50","port":9100,"profile":{"language":"tspl","dpi":203,"encoding":"gbk"}}]}"#,
+        )
+        .unwrap();
+        let config = ConfigStore::new(dir.path()).load().unwrap();
+        assert!(!config.bluetooth_enabled);
+        assert_eq!(config.install_id, None);
+        let printer = &config.network_printers[0];
+        assert_eq!(printer.protocol, NetworkProtocol::Raw);
+        assert_eq!(printer.path, None);
+        assert_eq!(printer.tls_pin, None);
+        assert_eq!(printer.profile.media, None);
     }
 }

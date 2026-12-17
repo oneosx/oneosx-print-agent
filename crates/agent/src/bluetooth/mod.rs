@@ -2,12 +2,32 @@
 //! phones or apps send the same API requests as over HTTP. Requests are
 //! dispatched into the HTTP router, so authorization, validation and the job
 //! queue are shared with every other channel.
+//!
+//! The wire protocol is documented for app developers in
+//! `docs/bluetooth.md`; the JS SDK (`sdk/js`) implements the client side.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 
-use crate::error::AgentError;
+use crate::error::{AgentError, ErrorCode};
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod dispatch;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod frame;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod session;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+use self::windows as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
 
 /// Primary GATT service of the agent.
 pub const SERVICE_UUID: &str = "6f6e656f-7378-4000-8000-7072696e7400";
@@ -36,11 +56,26 @@ pub enum BluetoothStatus {
 
 /// Runs while alive; stops advertising and disconnects clients on drop.
 pub struct BluetoothService {
-    _private: (),
+    _peripheral: Peripheral,
 }
 
+#[cfg(any(target_os = "macos", windows))]
+type Peripheral = platform::Peripheral;
+
+/// No peripheral exists where Bluetooth access is unsupported.
+#[cfg(not(any(target_os = "macos", windows)))]
+enum Peripheral {}
+
 /// Starts advertising `name` and serving requests through `router`.
-/// `on_status` is called on every status change, from any thread.
+/// `on_status` is called on every status change, from any thread, possibly
+/// before this returns.
+///
+/// Blocks until the platform accepted the service (on macOS this includes
+/// the user answering the Bluetooth permission prompt, at most 30 s); call
+/// it from a blocking context. Windows cannot advertise a custom name, so
+/// clients see the computer's Bluetooth name there, which the
+/// `Advertising` status reports.
+///
 /// Errors: `bluetooth_unavailable`.
 pub fn start(
     router: axum::Router,
@@ -48,6 +83,179 @@ pub fn start(
     name: &str,
     on_status: Arc<dyn Fn(BluetoothStatus) + Send + Sync>,
 ) -> Result<BluetoothService, AgentError> {
-    let _ = (router, runtime, name, on_status);
-    todo!("implemented by the Bluetooth slice")
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let hub = session::Hub::new(runtime, dispatch::Dispatcher::new(router));
+        on_status(BluetoothStatus::Starting);
+        let peripheral = platform::Peripheral::start(hub, name, on_status)?;
+        Ok(BluetoothService {
+            _peripheral: peripheral,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (router, runtime, name, on_status);
+        Err(unavailable(if cfg!(target_os = "linux") {
+            "Bluetooth access is not supported on Linux yet"
+        } else {
+            "Bluetooth access is not supported on this system"
+        }))
+    }
+}
+
+fn unavailable(message: impl Into<String>) -> AgentError {
+    AgentError::new(ErrorCode::BluetoothUnavailable, message)
+}
+
+/// The value of the `INFO_UUID` characteristic.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn info() -> Vec<u8> {
+    serde_json::to_vec(&crate::http::Health {
+        name: crate::SERVICE_NAME,
+        version: crate::VERSION,
+        api: "v1",
+    })
+    .unwrap_or_default()
+}
+
+/// State shared by a running peripheral and its platform callbacks.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+struct Context {
+    hub: session::Hub,
+    /// The name clients see.
+    name: String,
+    on_status: Arc<dyn Fn(BluetoothStatus) + Send + Sync>,
+    /// Set when the service is dropped; silences late platform events.
+    stopped: AtomicBool,
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+impl Context {
+    fn new(
+        hub: session::Hub,
+        name: String,
+        on_status: Arc<dyn Fn(BluetoothStatus) + Send + Sync>,
+    ) -> Self {
+        Self {
+            hub,
+            name,
+            on_status,
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    fn report(&self, status: BluetoothStatus) {
+        if !self.stopped.load(Ordering::Acquire) {
+            (self.on_status)(status);
+        }
+    }
+
+    fn report_advertising(&self) {
+        self.report(BluetoothStatus::Advertising {
+            name: self.name.clone(),
+            clients: u32::try_from(self.hub.clients()).unwrap_or(u32::MAX),
+        });
+    }
+
+    /// A runtime failure: clients are gone until the platform recovers.
+    fn report_unavailable(&self, message: impl Into<String>) {
+        self.hub.clear();
+        self.report(BluetoothStatus::Unavailable {
+            error: unavailable(message),
+        });
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Silences further status reports and ends every session.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.hub.clear();
+    }
+}
+
+/// A UUID string as a 128-bit integer (big-endian reading of its hex
+/// digits), evaluated at compile time.
+#[cfg(any(windows, test))]
+const fn uuid_u128(uuid: &str) -> u128 {
+    let bytes = uuid.as_bytes();
+    let mut value: u128 = 0;
+    let mut digits = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let digit = match bytes[i] {
+            b'0'..=b'9' => bytes[i] - b'0',
+            b'a'..=b'f' => bytes[i] - b'a' + 10,
+            b'A'..=b'F' => bytes[i] - b'A' + 10,
+            b'-' => {
+                i += 1;
+                continue;
+            }
+            _ => panic!("invalid UUID character"),
+        };
+        value = (value << 4) | digit as u128;
+        digits += 1;
+        i += 1;
+    }
+    assert!(digits == 32, "a UUID has 32 hex digits");
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuids_parse_to_their_hex_value() {
+        assert_eq!(
+            uuid_u128(SERVICE_UUID),
+            0x6f6e656f_7378_4000_8000_7072696e7400
+        );
+        assert_eq!(
+            uuid_u128(RESPONSE_UUID),
+            0x6f6e656f_7378_4002_8000_7072696e7400
+        );
+    }
+
+    #[test]
+    fn info_matches_health() {
+        let info: serde_json::Value = serde_json::from_slice(&info()).unwrap();
+        assert_eq!(
+            info,
+            serde_json::json!({
+                "name": "oneosx-print-agent",
+                "version": crate::VERSION,
+                "api": "v1",
+            })
+        );
+    }
+
+    #[test]
+    fn status_serializes_with_state_tag() {
+        let status = BluetoothStatus::Advertising {
+            name: "oneosx-ab12".into(),
+            clients: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!({ "state": "advertising", "name": "oneosx-ab12", "clients": 2 })
+        );
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[tokio::test]
+    async fn unsupported_platforms_report_unavailable() {
+        let result = start(
+            axum::Router::new(),
+            tokio::runtime::Handle::current(),
+            "oneosx-0000",
+            Arc::new(|_| {}),
+        );
+        let Err(error) = result else {
+            panic!("Bluetooth must be unavailable");
+        };
+        assert_eq!(error.code, ErrorCode::BluetoothUnavailable);
+    }
 }

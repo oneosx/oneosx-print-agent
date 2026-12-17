@@ -31,6 +31,7 @@ export const ERROR_CODES = [
   "unsupported_language",
   "system_printer_read_only",
   "invalid_printer_config",
+  "media_required",
   // Jobs
   "job_not_found",
   "job_not_cancelable",
@@ -57,6 +58,10 @@ export const ERROR_CODES = [
   "connect_timeout",
   "write_failed",
   "spooler_error",
+  "ipp_rejected",
+  "tls_pin_mismatch",
+  "bluetooth_unavailable",
+  "invalid_frame",
   "job_deleted",
   // SDK only
   "agent_not_found",

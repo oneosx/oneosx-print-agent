@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::agent::{Inner, ServiceState, lock};
+use crate::bluetooth::BluetoothStatus;
 use crate::clock;
 use crate::config::StoredDevice;
 use crate::error::{AgentError, ErrorCode};
@@ -65,9 +66,14 @@ pub struct Device {
 pub struct Pairing {
     /// One-time code, 22 chars base64url.
     pub code: String,
-    /// `http://<lan-ipv4>:<port>/m/#pair=<code>`.
-    pub url: String,
-    /// Standalone SVG document with a QR code of `url`.
+    /// `http://<lan-ipv4>:<port>/m/#pair=<code>`, while LAN access works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Name the agent advertises over Bluetooth, while it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluetooth_name: Option<String>,
+    /// Standalone SVG document with a QR code of `url`, or without LAN of
+    /// `oneosx-print://pair?code=<code>&bt=<bluetoothName>`.
     pub qr_svg: String,
     pub expires_at: String,
 }
@@ -500,10 +506,48 @@ impl Inner {
         Ok(())
     }
 
-    /// Creates a pairing code for the QR dialog. Errors: `lan_disabled`
+    /// Creates a pairing code for the QR dialog, usable over the LAN (the
+    /// phone page URL) and over Bluetooth (the advertised name), whichever
+    /// is available.
+    ///
+    /// Errors, when Bluetooth is not advertising either: `lan_disabled`
     /// (setting off, listener not on the LAN, or no LAN IPv4 address),
     /// `listen_failed` when the service is down.
     pub(crate) fn create_pairing(&self) -> Result<Pairing, AgentError> {
+        let lan = self.lan_origin();
+        let bluetooth_name = match self.bluetooth_status() {
+            BluetoothStatus::Advertising { name, .. } => Some(name),
+            BluetoothStatus::Off
+            | BluetoothStatus::Starting
+            | BluetoothStatus::Unavailable { .. } => None,
+        };
+        let lan = match (lan, &bluetooth_name) {
+            (Ok(origin), _) => Some(origin),
+            (Err(_), Some(_)) => None,
+            (Err(err), None) => return Err(err),
+        };
+        let (code, expires_at) = self.issue_pairing_code()?;
+        let url = lan.map(|origin| format!("{origin}/m/#pair={code}"));
+        let qr_text = match (&url, &bluetooth_name) {
+            (Some(url), _) => url.clone(),
+            (None, name) => format!(
+                "oneosx-print://pair?code={code}&bt={}",
+                name.as_deref().unwrap_or_default()
+            ),
+        };
+        Ok(Pairing {
+            qr_svg: qr_svg(&qr_text)?,
+            url,
+            bluetooth_name,
+            code,
+            expires_at,
+        })
+    }
+
+    /// `http://<lan-ipv4>:<port>` of the phone page.
+    ///
+    /// Errors: `lan_disabled`, `listen_failed`.
+    fn lan_origin(&self) -> Result<String, AgentError> {
         let lan_disabled = |message: &str| AgentError::new(ErrorCode::LanDisabled, message);
         if !lock(&self.config).lan_enabled {
             return Err(lan_disabled("LAN access is disabled"));
@@ -524,14 +568,7 @@ impl Inner {
             .into_iter()
             .next()
             .ok_or_else(|| lan_disabled("this computer has no LAN IPv4 address"))?;
-        let (code, expires_at) = self.issue_pairing_code()?;
-        let url = format!("http://{ip}:{port}/m/#pair={code}");
-        Ok(Pairing {
-            qr_svg: qr_svg(&url)?,
-            url,
-            code,
-            expires_at,
-        })
+        Ok(format!("http://{ip}:{port}"))
     }
 
     /// A fresh one-time code and its RFC 3339 expiry.
@@ -597,7 +634,7 @@ impl Inner {
         Ok((token, public))
     }
 
-    /// Forgets outstanding pairing codes (LAN access was turned off).
+    /// Forgets outstanding pairing codes (LAN and Bluetooth access are off).
     pub(crate) fn clear_pairings(&self) {
         lock(&self.access).pairings.clear();
     }

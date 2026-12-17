@@ -17,6 +17,7 @@ import type {
   AgentEvent,
   AgentSettings,
   ApprovedOrigin,
+  BluetoothStatus,
   Device,
   IpcError,
   JobRecord,
@@ -46,6 +47,7 @@ export interface Info {
 export interface State {
   info: Info | null;
   service: ServiceStatus | null;
+  bluetooth: BluetoothStatus | null;
   overviewLoad: Load;
   printers: Printer[];
   printersLoad: Load;
@@ -77,6 +79,7 @@ const ready: Load = { status: "ready" };
 const initialState: State = {
   info: null,
   service: null,
+  bluetooth: null,
   overviewLoad: loading,
   printers: [],
   printersLoad: loading,
@@ -192,8 +195,8 @@ function reduce(state: State, action: Action): State {
     case "liveFailed":
       return { ...state, liveError: action.error };
     case "overviewLoaded": {
-      const { service, ...info } = action.overview;
-      return { ...state, info, service, overviewLoad: ready };
+      const { service, bluetooth, ...info } = action.overview;
+      return { ...state, info, service, bluetooth, overviewLoad: ready };
     }
     case "printersLoaded":
       return { ...state, printers: action.printers, printersLoad: ready };
@@ -274,6 +277,8 @@ function reduceEvent(state: State, event: AgentEvent): State {
       return { ...state, origins: event.origins };
     case "settings":
       return { ...state, settings: event.settings };
+    case "bluetooth":
+      return { ...state, bluetooth: event.bluetooth };
   }
 }
 

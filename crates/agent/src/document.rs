@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::error::{AgentError, ErrorCode};
 use crate::job::JobContent;
-use crate::model::{Capabilities, ColorMode, Duplex, Orientation, PrintOptions};
+use crate::model::{Capabilities, ColorMode, Duplex, Halftone, Orientation, Paper, PrintOptions};
 use crate::render::HtmlPage;
 use crate::system::{Document, DocumentSettings, PaperChoice};
 
@@ -21,6 +21,9 @@ const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 /// Driver papers within this distance of a requested size are considered equal.
 const PAPER_TOLERANCE_MM: f32 = 1.0;
 const DEFAULT_PAGE_MM: (f32, f32) = (210.0, 297.0);
+/// Page length HTML is laid out on for continuous rolls when the job gives
+/// no `paperSize`; each page becomes one piece of the roll.
+pub(crate) const CONTINUOUS_HTML_PAGE_MM: f32 = 297.0;
 
 /// A document job ready to enter the queue.
 #[derive(Debug, Clone)]
@@ -28,11 +31,15 @@ pub(crate) enum PreparedDocument {
     Document {
         document: Document,
         settings: DocumentSettings,
+        /// Used where the agent converts pages to 1-bit itself (RAW
+        /// printers); drivers and IPP printers handle grays on their own.
+        halftone: Halftone,
     },
     Html {
         html: String,
         page: HtmlPage,
         settings: DocumentSettings,
+        halftone: Halftone,
     },
 }
 
@@ -45,6 +52,7 @@ pub(crate) fn prepare(
 ) -> Result<PreparedDocument, AgentError> {
     let options = options.unwrap_or_default();
     let settings = resolve_settings(&options, capabilities, copies)?;
+    let halftone = options.halftone.unwrap_or_default();
     match content {
         JobContent::Pdf { data } => {
             let bytes = decode(&data)?;
@@ -56,6 +64,7 @@ pub(crate) fn prepare(
             Ok(PreparedDocument::Document {
                 document: Document::Pdf(bytes),
                 settings,
+                halftone,
             })
         }
         JobContent::Image { data } => {
@@ -68,6 +77,7 @@ pub(crate) fn prepare(
             Ok(PreparedDocument::Document {
                 document: Document::Image(bytes),
                 settings,
+                halftone,
             })
         }
         JobContent::Html { html } => {
@@ -80,6 +90,7 @@ pub(crate) fn prepare(
                 html,
                 page,
                 settings,
+                halftone,
             })
         }
         _ => Err(AgentError::new(
@@ -155,11 +166,25 @@ fn resolve_paper(
             {
                 return Err(bad_request("options.paperSize dimensions must be positive"));
             }
+            let width_matches =
+                |p: &Paper| (p.width_mm - size.width_mm).abs() <= PAPER_TOLERANCE_MM;
             if let Some(paper) = capabilities.papers.iter().find(|p| {
-                (p.width_mm - size.width_mm).abs() <= PAPER_TOLERANCE_MM
+                width_matches(p)
+                    && !is_continuous(p)
                     && (p.height_mm - size.height_mm).abs() <= PAPER_TOLERANCE_MM
             }) {
                 return Ok(PaperChoice::Id(paper.id.clone()));
+            }
+            // A roll takes any length; the size sets the HTML page length.
+            if let Some(paper) = capabilities
+                .papers
+                .iter()
+                .find(|p| width_matches(p) && is_continuous(p))
+            {
+                return Ok(PaperChoice::Custom {
+                    width_mm: paper.width_mm,
+                    height_mm: size.height_mm,
+                });
             }
             if capabilities.custom_paper {
                 Ok(PaperChoice::Custom {
@@ -175,6 +200,11 @@ fn resolve_paper(
         }
         (None, None) => Ok(PaperChoice::DriverDefault),
     }
+}
+
+/// Continuous rolls are reported as papers of height 0.
+fn is_continuous(paper: &Paper) -> bool {
+    paper.height_mm <= 0.0
 }
 
 fn parse_pages(spec: &str) -> Result<Vec<RangeInclusive<u32>>, AgentError> {
@@ -244,6 +274,13 @@ fn parse_page_number(raw: &str) -> Result<u32, AgentError> {
 }
 
 fn html_page(settings: &DocumentSettings, capabilities: &Capabilities) -> HtmlPage {
+    let size = |p: &Paper| {
+        if is_continuous(p) {
+            (p.width_mm, CONTINUOUS_HTML_PAGE_MM)
+        } else {
+            (p.width_mm, p.height_mm)
+        }
+    };
     let dimensions = match &settings.paper {
         PaperChoice::Custom {
             width_mm,
@@ -253,14 +290,14 @@ fn html_page(settings: &DocumentSettings, capabilities: &Capabilities) -> HtmlPa
             .papers
             .iter()
             .find(|p| &p.id == id)
-            .map(|p| (p.width_mm, p.height_mm))
+            .map(size)
             .unwrap_or(DEFAULT_PAGE_MM),
         PaperChoice::DriverDefault => capabilities
             .default_paper
             .as_ref()
             .and_then(|id| capabilities.papers.iter().find(|p| &p.id == id))
             .or_else(|| capabilities.papers.first())
-            .map(|p| (p.width_mm, p.height_mm))
+            .map(size)
             .unwrap_or(DEFAULT_PAGE_MM),
     };
     let (width_mm, height_mm) = if settings.orientation == Some(Orientation::Landscape) {
@@ -601,6 +638,147 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::EmptyContent);
+    }
+
+    fn raw(height_mm: Option<f32>) -> Capabilities {
+        crate::printers::raw_capabilities(&crate::model::PrinterProfile {
+            media: Some(crate::model::Media {
+                width_mm: 100.0,
+                height_mm,
+                gap_mm: 0.0,
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn size(width_mm: f32, height_mm: f32) -> PrintOptions {
+        PrintOptions {
+            paper_size: Some(PaperSize {
+                width_mm,
+                height_mm,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn raw_printers_accept_only_their_media() {
+        let labels = raw(Some(150.0));
+        let resolve = |options: PrintOptions| resolve_settings(&options, &labels, 1);
+        assert_eq!(
+            resolve(PrintOptions::default()).unwrap().paper,
+            PaperChoice::DriverDefault
+        );
+        let by_id = PrintOptions {
+            paper: Some("media".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve(by_id).unwrap().paper,
+            PaperChoice::Id("media".to_owned())
+        );
+        assert_eq!(
+            resolve(size(100.8, 149.2)).unwrap().paper,
+            PaperChoice::Id("media".to_owned())
+        );
+        let refused = [
+            PrintOptions {
+                paper: Some("a4".to_owned()),
+                ..Default::default()
+            },
+            size(100.0, 151.5),
+            size(60.0, 150.0),
+            PrintOptions {
+                duplex: Some(Duplex::LongEdge),
+                ..Default::default()
+            },
+            PrintOptions {
+                color: Some(ColorMode::Color),
+                ..Default::default()
+            },
+            PrintOptions {
+                tray: Some("auto".to_owned()),
+                ..Default::default()
+            },
+        ];
+        for options in refused {
+            assert_eq!(
+                resolve(options.clone()).unwrap_err().code,
+                ErrorCode::UnsupportedOption,
+                "{options:?}"
+            );
+        }
+        // Settings that every printer has are fine.
+        let plain = PrintOptions {
+            duplex: Some(Duplex::Simplex),
+            color: Some(ColorMode::Monochrome),
+            scale: Some(Scale::Fit),
+            halftone: Some(Halftone::Dither),
+            ..Default::default()
+        };
+        assert!(resolve(plain).is_ok());
+    }
+
+    #[test]
+    fn rolls_take_any_length_and_size_html_pages() {
+        let roll = raw(None);
+        let custom = resolve_settings(&size(100.0, 120.0), &roll, 1).unwrap();
+        assert_eq!(
+            custom.paper,
+            PaperChoice::Custom {
+                width_mm: 100.0,
+                height_mm: 120.0
+            }
+        );
+        assert_eq!(
+            resolve_settings(&size(80.0, 120.0), &roll, 1)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedOption
+        );
+        let html = |options| match prepare(
+            JobContent::Html {
+                html: "<p>receipt</p>".to_owned(),
+            },
+            Some(options),
+            &roll,
+            1,
+        )
+        .unwrap()
+        {
+            PreparedDocument::Html { page, .. } => (page.width_mm, page.height_mm),
+            PreparedDocument::Document { .. } => panic!("expected html"),
+        };
+        assert_eq!(html(size(100.0, 120.0)), (100.0, 120.0));
+        assert_eq!(
+            html(PrintOptions::default()),
+            (100.0, CONTINUOUS_HTML_PAGE_MM)
+        );
+    }
+
+    #[test]
+    fn halftone_defaults_to_threshold() {
+        let prepared = |options| match prepare(
+            JobContent::Pdf {
+                data: STANDARD.encode(test_page_pdf()),
+            },
+            options,
+            &capabilities(),
+            1,
+        )
+        .unwrap()
+        {
+            PreparedDocument::Document { halftone, .. } => halftone,
+            PreparedDocument::Html { .. } => panic!("expected a document"),
+        };
+        assert_eq!(prepared(None), Halftone::Threshold);
+        assert_eq!(
+            prepared(Some(PrintOptions {
+                halftone: Some(Halftone::Dither),
+                ..Default::default()
+            })),
+            Halftone::Dither
+        );
     }
 
     #[test]

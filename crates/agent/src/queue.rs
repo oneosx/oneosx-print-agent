@@ -19,9 +19,12 @@ use crate::document::{self, PreparedDocument};
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
 use crate::ids;
+use crate::ipp::IppTarget;
 use crate::job::{self, JobRecord, JobRequest, JobState, Source};
+use crate::model::{Halftone, PrinterProfile};
 use crate::net;
-use crate::printers::{self, Target};
+use crate::printers::{self, IppClient, NetworkProtocol, Target};
+use crate::raster;
 use crate::render::{HtmlPage, HtmlRenderer};
 use crate::system::{Document, DocumentSettings, SpoolerJob, SystemPrinters};
 
@@ -29,10 +32,14 @@ pub(crate) const MAX_QUEUED_PER_PRINTER: usize = 100;
 pub(crate) const MAX_RECORDS: usize = 500;
 pub(crate) const IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const MAX_IDEMPOTENCY_KEYS: usize = 10_000;
-/// How often a tracked spooler job is polled after its first check.
-const TRACK_INTERVAL: Duration = Duration::from_millis(500);
+/// How often a tracked job is polled after its first check.
+pub(crate) const TRACK_INTERVAL: Duration = Duration::from_secs(2);
+/// Tracking gives up after this long; the job stays `submitted`.
+pub(crate) const TRACK_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// Tracking gives up after this many state errors in a row.
+pub(crate) const MAX_TRACK_ERRORS: u32 = 5;
 /// HTML rendering limit handed to the platform renderer.
-const HTML_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const HTML_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Content waiting in the queue.
 #[derive(Debug, Clone)]
@@ -41,11 +48,13 @@ enum Payload {
     Document {
         document: Document,
         settings: DocumentSettings,
+        halftone: Halftone,
     },
     Html {
         html: String,
         page: HtmlPage,
         settings: DocumentSettings,
+        halftone: Halftone,
     },
 }
 
@@ -151,10 +160,26 @@ struct Dispatch {
     payload: Payload,
 }
 
+/// Reads where a submitted job is (OS spooler or IPP printer). Blocking.
+type JobStatePoll = Arc<dyn Fn() -> Result<SpoolerJob, AgentError> + Send + Sync>;
+
 /// What sending a job produced.
 struct DeliveryOutcome {
     system_job_id: Option<u32>,
     pages: Option<u32>,
+    /// Present when the job's real outcome can be followed.
+    poll: Option<JobStatePoll>,
+}
+
+impl DeliveryOutcome {
+    /// Sent to a transport that cannot report the outcome.
+    fn untracked(pages: Option<u32>) -> Self {
+        Self {
+            system_job_id: None,
+            pages,
+            poll: None,
+        }
+    }
 }
 
 fn update(record: &mut JobRecord, state: JobState, error: Option<AgentError>) {
@@ -201,6 +226,11 @@ impl Inner {
         // Encoding and document validation errors surface synchronously; no
         // job is created.
         let payload = if is_document {
+            if printer.protocol == Some(NetworkProtocol::Raw)
+                && let Some(err) = printers::raw_document_error(&printer.profile)
+            {
+                return Err(err);
+            }
             let capabilities = self.capabilities(&printer.id)?;
             if !capabilities.documents {
                 return Err(AgentError::new(
@@ -214,17 +244,25 @@ impl Inner {
                 &capabilities,
                 request.copies,
             )? {
-                PreparedDocument::Document { document, settings } => {
-                    Payload::Document { document, settings }
-                }
+                PreparedDocument::Document {
+                    document,
+                    settings,
+                    halftone,
+                } => Payload::Document {
+                    document,
+                    settings,
+                    halftone,
+                },
                 PreparedDocument::Html {
                     html,
                     page,
                     settings,
+                    halftone,
                 } => Payload::Html {
                     html,
                     page,
                     settings,
+                    halftone,
                 },
             }
         } else {
@@ -387,23 +425,20 @@ impl Inner {
             )
         })?;
         let system = Arc::clone(&self.system);
+        let ipp = Arc::clone(&self.ipp);
         let html = self.html.clone();
         // The payload moves to the blocking thread and is freed after sending.
         tokio::task::spawn_blocking(move || match target {
             Target::System { name } => {
-                send_to_system(&*system, html.as_deref(), &name, &document_name, payload)
+                send_to_system(system, html.as_deref(), name, &document_name, payload)
             }
-            Target::Network { host, port } => {
-                let Payload::Bytes(bytes) = payload else {
-                    return Err(AgentError::new(
-                        ErrorCode::DocumentsNotSupported,
-                        "network printers do not accept document jobs yet",
-                    ));
-                };
-                net::send(&host, port, &bytes).map(|()| DeliveryOutcome {
-                    system_job_id: None,
-                    pages: None,
-                })
+            Target::Raw {
+                host,
+                port,
+                profile,
+            } => send_to_raw(html.as_deref(), &host, port, &profile, payload),
+            Target::Ipp(target) => {
+                send_to_ipp(ipp, html.as_deref(), target, &document_name, payload)
             }
         })
         .await
@@ -420,17 +455,17 @@ impl Inner {
         let Some(entry) = store.entries.get(id) else {
             return;
         };
-        let mut track_id = None;
+        let mut poll = None;
         entry.record.send_modify(|r| match result {
             Ok(outcome) => {
                 r.system_job_id = outcome.system_job_id;
                 if let Some(pages) = outcome.pages {
                     r.pages = Some(pages);
                 }
-                r.tracking = outcome.system_job_id.is_some();
+                r.tracking = outcome.poll.is_some();
                 r.spooler = None;
                 update(r, JobState::Submitted, None);
-                track_id = outcome.system_job_id;
+                poll = outcome.poll;
             }
             Err(err) => {
                 r.tracking = false;
@@ -442,18 +477,23 @@ impl Inner {
             job: entry.record.borrow().clone(),
         });
         drop(store);
-        if let Some(system_job_id) = track_id {
+        if let Some(poll) = poll {
             let inner = Arc::clone(self);
             let id = id.to_owned();
             self.runtime.spawn(async move {
-                inner.track_job(id, printer_name, system_job_id).await;
+                inner.track_job(id, printer_name, poll).await;
             });
         }
     }
 
-    /// Polls the OS spooler until the job printed, failed or disappeared.
-    async fn track_job(self: Arc<Self>, id: String, printer_name: String, system_job_id: u32) {
+    /// Polls the job (OS spooler or IPP printer) until it printed, failed
+    /// or disappeared: at once, then every [`TRACK_INTERVAL`]. Gives up
+    /// after [`TRACK_LIMIT`] or [`MAX_TRACK_ERRORS`] failed reads in a row;
+    /// the job then stays `submitted` without tracking.
+    async fn track_job(self: Arc<Self>, id: String, printer_name: String, poll: JobStatePoll) {
+        let started = Instant::now();
         let mut deleting = false;
+        let mut errors = 0;
         let mut first = true;
         loop {
             if !first {
@@ -466,24 +506,40 @@ impl Inner {
             if record.state != JobState::Submitted || !record.tracking {
                 return;
             }
-            let system = Arc::clone(&self.system);
-            let name = printer_name.clone();
-            let result =
-                tokio::task::spawn_blocking(move || system.job_state(&name, system_job_id)).await;
-            let spooler = match result {
-                Ok(Ok(spooler)) => spooler,
+            if started.elapsed() >= TRACK_LIMIT {
+                tracing::info!(job = %id, printer = %printer_name, "stopped tracking the job: time limit");
+                self.stop_tracking(&id);
+                return;
+            }
+            let poll = Arc::clone(&poll);
+            let spooler = match tokio::task::spawn_blocking(move || poll()).await {
+                Ok(Ok(spooler)) => {
+                    errors = 0;
+                    spooler
+                }
                 Ok(Err(err)) => {
+                    errors += 1;
                     tracing::warn!(
                         job = %id,
                         printer = %printer_name,
                         code = ?err.code,
                         error = %err.message,
-                        "cannot read spooler job state; retrying"
+                        errors,
+                        "cannot read the job state"
                     );
+                    if errors >= MAX_TRACK_ERRORS {
+                        self.stop_tracking(&id);
+                        return;
+                    }
                     continue;
                 }
                 Err(err) => {
-                    tracing::error!(job = %id, error = %err, "spooler job state task failed");
+                    errors += 1;
+                    tracing::error!(job = %id, error = %err, errors, "job state task failed");
+                    if errors >= MAX_TRACK_ERRORS {
+                        self.stop_tracking(&id);
+                        return;
+                    }
                     continue;
                 }
             };
@@ -542,6 +598,15 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// Ends tracking without an outcome; the job stays `submitted`.
+    fn stop_tracking(&self, id: &str) {
+        self.update_tracked(id, |record| {
+            record.tracking = false;
+            record.spooler = None;
+            record.updated_at = clock::now();
+        });
     }
 
     /// Applies `change` to a tracked job and emits an event when it differs.
@@ -619,12 +684,62 @@ impl Inner {
     }
 }
 
+/// Converts HTML to PDF with the configured renderer.
+fn render_html(
+    renderer: Option<&dyn HtmlRenderer>,
+    source: &str,
+    page: HtmlPage,
+) -> Result<Document, AgentError> {
+    let renderer = renderer.ok_or_else(|| {
+        AgentError::new(ErrorCode::RenderFailed, "HTML rendering is not available")
+    })?;
+    let pdf = renderer
+        .render(source, page, HTML_RENDER_TIMEOUT)
+        .map_err(|err| {
+            if err.code == ErrorCode::RenderFailed {
+                err
+            } else {
+                AgentError::new(ErrorCode::RenderFailed, err.message)
+            }
+        })?;
+    if !pdf.starts_with(b"%PDF-") {
+        return Err(AgentError::new(
+            ErrorCode::RenderFailed,
+            "the HTML renderer did not return a PDF document",
+        ));
+    }
+    Ok(Document::Pdf(pdf))
+}
+
+/// A payload ready for a transport: HTML is rendered to PDF.
+enum Content {
+    Bytes(Vec<u8>),
+    Document(Document, DocumentSettings, Halftone),
+}
+
+fn into_content(html: Option<&dyn HtmlRenderer>, payload: Payload) -> Result<Content, AgentError> {
+    Ok(match payload {
+        Payload::Bytes(bytes) => Content::Bytes(bytes),
+        Payload::Document {
+            document,
+            settings,
+            halftone,
+        } => Content::Document(document, settings, halftone),
+        Payload::Html {
+            html: source,
+            page,
+            settings,
+            halftone,
+        } => Content::Document(render_html(html, &source, page)?, settings, halftone),
+    })
+}
+
 /// Reads the printer's status first: the spooler would accept a job for an
 /// offline printer and print it later, after the client was told it failed.
 fn send_to_system(
-    system: &dyn SystemPrinters,
+    system: Arc<dyn SystemPrinters>,
     html: Option<&dyn HtmlRenderer>,
-    name: &str,
+    name: String,
     document_name: &str,
     payload: Payload,
 ) -> Result<DeliveryOutcome, AgentError> {
@@ -638,52 +753,76 @@ fn send_to_system(
     if let Some(err) = printers::readiness_error(&printer.status) {
         return Err(err);
     }
-    match payload {
-        Payload::Bytes(bytes) => {
-            let system_job_id = system.send_raw(name, document_name, &bytes)?;
-            Ok(DeliveryOutcome {
-                system_job_id,
-                pages: None,
-            })
+    let (system_job_id, pages) = match into_content(html, payload)? {
+        Content::Bytes(bytes) => (system.send_raw(&name, document_name, &bytes)?, None),
+        // Drivers handle grays themselves; the halftone does not apply.
+        Content::Document(document, settings, _) => {
+            let outcome = system.print_document(&name, document_name, &document, &settings)?;
+            (outcome.job_id, Some(outcome.pages))
         }
-        Payload::Document { document, settings } => {
-            let outcome = system.print_document(name, document_name, &document, &settings)?;
-            Ok(DeliveryOutcome {
-                system_job_id: outcome.job_id,
-                pages: Some(outcome.pages),
-            })
+    };
+    let poll = system_job_id
+        .map(|job_id| -> JobStatePoll { Arc::new(move || system.job_state(&name, job_id)) });
+    Ok(DeliveryOutcome {
+        system_job_id,
+        pages,
+        poll,
+    })
+}
+
+/// RAW TCP: documents are rasterized for the profile's media and encoded in
+/// its command language. The printer cannot report the outcome.
+fn send_to_raw(
+    html: Option<&dyn HtmlRenderer>,
+    host: &str,
+    port: u16,
+    profile: &PrinterProfile,
+    payload: Payload,
+) -> Result<DeliveryOutcome, AgentError> {
+    match into_content(html, payload)? {
+        Content::Bytes(bytes) => {
+            net::send(host, port, &bytes)?;
+            Ok(DeliveryOutcome::untracked(None))
         }
-        Payload::Html {
-            html: source,
-            page,
-            settings,
-        } => {
-            let renderer = html.ok_or_else(|| {
-                AgentError::new(ErrorCode::RenderFailed, "HTML rendering is not available")
-            })?;
-            let pdf = renderer
-                .render(&source, page, HTML_RENDER_TIMEOUT)
-                .map_err(|err| {
-                    if err.code == ErrorCode::RenderFailed {
-                        err
-                    } else {
-                        AgentError::new(ErrorCode::RenderFailed, err.message)
-                    }
-                })?;
-            if !pdf.starts_with(b"%PDF-") {
-                return Err(AgentError::new(
-                    ErrorCode::RenderFailed,
-                    "the HTML renderer did not return a PDF document",
-                ));
-            }
-            let document = Document::Pdf(pdf);
-            let outcome = system.print_document(name, document_name, &document, &settings)?;
-            Ok(DeliveryOutcome {
-                system_job_id: outcome.job_id,
-                pages: Some(outcome.pages),
-            })
+        Content::Document(document, settings, halftone) => {
+            let (bytes, pages) = raster::document_to_commands(
+                &document,
+                profile,
+                settings.orientation,
+                settings.scale,
+                settings.pages.as_deref(),
+                halftone,
+                settings.copies,
+            )?;
+            drop(document);
+            job::check_size(bytes.len())?;
+            net::send(host, port, &bytes)?;
+            Ok(DeliveryOutcome::untracked(Some(pages)))
         }
     }
+}
+
+/// IPP: documents go to the printer as PDF, JPEG or PWG raster (the client
+/// picks), bytes as `application/octet-stream`; the job is then tracked.
+fn send_to_ipp(
+    ipp: Arc<dyn IppClient>,
+    html: Option<&dyn HtmlRenderer>,
+    target: IppTarget,
+    document_name: &str,
+    payload: Payload,
+) -> Result<DeliveryOutcome, AgentError> {
+    let (job_id, pages) = match into_content(html, payload)? {
+        Content::Bytes(bytes) => (ipp.print_raw(&target, document_name, &bytes)?, None),
+        // The printer handles grays itself; the halftone does not apply.
+        Content::Document(document, settings, _) => {
+            ipp.print_document(&target, document_name, &document, &settings)?
+        }
+    };
+    Ok(DeliveryOutcome {
+        system_job_id: Some(job_id),
+        pages,
+        poll: Some(Arc::new(move || ipp.job_state(&target, job_id))),
+    })
 }
 
 #[cfg(test)]
@@ -695,13 +834,15 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
 
     use super::*;
+    use crate::agent::lock;
     use crate::job::JobContent;
     use crate::model::{
-        ColorMode, Duplex, Orientation, PrintOptions, PrinterState, Scale, SpoolerJobStatus,
+        ColorMode, CommandLanguage, Duplex, Media, Orientation, PaperSize, PrintOptions,
+        PrinterState, Scale, SpoolerJobStatus, StatusDetail,
     };
-    use crate::printers::NewNetworkPrinter;
+    use crate::printers::{NewNetworkPrinter, Printer, PrinterUpdate};
     use crate::system::PaperChoice;
-    use crate::testing::{FakeSystem, TestAgent, eventually};
+    use crate::testing::{FakeSystem, IppSent, TestAgent, eventually};
 
     const A: &str = "Printer A";
     const B: &str = "Printer B";
@@ -974,6 +1115,8 @@ mod tests {
                 name: " Warehouse ".to_owned(),
                 host: "127.0.0.1".to_owned(),
                 port: Some(port),
+                protocol: None,
+                path: None,
                 profile: None,
             })
             .unwrap();
@@ -1004,6 +1147,8 @@ mod tests {
                 name: "Gone".to_owned(),
                 host: "127.0.0.1".to_owned(),
                 port: Some(port),
+                protocol: None,
+                path: None,
                 profile: None,
             })
             .unwrap();
@@ -1174,6 +1319,8 @@ mod tests {
                 name: "Warehouse".to_owned(),
                 host: "127.0.0.1".to_owned(),
                 port: Some(9100),
+                protocol: None,
+                path: None,
                 profile: None,
             })
             .unwrap();
@@ -1186,11 +1333,494 @@ mod tests {
         };
         assert_eq!(
             t.agent.submit(request, Source::Local).unwrap_err().code,
-            ErrorCode::DocumentsNotSupported
+            ErrorCode::MediaRequired
         );
         assert_eq!(
             t.agent.capabilities("sys-missing").unwrap_err().code,
             ErrorCode::PrinterNotFound
+        );
+    }
+
+    fn media(width_mm: f32, height_mm: Option<f32>) -> Option<Media> {
+        Some(Media {
+            width_mm,
+            height_mm,
+            gap_mm: 2.0,
+        })
+    }
+
+    fn raw_printer(t: &TestAgent, port: u16, profile: PrinterProfile) -> Printer {
+        t.agent
+            .add_network_printer(NewNetworkPrinter {
+                name: "Labels".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: Some(port),
+                protocol: None,
+                path: None,
+                profile: Some(profile),
+            })
+            .unwrap()
+    }
+
+    fn document_to(printer: &Printer, options: Option<PrintOptions>) -> JobRequest {
+        JobRequest {
+            printer: Some(printer.id.clone()),
+            ..document(pdf(), options)
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_printers_check_documents_against_the_profile_at_submit() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        let no_language = raw_printer(
+            &t,
+            9100,
+            PrinterProfile {
+                language: CommandLanguage::None,
+                media: media(60.0, Some(40.0)),
+                ..PrinterProfile::default()
+            },
+        );
+        assert_eq!(
+            t.agent
+                .submit(document_to(&no_language, None), Source::Local)
+                .unwrap_err()
+                .code,
+            ErrorCode::DocumentsNotSupported
+        );
+        let labels = raw_printer(
+            &t,
+            9100,
+            PrinterProfile {
+                media: media(60.0, Some(40.0)),
+                ..PrinterProfile::default()
+            },
+        );
+        assert_eq!(labels.protocol, Some(NetworkProtocol::Raw));
+        let capabilities = t.agent.capabilities(&labels.id).unwrap();
+        assert!(capabilities.documents);
+        assert_eq!(capabilities.papers[0].name, "60 x 40 mm");
+        for options in [
+            PrintOptions {
+                paper: Some("a4".to_owned()),
+                ..Default::default()
+            },
+            PrintOptions {
+                paper_size: Some(PaperSize {
+                    width_mm: 100.0,
+                    height_mm: 150.0,
+                }),
+                ..Default::default()
+            },
+            PrintOptions {
+                duplex: Some(Duplex::ShortEdge),
+                ..Default::default()
+            },
+            PrintOptions {
+                color: Some(ColorMode::Color),
+                ..Default::default()
+            },
+            PrintOptions {
+                tray: Some("auto".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                t.agent
+                    .submit(document_to(&labels, Some(options.clone())), Source::Local)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::UnsupportedOption,
+                "{options:?}"
+            );
+        }
+        assert!(t.agent.jobs().is_empty());
+    }
+
+    /// Needs the raster slice (`raster::document_to_commands`).
+    #[tokio::test]
+    async fn raw_printers_receive_rasterized_documents() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiver = std::thread::spawn(move || {
+            // The first connections may be status probes.
+            loop {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut received = Vec::new();
+                socket.read_to_end(&mut received).unwrap();
+                if !received.is_empty() {
+                    return received;
+                }
+            }
+        });
+        let printer = raw_printer(
+            &t,
+            port,
+            PrinterProfile {
+                media: media(60.0, Some(40.0)),
+                ..PrinterProfile::default()
+            },
+        );
+        let options = PrintOptions {
+            scale: Some(Scale::Fit),
+            halftone: Some(Halftone::Dither),
+            ..Default::default()
+        };
+        let record = t
+            .agent
+            .submit(document_to(&printer, Some(options)), Source::Local)
+            .unwrap();
+        let done = wait_state(&t, &record.id, JobState::Submitted).await;
+        assert_eq!(done.pages, Some(1));
+        assert!(!done.tracking);
+        let bytes = receiver.join().unwrap();
+        assert!(bytes.starts_with(b"SIZE 60"), "{:?}", &bytes[..20]);
+        assert!(bytes.windows(7).any(|w| w == b"BITMAP "));
+    }
+
+    fn ipp_printer(t: &TestAgent, protocol: NetworkProtocol) -> Printer {
+        t.agent
+            .add_network_printer(NewNetworkPrinter {
+                name: "Office".to_owned(),
+                host: "Printer.LAN".to_owned(),
+                port: None,
+                protocol: Some(protocol),
+                path: Some("ipp/office".to_owned()),
+                profile: None,
+            })
+            .unwrap()
+    }
+
+    const PIN: &str = "5f0c6b1d2e3a4f5061728394a5b6c7d8e9f00112233445566778899aabbccdde";
+
+    #[tokio::test]
+    async fn ipps_printers_are_probed_and_pinned_when_added() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        t.ipp
+            .answer(Err(AgentError::new(ErrorCode::ConnectTimeout, "no answer")));
+        let err = t
+            .agent
+            .add_network_printer(NewNetworkPrinter {
+                name: "Office".to_owned(),
+                host: "printer.lan".to_owned(),
+                port: None,
+                protocol: Some(NetworkProtocol::Ipps),
+                path: None,
+                profile: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConnectTimeout);
+        assert!(t.agent.printers().is_empty());
+
+        t.ipp.answer(Ok(crate::testing::ipp_info(Some(PIN))));
+        let printer = ipp_printer(&t, NetworkProtocol::Ipps);
+        assert_eq!(printer.protocol, Some(NetworkProtocol::Ipps));
+        assert_eq!(printer.address.as_deref(), Some("printer.lan:631"));
+        assert_eq!(printer.status.state, PrinterState::Ready);
+        assert_eq!(printer.profile.language, CommandLanguage::None);
+        assert_eq!(printer.profile.dpi, 600);
+        assert_eq!(printer.profile.encoding, "utf-8");
+        // The first contact trusts any certificate.
+        let probe = t.ipp.probes().pop().unwrap();
+        assert_eq!(probe.pin, None);
+        assert!(probe.tls);
+        assert_eq!(probe.path, "/ipp/office");
+        let saved = std::fs::read_to_string(t.dir.path().join("config.json")).unwrap();
+        assert!(saved.contains(PIN), "{saved}");
+        let capabilities = t.agent.capabilities(&printer.id).unwrap();
+        assert!(capabilities.documents);
+        assert!(capabilities.papers.iter().any(|p| p.id == "a4"));
+
+        // Later contacts require the pinned certificate.
+        t.agent.inner().refresh_network().await;
+        assert_eq!(t.ipp.probes().pop().unwrap().pin.as_deref(), Some(PIN));
+
+        // ipps without a certificate pin cannot be added.
+        t.ipp.answer(Ok(crate::testing::ipp_info(None)));
+        assert!(
+            t.agent
+                .add_network_printer(NewNetworkPrinter {
+                    name: "Bad".to_owned(),
+                    host: "printer.lan".to_owned(),
+                    port: None,
+                    protocol: Some(NetworkProtocol::Ipps),
+                    path: None,
+                    profile: None,
+                })
+                .is_err()
+        );
+        assert_eq!(t.agent.printers().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn readdressing_a_printer_probes_the_new_connection() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let printer = raw_printer(&t, 9100, PrinterProfile::default());
+        t.ipp.answer(Ok(crate::testing::ipp_info(Some(PIN))));
+        let updated = t
+            .agent
+            .update_printer(
+                &printer.id,
+                PrinterUpdate {
+                    protocol: Some(NetworkProtocol::Ipps),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.protocol, Some(NetworkProtocol::Ipps));
+        assert_eq!(updated.address.as_deref(), Some("127.0.0.1:631"));
+        let probe = t.ipp.probes().pop().unwrap();
+        assert_eq!(probe.path, "/ipp/print");
+        assert_eq!(probe.pin, None);
+        let config = lock(&t.agent.inner().config).network_printers[0].clone();
+        assert_eq!(config.tls_pin.as_deref(), Some(PIN));
+
+        // Back to RAW: path and pin go away.
+        let updated = t
+            .agent
+            .update_printer(
+                &printer.id,
+                PrinterUpdate {
+                    protocol: Some(NetworkProtocol::Raw),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.address.as_deref(), Some("127.0.0.1:9100"));
+        let config = lock(&t.agent.inner().config).network_printers[0].clone();
+        assert_eq!((config.path, config.tls_pin), (None, None));
+
+        let system = ids::system_printer_id(A);
+        let err = t
+            .agent
+            .update_printer(
+                &system,
+                PrinterUpdate {
+                    host: Some("10.0.0.1".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidPrinterConfig);
+    }
+
+    #[tokio::test]
+    async fn ipp_printers_receive_documents_and_bytes_and_are_tracked() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        t.ipp.answer(Ok(crate::testing::ipp_info(None)));
+        let printer = ipp_printer(&t, NetworkProtocol::Ipp);
+        t.ipp.script_job_states([
+            Ok(SpoolerJob::Present {
+                status: vec![SpoolerJobStatus::Printing],
+                printed: false,
+                deleting: false,
+            }),
+            Ok(SpoolerJob::Present {
+                status: Vec::new(),
+                printed: true,
+                deleting: false,
+            }),
+        ]);
+        let mut request = document_to(
+            &printer,
+            Some(PrintOptions {
+                paper: Some("a4".to_owned()),
+                duplex: Some(Duplex::LongEdge),
+                ..Default::default()
+            }),
+        );
+        request.document_name = Some("Report".to_owned());
+        let record = t.agent.submit(request, Source::Local).unwrap();
+        let done = wait_state(&t, &record.id, JobState::Printed).await;
+        assert_eq!(done.system_job_id, Some(1));
+        assert_eq!(done.pages, Some(1));
+        let IppSent::Document {
+            target,
+            name,
+            settings,
+            ..
+        } = &t.ipp.sent()[0]
+        else {
+            panic!("expected a document")
+        };
+        assert_eq!(name, "Report");
+        assert_eq!(target.host, "printer.lan");
+        assert!(!target.tls);
+        assert_eq!(settings.paper, PaperChoice::Id("a4".to_owned()));
+        assert_eq!(settings.duplex, Some(Duplex::LongEdge));
+
+        // Bytes go out as they are; a canceled job fails.
+        t.ipp.script_job_states([Ok(SpoolerJob::Ended {
+            canceled: true,
+            message: "canceled at the printer".to_owned(),
+        })]);
+        let record = t
+            .agent
+            .submit(
+                JobRequest {
+                    printer: Some(printer.id.clone()),
+                    ..raw(b"%!PS")
+                },
+                Source::Local,
+            )
+            .unwrap();
+        let failed = wait_state(&t, &record.id, JobState::Failed).await;
+        assert_eq!(failed.error.unwrap().code, ErrorCode::JobDeleted);
+        assert!(matches!(&t.ipp.sent()[1], IppSent::Raw { data, .. } if data == b"%!PS"));
+
+        // No command language by default: label templates are refused.
+        let label = JobRequest {
+            printer: Some(printer.id.clone()),
+            content: JobContent::Label {
+                label: crate::model::LabelTemplate {
+                    width_mm: 60.0,
+                    height_mm: 40.0,
+                    gap_mm: 2.0,
+                    title: Some("x".to_owned()),
+                    barcode: None,
+                    lines: Vec::new(),
+                },
+            },
+            ..raw(b"")
+        };
+        assert_eq!(
+            t.agent.submit(label, Source::Local).unwrap_err().code,
+            ErrorCode::UnsupportedLanguage
+        );
+    }
+
+    #[tokio::test]
+    async fn ipp_capabilities_wait_for_the_first_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let t = TestAgent::start(FakeSystem::new(&[])).await;
+            t.ipp.answer(Ok(crate::testing::ipp_info(None)));
+            let id = ipp_printer(&t, NetworkProtocol::Ipp).id;
+            std::fs::copy(
+                t.dir.path().join("config.json"),
+                dir.path().join("config.json"),
+            )
+            .unwrap();
+            id
+        };
+        // After a restart the printer is unknown until a probe answers.
+        let t = TestAgent::start_in(FakeSystem::new(&[]), dir).await;
+        assert_eq!(
+            t.agent.capabilities(&id).unwrap_err().code,
+            ErrorCode::PrinterOffline
+        );
+        t.agent.inner().refresh_network().await;
+        let printer = t.agent.printers().pop().unwrap();
+        assert_eq!(printer.status.state, PrinterState::Offline);
+        assert_eq!(printer.status.details, vec![StatusDetail::Unreachable]);
+        t.ipp.answer(Ok(crate::testing::ipp_info(None)));
+        t.agent.inner().refresh_network().await;
+        assert!(t.agent.capabilities(&id).unwrap().documents);
+        assert_eq!(
+            t.agent.printers().pop().unwrap().status.state,
+            PrinterState::Ready
+        );
+    }
+
+    fn still_printing() -> Result<SpoolerJob, AgentError> {
+        Ok(SpoolerJob::Present {
+            status: vec![SpoolerJobStatus::Printing],
+            printed: false,
+            deleting: false,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tracking_stops_after_thirty_minutes() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        t.fake.hold_job_state(1, still_printing());
+        let submitted = t
+            .agent
+            .inner()
+            .submit_job(document(pdf(), None), Source::Local)
+            .unwrap();
+        let started = Instant::now();
+        let mut watch = submitted.watch;
+        let record = tokio::time::timeout(
+            TRACK_LIMIT + Duration::from_secs(60),
+            watch.wait_for(|r| r.is_settled()),
+        )
+        .await
+        .expect("tracking never stopped")
+        .unwrap()
+        .clone();
+        assert!(started.elapsed() >= TRACK_LIMIT);
+        assert!(started.elapsed() < TRACK_LIMIT + TRACK_INTERVAL * 2);
+        assert_eq!(record.state, JobState::Submitted);
+        assert!(!record.tracking);
+        assert_eq!(record.spooler, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tracking_stops_after_five_errors_in_a_row() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        let error = || Err(AgentError::new(ErrorCode::SpoolerError, "busy"));
+        // A success resets the count.
+        t.fake.script_job_results(
+            1,
+            [
+                error(),
+                error(),
+                error(),
+                error(),
+                still_printing(),
+                error(),
+                error(),
+                error(),
+                error(),
+            ],
+        );
+        t.fake.hold_job_state(1, error());
+        let submitted = t
+            .agent
+            .inner()
+            .submit_job(document(pdf(), None), Source::Local)
+            .unwrap();
+        let started = Instant::now();
+        let mut watch = submitted.watch;
+        let record =
+            tokio::time::timeout(Duration::from_secs(60), watch.wait_for(|r| r.is_settled()))
+                .await
+                .expect("tracking never stopped")
+                .unwrap()
+                .clone();
+        assert_eq!(record.state, JobState::Submitted);
+        assert!(!record.tracking);
+        // Polls at 0, 2, …, 18 s: the tenth read is the fifth error in a row.
+        let elapsed = started.elapsed();
+        assert!(
+            (TRACK_INTERVAL * 9..TRACK_INTERVAL * 10).contains(&elapsed),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tracking_polls_every_two_seconds() {
+        let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
+        t.fake
+            .script_job_states(1, [still_printing().unwrap(), still_printing().unwrap()]);
+        let submitted = t
+            .agent
+            .inner()
+            .submit_job(document(pdf(), None), Source::Local)
+            .unwrap();
+        let started = Instant::now();
+        let mut watch = submitted.watch;
+        watch
+            .wait_for(|r| r.state == JobState::Printed)
+            .await
+            .unwrap();
+        // Two "printing" answers, then gone: printed on the third poll.
+        let elapsed = started.elapsed();
+        assert!(
+            (TRACK_INTERVAL * 2..TRACK_INTERVAL * 3).contains(&elapsed),
+            "{elapsed:?}"
         );
     }
 
@@ -1255,7 +1885,7 @@ mod tests {
         assert_eq!(failed.error.unwrap().code, ErrorCode::RenderFailed);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tracking_reports_spooler_status_until_printed() {
         let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
         t.fake.script_job_states(
@@ -1302,7 +1932,7 @@ mod tests {
         assert_eq!(done.spooler, None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn deleted_spooler_jobs_fail_with_job_deleted() {
         let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
         t.fake.script_job_states(
@@ -1326,7 +1956,7 @@ mod tests {
         assert_eq!(failed.spooler, None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn spooler_errors_are_retried() {
         let t = TestAgent::start(FakeSystem::new(&[(A, PrinterState::Ready)])).await;
         t.fake.script_job_results(

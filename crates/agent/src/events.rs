@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use crate::access::{ApprovedOrigin, Device, OriginRequest};
 use crate::agent::{ServiceStatus, Settings};
+use crate::bluetooth::BluetoothStatus;
 use crate::job::JobRecord;
 use crate::printers::Printer;
 
@@ -38,6 +39,11 @@ pub enum Event {
     Settings {
         settings: Settings,
     },
+    /// Bluetooth access changed state (off, starting, advertising with a
+    /// client count, unavailable).
+    Bluetooth {
+        bluetooth: BluetoothStatus,
+    },
 }
 
 #[cfg(test)]
@@ -59,11 +65,22 @@ mod tests {
             serde_json::to_value(Event::Settings {
                 settings: Settings {
                     lan_enabled: true,
+                    bluetooth_enabled: false,
                     default_printer: None
                 }
             })
             .unwrap(),
-            json!({"type": "settings", "settings": {"lanEnabled": true, "defaultPrinter": null}})
+            json!({"type": "settings", "settings": {"lanEnabled": true, "bluetoothEnabled": false, "defaultPrinter": null}})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Bluetooth {
+                bluetooth: BluetoothStatus::Advertising {
+                    name: "oneosx-1a2b".to_owned(),
+                    clients: 1
+                }
+            })
+            .unwrap(),
+            json!({"type": "bluetooth", "bluetooth": {"state": "advertising", "name": "oneosx-1a2b", "clients": 1}})
         );
     }
 }

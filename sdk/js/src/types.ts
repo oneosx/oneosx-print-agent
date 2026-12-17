@@ -22,6 +22,21 @@ export interface PrinterProfile {
   dpi: number;
   /** WHATWG encoding label used for text, e.g. `gbk`, `utf-8`. */
   encoding: string;
+  /**
+   * Loaded label or receipt stock. Network printers speaking a command language need it to print
+   * documents (`media_required` otherwise).
+   */
+  media?: Media;
+}
+
+/** `model::Media`: label or receipt stock loaded in a direct-printing printer. */
+export interface Media {
+  /** Printable width, 10..=300 mm. */
+  widthMm: number;
+  /** Label height, 10..=2000 mm. Absent: continuous roll (receipts), as long as the content. */
+  heightMm?: number;
+  /** Gap between labels, 0..=20 mm. Ignored for continuous rolls. */
+  gapMm: number;
 }
 
 /** `model::PrinterState`. */
@@ -48,6 +63,9 @@ export interface PrinterStatus {
 
 export type PrinterKind = "system" | "network";
 
+/** How the agent reaches a network printer: RAW TCP (port 9100) or IPP (driverless), IPPS over TLS. */
+export type PrinterProtocol = "raw" | "ipp" | "ipps";
+
 /** Printer as returned over HTTP (network printer addresses are never exposed there). */
 export interface Printer {
   /** Stable, URL-safe: `sys-…` for system printers, `net-…` for network printers. */
@@ -57,6 +75,8 @@ export interface Printer {
   isDefault: boolean;
   status: PrinterStatus;
   profile: PrinterProfile;
+  /** Network printers only. */
+  protocol?: PrinterProtocol;
 }
 
 /** `model::BarcodeKind`. */
@@ -117,6 +137,12 @@ export type ColorMode = "color" | "monochrome";
 /** `model::Scale`. */
 export type Scale = "actual" | "fit" | "fill";
 
+/**
+ * `model::Halftone`: how grays become black and white on 1-bit printers. `threshold` keeps
+ * barcodes and small text crisp; `dither` suits photos.
+ */
+export type Halftone = "threshold" | "dither";
+
 /** `model::PrintOptions`: print settings for pdf, image and html jobs. */
 export interface PrintOptions {
   /** A paper id from the printer's capabilities; exclusive with `paperSize`. */
@@ -133,6 +159,11 @@ export interface PrintOptions {
   pages?: string;
   /** A tray id from the printer's capabilities. */
   tray?: string;
+  /**
+   * For documents the agent converts for label and receipt printers (RAW network printers).
+   * Default `threshold`. No effect where the printer or its driver handles grays.
+   */
+  halftone?: Halftone;
 }
 
 /** `model::Paper`. */
@@ -141,6 +172,10 @@ export interface Paper {
   id: string;
   name: string;
   widthMm: number;
+  /**
+   * `0`: continuous roll (RAW receipt printers); any `paperSize` with this width is accepted and
+   * its height sets the page length.
+   */
   heightMm: number;
 }
 

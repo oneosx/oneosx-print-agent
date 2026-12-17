@@ -105,6 +105,7 @@ fn main() {
             commands::list_printers,
             commands::get_capabilities,
             commands::add_network_printer,
+            commands::discover_printers,
             commands::update_printer,
             commands::remove_printer,
             commands::set_default_printer,

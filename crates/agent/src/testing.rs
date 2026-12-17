@@ -1,15 +1,21 @@
 //! Test doubles and helpers shared by the unit tests.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::agent::{Agent, AgentOptions, StaticAssets, lock};
+use crate::agent::{
+    Agent, AgentOptions, Backends, BluetoothStarter, StaticAssets, StatusSink, lock,
+};
+use crate::bluetooth::BluetoothStatus;
 use crate::error::{AgentError, ErrorCode};
+use crate::ipp::{IppPrinterInfo, IppTarget};
 use crate::model::{Capabilities, Paper, PrinterState, PrinterStatus};
+use crate::printers::IppClient;
 use crate::render::{HtmlPage, HtmlRenderer};
 use crate::system::{
     Document, DocumentOutcome, DocumentSettings, SpoolerJob, SystemPrinter, SystemPrinters,
@@ -30,9 +36,11 @@ struct FakeState {
     /// Printers with a `send_raw` call in progress.
     sending: Vec<String>,
     documents: Vec<(String, String, Document, DocumentSettings)>,
-    /// Scripted spooler results per job id; used once each, then `Gone`.
+    /// Scripted spooler results per job id; used once each, then the
+    /// standing result (default `Gone`).
     job_states:
         std::collections::HashMap<u32, std::collections::VecDeque<Result<SpoolerJob, AgentError>>>,
+    standing_job_states: std::collections::HashMap<u32, Result<SpoolerJob, AgentError>>,
     /// Whether capabilities report document support (default true).
     documents_supported: bool,
     next_job: u32,
@@ -125,6 +133,12 @@ impl FakeSystem {
         lock(&self.state)
             .job_states
             .insert(job_id, states.into_iter().collect());
+    }
+
+    /// What `job_state` answers for `job_id` once its script ran out.
+    #[allow(dead_code)]
+    pub(crate) fn hold_job_state(&self, job_id: u32, result: Result<SpoolerJob, AgentError>) {
+        lock(&self.state).standing_job_states.insert(job_id, result);
     }
 }
 
@@ -229,7 +243,224 @@ impl SystemPrinters for Arc<FakeSystem> {
             .job_states
             .get_mut(&job_id)
             .and_then(std::collections::VecDeque::pop_front);
-        next.unwrap_or(Ok(SpoolerJob::Gone))
+        next.or_else(|| fake.standing_job_states.get(&job_id).cloned())
+            .unwrap_or(Ok(SpoolerJob::Gone))
+    }
+}
+
+/// What a fake IPP printer received.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum IppSent {
+    Document {
+        target: IppTarget,
+        name: String,
+        document: Document,
+        settings: DocumentSettings,
+    },
+    Raw {
+        target: IppTarget,
+        name: String,
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Default)]
+struct FakeIppState {
+    probe: Option<Result<IppPrinterInfo, AgentError>>,
+    probes: Vec<IppTarget>,
+    sent: Vec<IppSent>,
+    /// `job_state` answers, used once each; then the job is completed.
+    job_states: VecDeque<Result<SpoolerJob, AgentError>>,
+    next_job: u32,
+}
+
+/// A scriptable IPP printer: probes answer with [`FakeIpp::answer`],
+/// documents and bytes are recorded, job states are scripted.
+#[derive(Default)]
+pub(crate) struct FakeIpp {
+    state: Mutex<FakeIppState>,
+}
+
+impl FakeIpp {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// The `probe` result from now on.
+    pub(crate) fn answer(&self, result: Result<IppPrinterInfo, AgentError>) {
+        lock(&self.state).probe = Some(result);
+    }
+
+    pub(crate) fn probes(&self) -> Vec<IppTarget> {
+        lock(&self.state).probes.clone()
+    }
+
+    pub(crate) fn sent(&self) -> Vec<IppSent> {
+        lock(&self.state).sent.clone()
+    }
+
+    pub(crate) fn script_job_states(
+        &self,
+        states: impl IntoIterator<Item = Result<SpoolerJob, AgentError>>,
+    ) {
+        lock(&self.state).job_states = states.into_iter().collect();
+    }
+
+    fn job(&self, sent: IppSent) -> u32 {
+        let mut state = lock(&self.state);
+        state.sent.push(sent);
+        state.next_job += 1;
+        state.next_job
+    }
+}
+
+/// An A4 office printer as `Get-Printer-Attributes` would describe it.
+pub(crate) fn ipp_info(pin: Option<&str>) -> IppPrinterInfo {
+    IppPrinterInfo {
+        name: Some("Office".to_owned()),
+        model: Some("HP LaserJet M404".to_owned()),
+        status: PrinterStatus {
+            state: PrinterState::Ready,
+            details: Vec::new(),
+            spooler_jobs: None,
+        },
+        capabilities: Capabilities {
+            dpi: Some(600),
+            ..default_capabilities()
+        },
+        formats: vec!["application/pdf".to_owned()],
+        pin: pin.map(str::to_owned),
+    }
+}
+
+impl IppClient for FakeIpp {
+    fn probe(&self, target: &IppTarget) -> Result<IppPrinterInfo, AgentError> {
+        let mut state = lock(&self.state);
+        state.probes.push(target.clone());
+        state.probe.clone().unwrap_or_else(|| {
+            Err(AgentError::new(
+                ErrorCode::ConnectFailed,
+                "no fake IPP printer",
+            ))
+        })
+    }
+
+    fn print_document(
+        &self,
+        target: &IppTarget,
+        document_name: &str,
+        document: &Document,
+        settings: &DocumentSettings,
+    ) -> Result<(u32, Option<u32>), AgentError> {
+        let id = self.job(IppSent::Document {
+            target: target.clone(),
+            name: document_name.to_owned(),
+            document: document.clone(),
+            settings: settings.clone(),
+        });
+        Ok((id, Some(1)))
+    }
+
+    fn print_raw(
+        &self,
+        target: &IppTarget,
+        document_name: &str,
+        data: &[u8],
+    ) -> Result<u32, AgentError> {
+        Ok(self.job(IppSent::Raw {
+            target: target.clone(),
+            name: document_name.to_owned(),
+            data: data.to_vec(),
+        }))
+    }
+
+    fn job_state(&self, _target: &IppTarget, _job_id: u32) -> Result<SpoolerJob, AgentError> {
+        lock(&self.state)
+            .job_states
+            .pop_front()
+            .unwrap_or(Ok(SpoolerJob::Present {
+                status: Vec::new(),
+                printed: true,
+                deleting: false,
+            }))
+    }
+}
+
+#[derive(Default)]
+struct FakeBluetoothState {
+    failure: Option<AgentError>,
+    router: Option<axum::Router>,
+    name: Option<String>,
+    on_status: Option<StatusSink>,
+    starts: usize,
+}
+
+/// Bluetooth without a radio: records what the agent hands to the service,
+/// counts running services and can fail to start.
+#[derive(Default)]
+pub(crate) struct FakeBluetooth {
+    state: Mutex<FakeBluetoothState>,
+    running: Arc<AtomicUsize>,
+}
+
+/// Counts as running until dropped.
+struct FakeService(Arc<AtomicUsize>);
+
+impl Drop for FakeService {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl FakeBluetooth {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn starter(self: &Arc<Self>) -> BluetoothStarter {
+        let fake = Arc::clone(self);
+        Arc::new(move |router, _runtime, name: &str, on_status| {
+            let mut state = lock(&fake.state);
+            state.starts += 1;
+            if let Some(error) = state.failure.clone() {
+                return Err(error);
+            }
+            state.router = Some(router);
+            state.name = Some(name.to_owned());
+            state.on_status = Some(on_status);
+            fake.running.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeService(Arc::clone(&fake.running))) as Box<dyn Send>)
+        })
+    }
+
+    /// Makes the next starts fail (or succeed again with `None`).
+    pub(crate) fn fail_with(&self, error: Option<AgentError>) {
+        lock(&self.state).failure = error;
+    }
+
+    pub(crate) fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn starts(&self) -> usize {
+        lock(&self.state).starts
+    }
+
+    pub(crate) fn name(&self) -> Option<String> {
+        lock(&self.state).name.clone()
+    }
+
+    /// The router the latest service dispatches requests to.
+    pub(crate) fn router(&self) -> Option<axum::Router> {
+        lock(&self.state).router.clone()
+    }
+
+    /// Reports a status as the latest service would.
+    pub(crate) fn report(&self, status: BluetoothStatus) {
+        let sink = lock(&self.state).on_status.clone();
+        if let Some(sink) = sink {
+            sink(status);
+        }
     }
 }
 
@@ -302,6 +533,8 @@ impl StaticAssets for FakeAssets {
 pub(crate) struct TestAgent {
     pub agent: Agent,
     pub fake: Arc<FakeSystem>,
+    pub ipp: Arc<FakeIpp>,
+    pub bluetooth: Arc<FakeBluetooth>,
     pub dir: tempfile::TempDir,
     /// Keeps routers built by [`TestAgent::router`] from shutting down.
     shutdown: watch::Sender<bool>,
@@ -330,7 +563,9 @@ impl TestAgent {
         dir: tempfile::TempDir,
         html: Option<Arc<dyn HtmlRenderer>>,
     ) -> Self {
-        let agent = Agent::start_on(
+        let ipp = FakeIpp::new();
+        let bluetooth = FakeBluetooth::new();
+        let agent = Agent::start_with(
             AgentOptions {
                 data_dir: dir.path().to_path_buf(),
                 system: Box::new(Arc::clone(&fake)),
@@ -338,12 +573,18 @@ impl TestAgent {
                 html,
             },
             vec![0],
+            Backends {
+                ipp: Arc::clone(&ipp) as Arc<dyn IppClient>,
+                bluetooth: bluetooth.starter(),
+            },
         )
         .await
         .unwrap();
         Self {
             agent,
             fake,
+            ipp,
+            bluetooth,
             dir,
             shutdown: watch::channel(false).0,
         }

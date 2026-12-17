@@ -4,6 +4,7 @@
 // navigation, Esc or an outside click.
 
 import {
+  CircleHelp,
   LayoutDashboard,
   ListOrdered,
   PanelLeftClose,
@@ -14,7 +15,7 @@ import {
   ShieldCheck,
   type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import logoUrl from "../assets/logo.svg";
 import { t, type DesktopMessageKey } from "../i18n/desktop";
@@ -30,6 +31,7 @@ const NAV: readonly { page: Page; label: DesktopMessageKey; icon: LucideIcon }[]
   { page: "jobs", label: "navJobs", icon: ListOrdered },
   { page: "access", label: "navAccess", icon: ShieldCheck },
   { page: "logs", label: "navLogs", icon: ScrollText },
+  { page: "help", label: "navHelp", icon: CircleHelp },
   { page: "settings", label: "navSettings", icon: SettingsIcon },
 ];
 
@@ -72,12 +74,36 @@ function Fade({ shown, className = "", children }: { shown: boolean; className?:
   );
 }
 
-/** Label beside a rail item, on hover or keyboard focus of the enclosing `group/tip`. */
+/**
+ * Label beside a rail item, on hover or keyboard focus of the enclosing
+ * `group/tip` (its parent). Fixed-positioned next to the parent, so the
+ * scrolling menu (overflow clips both axes) cannot cut it off.
+ */
 function RailTooltip({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    const tip = ref.current;
+    const anchor = tip?.parentElement;
+    if (!tip || !anchor) return;
+    const place = () => {
+      const rect = anchor.getBoundingClientRect();
+      tip.style.top = `${String(rect.top + rect.height / 2)}px`;
+      tip.style.left = `${String(rect.right + 12)}px`;
+    };
+    anchor.addEventListener("pointerenter", place);
+    anchor.addEventListener("focus", place);
+    return () => {
+      anchor.removeEventListener("pointerenter", place);
+      anchor.removeEventListener("focus", place);
+    };
+  }, []);
+
   return (
     <span
+      ref={ref}
       aria-hidden
-      className="pointer-events-none absolute top-1/2 left-full z-50 ml-3 flex -translate-y-1/2 items-center gap-2 rounded-md bg-fg px-2 py-1 text-xs font-medium whitespace-nowrap text-canvas opacity-0 elevation-pop transition-opacity duration-150 group-hover/tip:opacity-100 group-focus-visible/tip:opacity-100"
+      className="pointer-events-none fixed z-50 flex -translate-y-1/2 items-center gap-2 rounded-md bg-fg px-2 py-1 text-xs font-medium whitespace-nowrap text-canvas opacity-0 elevation-pop transition-opacity duration-150 group-hover/tip:opacity-100 group-focus-visible/tip:opacity-100"
     >
       {children}
     </span>

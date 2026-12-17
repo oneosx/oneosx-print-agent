@@ -1,8 +1,10 @@
 //! Printer registry: system printers reported by the OS plus user-configured
-//! RAW TCP network printers, profiles, the default printer and status.
+//! network printers (RAW TCP and IPP), profiles, capabilities, the default
+//! printer and status.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -12,18 +14,60 @@ use crate::config::Config;
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
 use crate::ids;
-use crate::model::{Capabilities, PrinterProfile, PrinterState, PrinterStatus};
+use crate::ipp::{self, IppPrinterInfo, IppTarget};
+use crate::model::{
+    Capabilities, CommandLanguage, Media, Paper, PrinterProfile, PrinterState, PrinterStatus,
+    StatusDetail,
+};
 use crate::net;
-use crate::system::SystemPrinter;
+use crate::system::{Document, DocumentSettings, SpoolerJob, SystemPrinter};
 
 pub(crate) const DEFAULT_RAW_PORT: u16 = 9100;
-const MAX_NAME_CHARS: usize = 64;
+pub(crate) const DEFAULT_IPP_PORT: u16 = 631;
+pub(crate) const DEFAULT_IPP_PATH: &str = "/ipp/print";
+/// Id of the single paper RAW printers report: the media in their profile.
+pub(crate) const MEDIA_PAPER_ID: &str = "media";
+/// Resolution assumed for IPP printers that do not report one.
+const DEFAULT_IPP_DPI: u16 = 300;
+pub(crate) const MAX_NAME_CHARS: usize = 64;
+const MAX_PATH_CHARS: usize = 255;
+const MEDIA_WIDTH_MM: RangeInclusive<f32> = 10.0..=300.0;
+const MEDIA_HEIGHT_MM: RangeInclusive<f32> = 10.0..=2000.0;
+const MEDIA_GAP_MM: RangeInclusive<f32> = 0.0..=20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrinterKind {
     System,
     Network,
+}
+
+/// How the agent talks to a network printer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkProtocol {
+    /// RAW TCP (JetDirect, usually port 9100): bytes in the printer's
+    /// command language. Documents are rasterized by the agent.
+    #[default]
+    Raw,
+    /// IPP over HTTP (driverless printing, port 631).
+    Ipp,
+    /// IPP over HTTPS. The certificate seen when the printer was added is
+    /// pinned; a different certificate fails with `tls_pin_mismatch`.
+    Ipps,
+}
+
+impl NetworkProtocol {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Raw => DEFAULT_RAW_PORT,
+            Self::Ipp | Self::Ipps => DEFAULT_IPP_PORT,
+        }
+    }
+
+    pub(crate) fn is_ipp(self) -> bool {
+        matches!(self, Self::Ipp | Self::Ipps)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +79,9 @@ pub struct Printer {
     pub is_default: bool,
     pub status: PrinterStatus,
     pub profile: PrinterProfile,
+    /// Network printers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<NetworkProtocol>,
     /// `host:port` of network printers. Only exposed over IPC, never HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
@@ -46,9 +93,17 @@ pub struct NewNetworkPrinter {
     pub name: String,
     /// IP literal or DNS name, without port.
     pub host: String,
-    /// Default 9100.
+    /// Default: 9100 for `raw`, 631 for `ipp` and `ipps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Default `raw`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<NetworkProtocol>,
+    /// IPP resource path, default `/ipp/print`. Refused for `raw`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Default: TSPL, 203 dpi, GBK for `raw`; no command language, UTF-8
+    /// and the printer's resolution for IPP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<PrinterProfile>,
 }
@@ -61,6 +116,24 @@ pub struct PrinterUpdate {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<PrinterProfile>,
+    /// Connection fields, network printers only. Giving any of them
+    /// re-checks the printer: an IPP printer must answer, and an `ipps`
+    /// printer's current certificate becomes the trusted one. A changed
+    /// protocol without a port uses the protocol's default port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<NetworkProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl PrinterUpdate {
+    fn changes_connection(&self) -> bool {
+        self.host.is_some() || self.port.is_some() || self.protocol.is_some() || self.path.is_some()
+    }
 }
 
 /// A network printer as persisted in the configuration.
@@ -72,6 +145,14 @@ pub(crate) struct NetworkPrinterConfig {
     pub host: String,
     #[serde(default = "default_raw_port")]
     pub port: u16,
+    #[serde(default)]
+    pub protocol: NetworkProtocol,
+    /// IPP resource path; IPP printers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `ipps` only: lowercase hex SHA-256 of the trusted certificate (DER).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_pin: Option<String>,
     #[serde(default)]
     pub profile: PrinterProfile,
 }
@@ -87,6 +168,7 @@ impl NetworkPrinterConfig {
             normalize_name(&self.name)?,
             normalize_host(&self.host)?,
             validate_port(self.port)?,
+            normalize_path(self.protocol, self.path.as_deref())?,
             normalize_profile(self.profile.clone())?,
         );
         if canonical
@@ -94,10 +176,20 @@ impl NetworkPrinterConfig {
                 self.name.clone(),
                 self.host.clone(),
                 self.port,
+                self.path.clone(),
                 self.profile.clone(),
             )
         {
             return Err(invalid_config("network printer entry is not normalized"));
+        }
+        let pin_valid = match self.protocol {
+            NetworkProtocol::Ipps => self.tls_pin.as_deref().is_some_and(is_pin),
+            NetworkProtocol::Raw | NetworkProtocol::Ipp => self.tls_pin.is_none(),
+        };
+        if !pin_valid {
+            return Err(invalid_config(
+                "tlsPin must be a SHA-256 hex digest, for ipps printers only",
+            ));
         }
         Ok(())
     }
@@ -109,6 +201,39 @@ impl NetworkPrinterConfig {
             format!("{}:{}", self.host, self.port)
         }
     }
+
+    /// Same destination and trust: probe results for one apply to the other.
+    fn same_connection(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.protocol == other.protocol
+            && self.path == other.path
+            && self.tls_pin == other.tls_pin
+    }
+
+    fn ipp_target(&self) -> IppTarget {
+        IppTarget {
+            host: self.host.clone(),
+            port: self.port,
+            path: self
+                .path
+                .clone()
+                .unwrap_or_else(|| DEFAULT_IPP_PATH.to_owned()),
+            tls: self.protocol == NetworkProtocol::Ipps,
+            pin: self.tls_pin.clone(),
+        }
+    }
+
+    fn target(&self) -> Target {
+        match self.protocol {
+            NetworkProtocol::Raw => Target::Raw {
+                host: self.host.clone(),
+                port: self.port,
+                profile: self.profile.clone(),
+            },
+            NetworkProtocol::Ipp | NetworkProtocol::Ipps => Target::Ipp(self.ipp_target()),
+        }
+    }
 }
 
 pub(crate) fn is_network_id(id: &str) -> bool {
@@ -118,6 +243,14 @@ pub(crate) fn is_network_id(id: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+/// A lowercase hex SHA-256 digest.
+fn is_pin(pin: &str) -> bool {
+    pin.len() == 64
+        && pin
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn invalid_config(message: impl Into<String>) -> AgentError {
@@ -146,7 +279,7 @@ fn normalize_name(name: &str) -> Result<String, AgentError> {
 }
 
 /// IP literal (IPv6 optionally bracketed) or DNS host name, lowercased.
-fn normalize_host(host: &str) -> Result<String, AgentError> {
+pub(crate) fn normalize_host(host: &str) -> Result<String, AgentError> {
     let host = host.trim();
     let unbracketed = host
         .strip_prefix('[')
@@ -181,24 +314,171 @@ fn validate_port(port: u16) -> Result<u16, AgentError> {
     Ok(port)
 }
 
+/// The IPP resource path for `protocol`: `None` for RAW printers (a
+/// non-empty path is refused), else `path` with a leading `/` or the
+/// default `/ipp/print`.
+pub(crate) fn normalize_path(
+    protocol: NetworkProtocol,
+    path: Option<&str>,
+) -> Result<Option<String>, AgentError> {
+    let path = path.map(str::trim).filter(|path| !path.is_empty());
+    if !protocol.is_ipp() {
+        return match path {
+            Some(_) => Err(invalid_config("path applies to IPP printers only")),
+            None => Ok(None),
+        };
+    }
+    let Some(path) = path else {
+        return Ok(Some(DEFAULT_IPP_PATH.to_owned()));
+    };
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    // Visible ASCII only: the path goes into the request line unchanged.
+    if path.len() > MAX_PATH_CHARS || !path.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
+        return Err(invalid_config(format!(
+            "path must be at most {MAX_PATH_CHARS} visible ASCII characters without '#'"
+        )));
+    }
+    Ok(Some(path))
+}
+
 pub(crate) fn validate_profile(profile: &PrinterProfile) -> Result<(), AgentError> {
     if !(100..=600).contains(&profile.dpi) {
         return Err(invalid_config("profile.dpi must be 100..=600"));
     }
     match encoding_rs::Encoding::for_label(profile.encoding.as_bytes()) {
         // UTF-16 and "replacement" can only decode; text could not be sent.
-        Some(encoding) if encoding.output_encoding() == encoding => Ok(()),
-        _ => Err(invalid_config(format!(
-            "profile.encoding {:?} is not a supported encoding label",
-            profile.encoding
-        ))),
+        Some(encoding) if encoding.output_encoding() == encoding => {}
+        _ => {
+            return Err(invalid_config(format!(
+                "profile.encoding {:?} is not a supported encoding label",
+                profile.encoding
+            )));
+        }
     }
+    match &profile.media {
+        Some(media) => validate_media(media),
+        None => Ok(()),
+    }
+}
+
+fn validate_media(media: &Media) -> Result<(), AgentError> {
+    let within =
+        |value: f32, range: &RangeInclusive<f32>| value.is_finite() && range.contains(&value);
+    if !within(media.width_mm, &MEDIA_WIDTH_MM) {
+        return Err(invalid_config("profile.media.widthMm must be 10..=300"));
+    }
+    if let Some(height) = media.height_mm
+        && !within(height, &MEDIA_HEIGHT_MM)
+    {
+        return Err(invalid_config(
+            "profile.media.heightMm must be 10..=2000 or absent for continuous rolls",
+        ));
+    }
+    if !within(media.gap_mm, &MEDIA_GAP_MM) {
+        return Err(invalid_config("profile.media.gapMm must be 0..=20"));
+    }
+    Ok(())
 }
 
 fn normalize_profile(mut profile: PrinterProfile) -> Result<PrinterProfile, AgentError> {
     profile.encoding = profile.encoding.trim().to_ascii_lowercase();
+    if let Some(media) = &mut profile.media {
+        // Rolls have no gap; adding 0 also turns -0.0 into 0.0.
+        media.gap_mm = if media.height_mm.is_some() {
+            media.gap_mm + 0.0
+        } else {
+            0.0
+        };
+    }
     validate_profile(&profile)?;
     Ok(profile)
+}
+
+/// Profile of an IPP printer added without one: no command language (label
+/// templates are refused), UTF-8 text, the printer's own resolution.
+fn ipp_default_profile(info: &IppPrinterInfo) -> PrinterProfile {
+    PrinterProfile {
+        language: CommandLanguage::None,
+        dpi: info
+            .capabilities
+            .dpi
+            .filter(|dpi| (100..=600).contains(dpi))
+            .unwrap_or(DEFAULT_IPP_DPI),
+        encoding: "utf-8".to_owned(),
+        media: None,
+    }
+}
+
+/// The paper a RAW printer offers: its loaded media. Continuous rolls have
+/// height 0 and match any requested length.
+pub(crate) fn media_paper(media: &Media) -> Paper {
+    match media.height_mm {
+        Some(height_mm) => Paper {
+            id: MEDIA_PAPER_ID.to_owned(),
+            name: format!("{} x {} mm", media.width_mm, height_mm),
+            width_mm: media.width_mm,
+            height_mm,
+        },
+        None => Paper {
+            id: MEDIA_PAPER_ID.to_owned(),
+            name: format!("{} mm roll", media.width_mm),
+            width_mm: media.width_mm,
+            height_mm: 0.0,
+        },
+    }
+}
+
+/// RAW TCP printers accept documents once the profile names a command
+/// language and the loaded media; the agent rasterizes for them.
+pub(crate) fn raw_capabilities(profile: &PrinterProfile) -> Capabilities {
+    let paper = profile.media.as_ref().map(media_paper);
+    Capabilities {
+        documents: profile.language != CommandLanguage::None && paper.is_some(),
+        default_paper: paper.as_ref().map(|paper| paper.id.clone()),
+        papers: paper.into_iter().collect(),
+        custom_paper: false,
+        trays: Vec::new(),
+        duplex: false,
+        color: false,
+        dpi: Some(profile.dpi),
+    }
+}
+
+/// Why a RAW printer cannot take a document job, with the most specific
+/// code: no command language, or no media.
+pub(crate) fn raw_document_error(profile: &PrinterProfile) -> Option<AgentError> {
+    if profile.language == CommandLanguage::None {
+        return Some(AgentError::new(
+            ErrorCode::DocumentsNotSupported,
+            "set the printer's command language to print documents",
+        ));
+    }
+    if profile.media.is_none() {
+        return Some(AgentError::new(
+            ErrorCode::MediaRequired,
+            "set the loaded label or roll size in the printer profile to print documents",
+        ));
+    }
+    None
+}
+
+/// Status shown for an IPP printer whose probe failed.
+fn ipp_failure_status(err: &AgentError) -> PrinterStatus {
+    let (state, details) = match err.code {
+        ErrorCode::ConnectFailed | ErrorCode::ConnectTimeout => {
+            (PrinterState::Offline, vec![StatusDetail::Unreachable])
+        }
+        _ => (PrinterState::Error, Vec::new()),
+    };
+    PrinterStatus {
+        state,
+        details,
+        spooler_jobs: None,
+    }
 }
 
 /// Spooler states that make a system printer refuse jobs before they are
@@ -211,6 +491,61 @@ pub(crate) fn readiness_error(status: &PrinterStatus) -> Option<AgentError> {
         PrinterState::Ready | PrinterState::Busy | PrinterState::Unknown => return None,
     };
     Some(AgentError::new(code, message))
+}
+
+/// IPP operations. Production uses [`crate::ipp`]; tests substitute a fake.
+/// Every method blocks; call from a blocking thread.
+pub(crate) trait IppClient: Send + Sync + 'static {
+    fn probe(&self, target: &IppTarget) -> Result<IppPrinterInfo, AgentError>;
+
+    fn print_document(
+        &self,
+        target: &IppTarget,
+        document_name: &str,
+        document: &Document,
+        settings: &DocumentSettings,
+    ) -> Result<(u32, Option<u32>), AgentError>;
+
+    fn print_raw(
+        &self,
+        target: &IppTarget,
+        document_name: &str,
+        data: &[u8],
+    ) -> Result<u32, AgentError>;
+
+    fn job_state(&self, target: &IppTarget, job_id: u32) -> Result<SpoolerJob, AgentError>;
+}
+
+/// The IPP client of [`crate::ipp`].
+pub(crate) struct Ipp;
+
+impl IppClient for Ipp {
+    fn probe(&self, target: &IppTarget) -> Result<IppPrinterInfo, AgentError> {
+        ipp::probe(target)
+    }
+
+    fn print_document(
+        &self,
+        target: &IppTarget,
+        document_name: &str,
+        document: &Document,
+        settings: &DocumentSettings,
+    ) -> Result<(u32, Option<u32>), AgentError> {
+        ipp::print_document(target, document_name, document, settings)
+    }
+
+    fn print_raw(
+        &self,
+        target: &IppTarget,
+        document_name: &str,
+        data: &[u8],
+    ) -> Result<u32, AgentError> {
+        ipp::print_raw(target, document_name, data)
+    }
+
+    fn job_state(&self, target: &IppTarget, job_id: u32) -> Result<SpoolerJob, AgentError> {
+        ipp::job_state(target, job_id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -229,29 +564,32 @@ pub(crate) struct PrinterCache {
     /// Capabilities per system printer id, refreshed with the printer list.
     capabilities: HashMap<String, Capabilities>,
     network_status: HashMap<String, PrinterStatus>,
+    /// Capabilities of IPP printers from their last successful probe.
+    ipp_capabilities: HashMap<String, Capabilities>,
     published: Option<Vec<Printer>>,
     listing_failed: bool,
 }
 
-/// RAW TCP printers do not accept document jobs until M3.
-fn network_capabilities(profile: &PrinterProfile) -> Capabilities {
-    Capabilities {
-        documents: false,
-        papers: Vec::new(),
-        default_paper: None,
-        custom_paper: false,
-        trays: Vec::new(),
-        duplex: false,
-        color: false,
-        dpi: Some(profile.dpi),
+impl PrinterCache {
+    fn forget_network(&mut self, id: &str) {
+        self.network_status.remove(id);
+        self.ipp_capabilities.remove(id);
     }
 }
 
 /// Where a job's bytes go.
 #[derive(Debug, Clone)]
 pub(crate) enum Target {
-    System { name: String },
-    Network { host: String, port: u16 },
+    System {
+        name: String,
+    },
+    /// RAW TCP; `profile` drives rasterization of documents.
+    Raw {
+        host: String,
+        port: u16,
+        profile: PrinterProfile,
+    },
+    Ipp(IppTarget),
 }
 
 #[derive(Debug, Clone)]
@@ -259,6 +597,8 @@ pub(crate) struct ResolvedPrinter {
     pub id: String,
     pub name: String,
     pub profile: PrinterProfile,
+    /// Network printers only.
+    pub protocol: Option<NetworkProtocol>,
 }
 
 fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
@@ -284,6 +624,7 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
         is_default: default_id == Some(p.id.as_str()),
         status: p.status.clone(),
         profile: config.profiles.get(&p.id).cloned().unwrap_or_default(),
+        protocol: None,
         address: None,
     });
     let network = config.network_printers.iter().map(|p| Printer {
@@ -297,6 +638,7 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
             .cloned()
             .unwrap_or_else(PrinterStatus::unknown),
         profile: p.profile.clone(),
+        protocol: Some(p.protocol),
         address: Some(p.address()),
     });
     system.chain(network).collect()
@@ -308,6 +650,29 @@ pub(crate) fn without_addresses(mut printers: Vec<Printer>) -> Vec<Printer> {
         printer.address = None;
     }
     printers
+}
+
+/// Checks one network printer: a TCP connect for RAW, `Get-Printer-
+/// Attributes` for IPP (which also yields capabilities). Blocking.
+fn probe_network(
+    ipp: &dyn IppClient,
+    printer: &NetworkPrinterConfig,
+) -> (PrinterStatus, Option<Capabilities>) {
+    if !printer.protocol.is_ipp() {
+        return (net::probe(&printer.host, printer.port), None);
+    }
+    match ipp.probe(&printer.ipp_target()) {
+        Ok(info) => (info.status, Some(info.capabilities)),
+        Err(err) => {
+            tracing::debug!(
+                printer = %printer.id,
+                code = ?err.code,
+                error = %err.message,
+                "IPP printer probe failed"
+            );
+            (ipp_failure_status(&err), None)
+        }
+    }
 }
 
 impl Inner {
@@ -337,11 +702,12 @@ impl Inner {
             id: printer.id,
             name: printer.name,
             profile: printer.profile,
+            protocol: printer.protocol,
         })
     }
 
     /// The current destination of a printer, looked up when a job is sent
-    /// so address changes apply to queued jobs.
+    /// so address and profile changes apply to queued jobs.
     pub(crate) fn printer_target(&self, id: &str) -> Option<Target> {
         if is_network_id(id) {
             let config = lock(&self.config);
@@ -349,10 +715,7 @@ impl Inner {
                 .network_printers
                 .iter()
                 .find(|p| p.id == id)
-                .map(|p| Target::Network {
-                    host: p.host.clone(),
-                    port: p.port,
-                })
+                .map(NetworkPrinterConfig::target)
         } else {
             let cache = lock(&self.printers);
             cache
@@ -436,19 +799,29 @@ impl Inner {
     }
 
     /// Document capabilities of a printer. System printer capabilities come
-    /// from the cache maintained with the printer list; a cache miss asks the
-    /// backend once.
+    /// from the cache maintained with the printer list (a cache miss asks the
+    /// backend once); RAW printers derive them from the profile; IPP printers
+    /// report those of their last successful probe (every 30 s).
     ///
-    /// Errors: `printer_not_found`, or whatever the backend reports.
+    /// Errors: `printer_not_found`, `printer_offline` for an IPP printer not
+    /// reached since the agent started, or whatever the backend reports.
     pub(crate) fn capabilities(&self, id: &str) -> Result<Capabilities, AgentError> {
-        let printer = self
-            .printer_list()
-            .into_iter()
-            .find(|printer| printer.id == id)
-            .ok_or_else(|| not_found(id))?;
-        match printer.kind {
-            PrinterKind::Network => Ok(network_capabilities(&printer.profile)),
-            PrinterKind::System => {
+        let printer = self.find_printer(id)?;
+        match (printer.kind, printer.protocol) {
+            (PrinterKind::Network, Some(NetworkProtocol::Ipp | NetworkProtocol::Ipps)) => {
+                lock(&self.printers)
+                    .ipp_capabilities
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        AgentError::new(
+                            ErrorCode::PrinterOffline,
+                            "the printer has not answered yet; try again in a moment",
+                        )
+                    })
+            }
+            (PrinterKind::Network, _) => Ok(raw_capabilities(&printer.profile)),
+            (PrinterKind::System, _) => {
                 if let Some(capabilities) = lock(&self.printers).capabilities.get(id).cloned() {
                     return Ok(capabilities);
                 }
@@ -467,34 +840,43 @@ impl Inner {
         let probes: Vec<_> = targets
             .into_iter()
             .map(|printer| {
-                let (host, port) = (printer.host.clone(), printer.port);
+                let ipp = Arc::clone(&self.ipp);
+                let probed = printer.clone();
                 (
                     printer,
-                    tokio::task::spawn_blocking(move || net::probe(&host, port)),
+                    tokio::task::spawn_blocking(move || probe_network(&*ipp, &probed)),
                 )
             })
             .collect();
         let mut results = Vec::with_capacity(probes.len());
         for (printer, probe) in probes {
-            let status = probe.await.unwrap_or_else(|_| PrinterStatus::unknown());
-            results.push((printer, status));
+            let (status, capabilities) = probe
+                .await
+                .unwrap_or_else(|_| (PrinterStatus::unknown(), None));
+            results.push((printer, status, capabilities));
         }
         {
             let config = lock(&self.config);
             let mut cache = lock(&self.printers);
-            for (probed, status) in results {
+            for (probed, status, capabilities) in results {
                 // Ignore results for printers removed or re-addressed meanwhile.
                 let current = config
                     .network_printers
                     .iter()
-                    .any(|p| p.id == probed.id && p.host == probed.host && p.port == probed.port);
-                if current {
-                    cache.network_status.insert(probed.id, status);
+                    .any(|p| p.id == probed.id && p.same_connection(&probed));
+                if !current {
+                    continue;
                 }
+                if let Some(capabilities) = capabilities {
+                    cache
+                        .ipp_capabilities
+                        .insert(probed.id.clone(), capabilities);
+                }
+                cache.network_status.insert(probed.id, status);
             }
-            cache
-                .network_status
-                .retain(|id, _| config.network_printers.iter().any(|p| &p.id == id));
+            let known = |id: &String| config.network_printers.iter().any(|p| &p.id == id);
+            cache.network_status.retain(|id, _| known(id));
+            cache.ipp_capabilities.retain(|id, _| known(id));
         }
         self.publish_printers();
     }
@@ -512,36 +894,120 @@ impl Inner {
             .ok_or_else(|| not_found(id))
     }
 
+    /// Contacts an IPP printer at its (new) connection and trusts its
+    /// current certificate (`ipps`). RAW printers are not contacted here.
+    /// Blocking.
+    fn check_connection(
+        &self,
+        printer: &mut NetworkPrinterConfig,
+    ) -> Result<Option<IppPrinterInfo>, AgentError> {
+        printer.tls_pin = None;
+        if !printer.protocol.is_ipp() {
+            return Ok(None);
+        }
+        let info = self.ipp.probe(&printer.ipp_target())?;
+        if printer.protocol == NetworkProtocol::Ipps {
+            let pin = info.pin.clone().filter(|pin| is_pin(pin)).ok_or_else(|| {
+                AgentError::new(
+                    ErrorCode::Internal,
+                    "the printer did not present a usable TLS certificate",
+                )
+            })?;
+            printer.tls_pin = Some(pin);
+        }
+        Ok(Some(info))
+    }
+
+    /// Caches the probe made while adding or re-addressing a printer.
+    fn remember_probe(&self, id: &str, info: &IppPrinterInfo) {
+        let mut cache = lock(&self.printers);
+        cache
+            .network_status
+            .insert(id.to_owned(), info.status.clone());
+        cache
+            .ipp_capabilities
+            .insert(id.to_owned(), info.capabilities.clone());
+    }
+
+    /// Adds a network printer. IPP printers must answer a probe first; for
+    /// `ipps` the certificate seen now is pinned. Blocking (network I/O);
+    /// call from a blocking thread.
     pub(crate) fn add_network_printer(
         self: &Arc<Self>,
         new: NewNetworkPrinter,
     ) -> Result<Printer, AgentError> {
-        let printer = NetworkPrinterConfig {
-            id: ids::network_printer_id()?,
+        let protocol = new.protocol.unwrap_or_default();
+        let mut printer = NetworkPrinterConfig {
+            id: String::new(),
             name: normalize_name(&new.name)?,
             host: normalize_host(&new.host)?,
-            port: validate_port(new.port.unwrap_or(DEFAULT_RAW_PORT))?,
-            profile: normalize_profile(new.profile.unwrap_or_default())?,
+            port: validate_port(new.port.unwrap_or(protocol.default_port()))?,
+            protocol,
+            path: normalize_path(protocol, new.path.as_deref())?,
+            tls_pin: None,
+            profile: PrinterProfile::default(),
         };
+        let profile = new.profile.map(normalize_profile).transpose()?;
+        let probed = self.check_connection(&mut printer)?;
+        printer.profile = match (profile, &probed) {
+            (Some(profile), _) => profile,
+            (None, Some(info)) => ipp_default_profile(info),
+            (None, None) => PrinterProfile::default(),
+        };
+        printer.id = ids::network_printer_id()?;
         let id = printer.id.clone();
         self.update_config(|config| {
             config.network_printers.push(printer);
             Ok(())
         })?;
-        tracing::info!(printer = %id, "network printer added");
+        tracing::info!(printer = %id, ?protocol, "network printer added");
+        match &probed {
+            Some(info) => self.remember_probe(&id, info),
+            None => self.probe_soon(),
+        }
         self.publish_printers();
-        self.probe_soon();
         self.find_printer(&id)
     }
 
+    /// Renames, re-profiles or re-addresses a printer. Changing the
+    /// connection of an IPP printer contacts it first. Blocking (network
+    /// I/O); call from a blocking thread.
     pub(crate) fn update_printer(
         self: &Arc<Self>,
         id: &str,
         update: PrinterUpdate,
     ) -> Result<Printer, AgentError> {
         let name = update.name.as_deref().map(normalize_name).transpose()?;
-        let profile = update.profile.map(normalize_profile).transpose()?;
+        let profile = update.profile.clone().map(normalize_profile).transpose()?;
         if is_network_id(id) {
+            let current = lock(&self.config)
+                .network_printers
+                .iter()
+                .find(|p| p.id == id)
+                .cloned()
+                .ok_or_else(|| not_found(id))?;
+            let connection = if update.changes_connection() {
+                let mut next = current.clone();
+                next.protocol = update.protocol.unwrap_or(current.protocol);
+                if let Some(host) = &update.host {
+                    next.host = normalize_host(host)?;
+                }
+                next.port = validate_port(match update.port {
+                    Some(port) => port,
+                    None if next.protocol != current.protocol => next.protocol.default_port(),
+                    None => current.port,
+                })?;
+                let path = match (&update.path, next.protocol.is_ipp()) {
+                    (Some(path), _) => Some(path.as_str()),
+                    (None, true) => current.path.as_deref(),
+                    (None, false) => None,
+                };
+                next.path = normalize_path(next.protocol, path)?;
+                let probed = self.check_connection(&mut next)?;
+                Some((next, probed))
+            } else {
+                None
+            };
             self.update_config(|config| {
                 let printer = config
                     .network_printers
@@ -554,13 +1020,33 @@ impl Inner {
                 if let Some(profile) = profile {
                     printer.profile = profile;
                 }
+                if let Some((next, _)) = &connection {
+                    printer.host.clone_from(&next.host);
+                    printer.port = next.port;
+                    printer.protocol = next.protocol;
+                    printer.path.clone_from(&next.path);
+                    printer.tls_pin.clone_from(&next.tls_pin);
+                }
                 Ok(())
             })?;
+            if let Some((next, probed)) = &connection {
+                lock(&self.printers).forget_network(id);
+                tracing::info!(printer = %id, protocol = ?next.protocol, "network printer re-addressed");
+                match probed {
+                    Some(info) => self.remember_probe(id, info),
+                    None => self.probe_soon(),
+                }
+            }
         } else {
             self.find_printer(id)?;
             if name.is_some() {
                 return Err(invalid_config(
                     "system printer names come from the operating system",
+                ));
+            }
+            if update.changes_connection() {
+                return Err(invalid_config(
+                    "system printers are reached through the operating system",
                 ));
             }
             if let Some(profile) = profile {
@@ -594,7 +1080,7 @@ impl Inner {
             }
             Ok(cleared)
         })?;
-        lock(&self.printers).network_status.remove(id);
+        lock(&self.printers).forget_network(id);
         tracing::info!(printer = %id, "network printer removed");
         if cleared_default {
             self.emit(Event::Settings {
@@ -623,9 +1109,22 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::CommandLanguage;
-
     use super::*;
+
+    fn tspl(media: Option<Media>) -> PrinterProfile {
+        PrinterProfile {
+            media,
+            ..PrinterProfile::default()
+        }
+    }
+
+    fn label(width_mm: f32, height_mm: Option<f32>, gap_mm: f32) -> Option<Media> {
+        Some(Media {
+            width_mm,
+            height_mm,
+            gap_mm,
+        })
+    }
 
     #[test]
     fn hosts_are_validated_and_normalized() {
@@ -677,18 +1176,201 @@ mod tests {
     }
 
     #[test]
-    fn addresses_bracket_ipv6() {
-        let mut printer = NetworkPrinterConfig {
+    fn media_is_validated_and_normalized() {
+        for media in [
+            label(10.0, Some(10.0), 0.0),
+            label(300.0, Some(2000.0), 20.0),
+            label(80.0, None, 0.0),
+        ] {
+            assert_eq!(normalize_profile(tspl(media)).unwrap().media, media);
+        }
+        for media in [
+            label(9.9, Some(40.0), 2.0),
+            label(300.5, Some(40.0), 2.0),
+            label(f32::NAN, Some(40.0), 2.0),
+            label(60.0, Some(9.0), 2.0),
+            label(60.0, Some(2000.5), 2.0),
+            label(60.0, Some(f32::INFINITY), 2.0),
+            label(60.0, Some(40.0), -1.0),
+            label(60.0, Some(40.0), 20.5),
+            label(60.0, Some(40.0), f32::NAN),
+        ] {
+            assert_eq!(
+                normalize_profile(tspl(media)).unwrap_err().code,
+                ErrorCode::InvalidPrinterConfig,
+                "{media:?}"
+            );
+        }
+        // Rolls have no gap.
+        assert_eq!(
+            normalize_profile(tspl(label(80.0, None, 3.0)))
+                .unwrap()
+                .media,
+            label(80.0, None, 0.0)
+        );
+        let negative_zero = normalize_profile(tspl(label(60.0, Some(40.0), -0.0))).unwrap();
+        assert!(negative_zero.media.unwrap().gap_mm.is_sign_positive());
+    }
+
+    #[test]
+    fn raw_capabilities_follow_the_profile() {
+        let none = raw_capabilities(&tspl(None));
+        assert!(!none.documents);
+        assert!(none.papers.is_empty());
+        assert_eq!(none.default_paper, None);
+        assert_eq!(none.dpi, Some(203));
+
+        let labels = raw_capabilities(&tspl(label(100.0, Some(150.0), 3.0)));
+        assert!(labels.documents);
+        assert_eq!(
+            labels.papers,
+            vec![Paper {
+                id: "media".to_owned(),
+                name: "100 x 150 mm".to_owned(),
+                width_mm: 100.0,
+                height_mm: 150.0,
+            }]
+        );
+        assert_eq!(labels.default_paper.as_deref(), Some("media"));
+        assert!(!labels.custom_paper && !labels.duplex && !labels.color);
+        assert!(labels.trays.is_empty());
+
+        let roll = raw_capabilities(&tspl(label(80.0, None, 0.0)));
+        assert_eq!(roll.papers[0].name, "80 mm roll");
+        assert_eq!(roll.papers[0].height_mm, 0.0);
+
+        let no_language = raw_capabilities(&PrinterProfile {
+            language: CommandLanguage::None,
+            ..tspl(label(100.0, Some(150.0), 3.0))
+        });
+        assert!(!no_language.documents);
+    }
+
+    #[test]
+    fn raw_document_errors_name_the_missing_setting() {
+        assert_eq!(
+            raw_document_error(&tspl(None)).unwrap().code,
+            ErrorCode::MediaRequired
+        );
+        let no_language = PrinterProfile {
+            language: CommandLanguage::None,
+            ..tspl(label(60.0, Some(40.0), 2.0))
+        };
+        assert_eq!(
+            raw_document_error(&no_language).unwrap().code,
+            ErrorCode::DocumentsNotSupported
+        );
+        assert!(raw_document_error(&tspl(label(60.0, Some(40.0), 2.0))).is_none());
+    }
+
+    #[test]
+    fn ipp_paths_are_normalized() {
+        let ipp = NetworkProtocol::Ipp;
+        assert_eq!(
+            normalize_path(ipp, None).unwrap().as_deref(),
+            Some("/ipp/print")
+        );
+        assert_eq!(
+            normalize_path(ipp, Some("  ")).unwrap().as_deref(),
+            Some("/ipp/print")
+        );
+        assert_eq!(
+            normalize_path(ipp, Some("ipp/printer")).unwrap().as_deref(),
+            Some("/ipp/printer")
+        );
+        assert_eq!(
+            normalize_path(NetworkProtocol::Ipps, Some("/printers/Office"))
+                .unwrap()
+                .as_deref(),
+            Some("/printers/Office")
+        );
+        for bad in ["/a b", "/a#b", "/中文", "/a\r\nHost: x"] {
+            assert!(normalize_path(ipp, Some(bad)).is_err(), "{bad:?}");
+        }
+        assert!(normalize_path(ipp, Some(&format!("/{}", "a".repeat(255)))).is_err());
+        assert_eq!(normalize_path(NetworkProtocol::Raw, None).unwrap(), None);
+        assert_eq!(
+            normalize_path(NetworkProtocol::Raw, Some("")).unwrap(),
+            None
+        );
+        assert!(normalize_path(NetworkProtocol::Raw, Some("/ipp/print")).is_err());
+    }
+
+    fn entry(protocol: NetworkProtocol) -> NetworkPrinterConfig {
+        NetworkPrinterConfig {
             id: "net-0123456789ab".to_owned(),
             name: "x".to_owned(),
             host: "fe80::1".to_owned(),
-            port: 9100,
+            port: protocol.default_port(),
+            protocol,
+            path: protocol.is_ipp().then(|| DEFAULT_IPP_PATH.to_owned()),
+            tls_pin: (protocol == NetworkProtocol::Ipps).then(|| "ab".repeat(32)),
             profile: PrinterProfile::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn addresses_bracket_ipv6() {
+        let mut printer = entry(NetworkProtocol::Raw);
         assert_eq!(printer.address(), "[fe80::1]:9100");
         printer.host = "printer.lan".to_owned();
         assert_eq!(printer.address(), "printer.lan:9100");
         assert!(printer.validate().is_ok());
+    }
+
+    #[test]
+    fn stored_entries_must_be_consistent_with_their_protocol() {
+        for protocol in [
+            NetworkProtocol::Raw,
+            NetworkProtocol::Ipp,
+            NetworkProtocol::Ipps,
+        ] {
+            assert!(entry(protocol).validate().is_ok(), "{protocol:?}");
+        }
+        let mut raw_with_path = entry(NetworkProtocol::Raw);
+        raw_with_path.path = Some("/ipp/print".to_owned());
+        let mut ipp_without_path = entry(NetworkProtocol::Ipp);
+        ipp_without_path.path = None;
+        let mut ipp_with_pin = entry(NetworkProtocol::Ipp);
+        ipp_with_pin.tls_pin = Some("ab".repeat(32));
+        let mut ipps_without_pin = entry(NetworkProtocol::Ipps);
+        ipps_without_pin.tls_pin = None;
+        let mut ipps_bad_pin = entry(NetworkProtocol::Ipps);
+        ipps_bad_pin.tls_pin = Some("AB".repeat(32));
+        for bad in [
+            raw_with_path,
+            ipp_without_path,
+            ipp_with_pin,
+            ipps_without_pin,
+            ipps_bad_pin,
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ipp_targets_carry_path_tls_and_pin() {
+        let target = entry(NetworkProtocol::Ipps).ipp_target();
+        assert_eq!(
+            target,
+            IppTarget {
+                host: "fe80::1".to_owned(),
+                port: 631,
+                path: "/ipp/print".to_owned(),
+                tls: true,
+                pin: Some("ab".repeat(32)),
+            }
+        );
+        assert!(!entry(NetworkProtocol::Ipp).ipp_target().tls);
+    }
+
+    #[test]
+    fn failed_ipp_probes_map_to_a_status() {
+        let unreachable = ipp_failure_status(&AgentError::new(ErrorCode::ConnectTimeout, ""));
+        assert_eq!(unreachable.state, PrinterState::Offline);
+        assert_eq!(unreachable.details, vec![StatusDetail::Unreachable]);
+        let pin = ipp_failure_status(&AgentError::new(ErrorCode::TlsPinMismatch, ""));
+        assert_eq!(pin.state, PrinterState::Error);
     }
 
     #[test]

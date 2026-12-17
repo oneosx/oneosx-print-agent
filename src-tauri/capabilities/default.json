@@ -10,6 +10,7 @@
     "allow-list-printers",
     "allow-get-capabilities",
     "allow-add-network-printer",
+    "allow-discover-printers",
     "allow-update-printer",
     "allow-remove-printer",
     "allow-set-default-printer",

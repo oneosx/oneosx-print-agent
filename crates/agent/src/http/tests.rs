@@ -198,6 +198,8 @@ async fn http_printers_never_reveal_addresses() {
             name: "Net".to_owned(),
             host: "192.0.2.10".to_owned(),
             port: None,
+            protocol: None,
+            path: None,
             profile: None,
         })
         .unwrap();
@@ -217,7 +219,9 @@ async fn http_printers_never_reveal_addresses() {
     );
     assert!(!body.to_string().contains("192.0.2.10"));
     assert_eq!(printers[0]["isDefault"], true);
+    assert!(printers[0].get("protocol").is_none());
     assert_eq!(printers[1]["kind"], "network");
+    assert_eq!(printers[1]["protocol"], "raw");
 }
 
 #[tokio::test]
@@ -695,6 +699,7 @@ async fn lan_toggle_rebinds_on_the_same_port() {
         .agent
         .update_settings(crate::SettingsUpdate {
             lan_enabled: Some(true),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -736,6 +741,7 @@ async fn lan_toggle_rebinds_on_the_same_port() {
     t.agent
         .update_settings(crate::SettingsUpdate {
             lan_enabled: Some(false),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -828,6 +834,8 @@ async fn capabilities_endpoint_returns_printer_capabilities() {
             name: "Net".to_owned(),
             host: "192.0.2.10".to_owned(),
             port: None,
+            protocol: None,
+            path: None,
             profile: None,
         })
         .unwrap();
@@ -925,7 +933,7 @@ async fn document_jobs_over_http_resolve_options_and_wait_for_printing() {
     assert_eq!(t.agent.jobs().len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wait_waits_for_the_tracked_spooler_job() {
     let t = agent().await;
     approve(&t, APPROVED);
@@ -979,4 +987,98 @@ async fn jobs_accept_bodies_larger_than_16_mib() {
     let (status, _, error) = send(&t.router(), request).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(error["error"]["code"], "payload_too_large");
+}
+
+/// A request as the Bluetooth service dispatches it: unspecified peer,
+/// `Host: localhost`.
+fn over_bluetooth(method: Method, uri: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .extension(ConnectInfo(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))))
+}
+
+#[tokio::test]
+async fn bluetooth_peers_need_a_token_even_with_an_approved_origin() {
+    let t = agent().await;
+    approve(&t, APPROVED);
+    let router = t.router();
+    let (status, _, body) = send(
+        &router,
+        empty(over_bluetooth(Method::GET, "/api/v1/printers").header(header::ORIGIN, APPROVED)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+
+    let (status, _, body) = send(
+        &router,
+        empty(over_bluetooth(Method::POST, "/api/v1/authorize").header(header::ORIGIN, APPROVED)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "origin_not_authorized");
+
+    let (token, _) = pair(&t, "Phone");
+    let (status, _, body) = send(
+        &router,
+        empty(
+            over_bluetooth(Method::GET, "/api/v1/printers")
+                .header(header::AUTHORIZATION, format!("Bearer {token}")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["printers"][0]["name"], PRINTER);
+}
+
+#[tokio::test]
+async fn phones_pair_and_print_over_bluetooth_without_lan() {
+    let t = agent().await;
+    assert_eq!(
+        t.agent.create_pairing().unwrap_err().code,
+        ErrorCode::LanDisabled
+    );
+    t.agent
+        .update_settings(crate::SettingsUpdate {
+            bluetooth_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let pairing = t.agent.create_pairing().unwrap();
+    assert_eq!(pairing.url, None);
+    let name = t.bluetooth.name().unwrap();
+    assert_eq!(pairing.bluetooth_name.as_deref(), Some(name.as_str()));
+    let json = serde_json::to_value(&pairing).unwrap();
+    assert!(json.get("url").is_none(), "{json}");
+    assert_eq!(json["bluetoothName"], name.as_str());
+
+    // The service dispatches into the same router as HTTP.
+    let router = t.bluetooth.router().unwrap();
+    let (status, _, paired) = send(
+        &router,
+        json_body(
+            over_bluetooth(Method::POST, "/api/v1/pair"),
+            &json!({"code": pairing.code, "deviceName": "Android"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{paired}");
+    let token = paired["token"].as_str().unwrap();
+    let mut body = raw_job(b"over the air");
+    body["wait"] = json!(true);
+    let (status, _, record) = send(
+        &router,
+        json_body(
+            over_bluetooth(Method::POST, "/api/v1/jobs")
+                .header(header::AUTHORIZATION, format!("Bearer {token}")),
+            &body,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(record["source"]["deviceName"], "Android");
+    assert_eq!(t.fake.sent()[0].data, b"over the air");
 }

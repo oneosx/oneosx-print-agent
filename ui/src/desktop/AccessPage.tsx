@@ -1,9 +1,20 @@
-import { CircleCheck, Globe, QrCode, RefreshCw, ShieldOff, Smartphone, Wifi, type LucideIcon } from "lucide-react";
+import {
+  Bluetooth,
+  CircleCheck,
+  Globe,
+  QrCode,
+  RefreshCw,
+  ShieldOff,
+  Smartphone,
+  Wifi,
+  type LucideIcon,
+} from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import type { IpcError, Pairing } from "../api";
 import { toIpcError } from "../api";
 import { t } from "../i18n/desktop";
+import { errorText } from "../i18n/errors";
 import { CopyButton } from "./CopyButton";
 import { formatCountdown, formatDateTime } from "./format";
 import { useAction, useNow } from "./hooks";
@@ -195,13 +206,21 @@ type PairState =
 /** Mounted only while the pairing dialog is open. */
 function PairFlow({ onDone }: { onDone: () => void }) {
   const { state, actions } = useStore();
-  const lanEnabled = state.settings?.lanEnabled;
+  const { settings, bluetooth } = state;
+  const lanEnabled = settings?.lanEnabled === true;
+  const bluetoothReady = bluetooth?.state === "advertising";
+  // Bluetooth was switched on and has not settled yet.
+  const bluetoothPending =
+    settings?.bluetoothEnabled === true && (bluetooth === null || bluetooth.state === "starting");
+  const channelOpen = lanEnabled || bluetoothReady;
   const [generation, setGeneration] = useState(0);
   const [pair, setPair] = useState<PairState>({ status: "creating" });
-  const enableLan = useAction(actions.updateSettings);
+  const enable = useAction(actions.updateSettings);
 
+  // A new code whenever a channel opens or closes, so the QR and link match
+  // the channels the phone can use.
   useEffect(() => {
-    if (lanEnabled !== true) return;
+    if (!channelOpen) return;
     let current = true;
     const requestedAt = Date.now();
     actions.createPairing().then(
@@ -216,33 +235,55 @@ function PairFlow({ onDone }: { onDone: () => void }) {
       current = false;
       setPair({ status: "creating" });
     };
-  }, [actions, lanEnabled, generation]);
+  }, [actions, channelOpen, lanEnabled, bluetoothReady, generation]);
 
   const regenerate = () => {
     setGeneration((g) => g + 1);
   };
 
-  if (lanEnabled === undefined) {
+  if (!settings) {
     return state.settingsLoad.status === "error" ? <LoadError error={state.settingsLoad.error} /> : <PairingSkeleton />;
   }
 
-  if (!lanEnabled) {
+  if (!channelOpen && bluetoothPending) return <PairingSkeleton />;
+
+  if (!channelOpen) {
+    // Bluetooth is on but cannot advertise: offer LAN only, with the reason.
+    const bluetoothError = settings.bluetoothEnabled && bluetooth?.state === "unavailable" ? bluetooth.error : null;
     return (
       <div className="flex flex-col gap-5">
         <div className="flex gap-3 rounded-xl border border-warning-line bg-warning-soft p-4 text-sm leading-5 text-fg">
           <Wifi className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
-          <p>{t("pairLanOff")}</p>
+          <div className="min-w-0">
+            <p>{t("pairChannelsOff")}</p>
+            {bluetoothError && (
+              <p className="mt-1 text-fg-muted">
+                {t("pairBluetoothUnavailable", { reason: errorText(bluetoothError.code, bluetoothError.message) })}
+              </p>
+            )}
+          </div>
         </div>
-        <ErrorMessage error={enableLan.error} detail />
-        <div className="flex justify-end gap-2">
+        <ErrorMessage error={enable.error} detail />
+        <div className="flex flex-wrap justify-end gap-2">
           <Button onClick={onDone}>{t("cancel")}</Button>
+          {!settings.bluetoothEnabled && (
+            <Button
+              icon={Bluetooth}
+              busy={enable.busy}
+              onClick={() => {
+                void enable.run({ bluetoothEnabled: true });
+              }}
+            >
+              {t("enableBluetooth")}
+            </Button>
+          )}
           <Button
             variant="primary"
             icon={Wifi}
-            busy={enableLan.busy}
+            busy={enable.busy}
             data-autofocus
             onClick={() => {
-              void enableLan.run({ lanEnabled: true });
+              void enable.run({ lanEnabled: true });
             }}
           >
             {t("enableLan")}
@@ -305,21 +346,32 @@ function PairingSkeleton() {
   );
 }
 
+/** What the QR code encodes: the LAN URL when present, else the Bluetooth pairing link. */
+function pairingLink(pairing: Pairing): string {
+  if (pairing.url) return pairing.url;
+  const query = new URLSearchParams({ code: pairing.code });
+  if (pairing.bluetoothName) query.set("bt", pairing.bluetoothName);
+  return `oneosx-print://pair?${query.toString()}`;
+}
+
 function PairingCode({ pairing, onRegenerate }: { pairing: Pairing; onRegenerate: () => void }) {
   const now = useNow(1000);
   const remaining = Date.parse(pairing.expiresAt) - now.getTime();
   const expired = !(remaining > 0);
   // The SVG is rendered as an image, never injected as markup.
   const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(pairing.qrSvg)}`;
+  const link = pairingLink(pairing);
 
   return (
-    <div className="flex flex-col items-center gap-4">
-      <p className="text-center text-sm leading-5 text-fg-muted">{t("pairDescription")}</p>
+    <div className="flex flex-col items-center gap-4 [@media(max-height:560px)]:gap-3">
+      <p className="text-center text-sm leading-5 text-fg-muted">
+        {pairing.url ? t("pairDescription") : t("pairDescriptionBluetooth")}
+      </p>
       {/* QR codes need a light quiet zone in both themes. */}
       <div className="relative rounded-2xl border border-line bg-[#fdfdfe] p-3.5 elevation-card">
         <img
           src={src}
-          alt={t("pairQrAlt", { url: pairing.url })}
+          alt={t("pairQrAlt", { url: link })}
           width={204}
           height={204}
           className={`size-[204px] transition-opacity duration-200 [@media(max-height:560px)]:size-40 ${expired ? "opacity-10" : ""}`}
@@ -338,11 +390,22 @@ function PairingCode({ pairing, onRegenerate }: { pairing: Pairing; onRegenerate
       <p className={`h-5 text-sm tabular-nums ${expired ? "text-fg-subtle" : "text-fg-muted"}`}>
         {expired ? t("pairExpiredShort") : t("pairExpiresIn", { time: formatCountdown(remaining) })}
       </p>
-      <div className={`flex w-full items-center gap-2 rounded-lg border border-line bg-well py-1.5 pr-1.5 pl-3 ${expired ? "opacity-50" : ""}`}>
-        <p className="min-w-0 flex-1 truncate font-mono text-xs text-fg select-all" title={pairing.url}>
-          {pairing.url}
-        </p>
-        {!expired && <CopyButton text={pairing.url} />}
+      <div className="flex w-full flex-col gap-1.5">
+        <div
+          className={`flex w-full items-center gap-2 rounded-lg border border-line bg-well py-1.5 pr-1.5 pl-3 ${expired ? "opacity-50" : ""}`}
+        >
+          <p className="min-w-0 flex-1 truncate font-mono text-xs text-fg select-all" title={link}>
+            {link}
+          </p>
+          {!expired && <CopyButton text={link} />}
+        </div>
+        {pairing.bluetoothName && (
+          <p className="flex items-center gap-1.5 px-1 text-xs text-fg-muted">
+            <Bluetooth className="size-3.5 shrink-0 text-fg-subtle" aria-hidden />
+            {t("pairBluetoothName")}
+            <span className="font-mono text-fg select-all">{pairing.bluetoothName}</span>
+          </p>
+        )}
       </div>
     </div>
   );

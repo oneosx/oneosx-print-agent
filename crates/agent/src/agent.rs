@@ -10,15 +10,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::access::{AccessState, ApprovedOrigin, Device, OriginRequest, Pairing};
+use crate::bluetooth::BluetoothStatus;
 use crate::config::{Config, ConfigStore};
+use crate::discovery::{self, DiscoveredPrinter};
 use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
+use crate::ids;
 use crate::job::{JobContent, JobRecord, JobRequest, Source};
 use crate::model::Capabilities;
-use crate::printers::{NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate};
+use crate::printers::{Ipp, IppClient, NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate};
 use crate::queue::JobStore;
 use crate::render::HtmlRenderer;
 use crate::server::{self, DEFAULT_PORTS, ServerHandle};
@@ -67,6 +70,8 @@ pub enum ServiceStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub lan_enabled: bool,
+    /// Bluetooth access: the agent advertises its service while on.
+    pub bluetooth_enabled: bool,
     /// User-chosen default printer id; `None` follows the OS default.
     pub default_printer: Option<String>,
 }
@@ -76,6 +81,9 @@ pub struct Settings {
 pub struct SettingsUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_enabled: Option<bool>,
+    /// `Some(true)` also retries a Bluetooth start that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluetooth_enabled: Option<bool>,
 }
 
 /// Where the agent keeps its data: `<exe dir>/data` when that directory
@@ -95,6 +103,53 @@ pub(crate) enum ServiceState {
     Failed(AgentError),
 }
 
+/// Receives Bluetooth status changes, from any thread.
+pub(crate) type StatusSink = Arc<dyn Fn(BluetoothStatus) + Send + Sync>;
+
+/// Starts the Bluetooth service; the returned value keeps it running until
+/// dropped. Blocking.
+pub(crate) type BluetoothStarter = Arc<
+    dyn Fn(axum::Router, Handle, &str, StatusSink) -> Result<Box<dyn Send>, AgentError>
+        + Send
+        + Sync,
+>;
+
+/// Transports that tests replace with fakes.
+pub(crate) struct Backends {
+    pub ipp: Arc<dyn IppClient>,
+    pub bluetooth: BluetoothStarter,
+}
+
+impl Default for Backends {
+    fn default() -> Self {
+        Self {
+            ipp: Arc::new(Ipp),
+            bluetooth: Arc::new(start_bluetooth_service),
+        }
+    }
+}
+
+fn start_bluetooth_service(
+    router: axum::Router,
+    runtime: Handle,
+    name: &str,
+    on_status: StatusSink,
+) -> Result<Box<dyn Send>, AgentError> {
+    crate::bluetooth::start(router, runtime, name, on_status)
+        .map(|service| Box::new(service) as Box<dyn Send>)
+}
+
+/// Bluetooth access: its status and, while it runs, the service.
+pub(crate) struct BluetoothState {
+    pub(crate) status: BluetoothStatus,
+    service: Option<Box<dyn Send>>,
+    /// Ends event streams of the router handed to the service.
+    shutdown: Option<watch::Sender<bool>>,
+    /// Incremented on every start and stop; status reports of an older
+    /// service are ignored.
+    generation: u64,
+}
+
 /// Locks a mutex, recovering the data if a panicking thread poisoned it:
 /// every critical section leaves the state consistent before it can panic.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -102,12 +157,17 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Shared state. Lock order, when nesting: access → config → printers;
-/// `jobs` is never held together with another lock.
+/// `jobs` and `bluetooth` are never held together with another lock.
 pub(crate) struct Inner {
     pub(crate) data_dir: PathBuf,
     portable: bool,
     pub(crate) runtime: Handle,
     pub(crate) system: Arc<dyn SystemPrinters>,
+    pub(crate) ipp: Arc<dyn IppClient>,
+    bluetooth_starter: BluetoothStarter,
+    pub(crate) bluetooth: Mutex<BluetoothState>,
+    /// Serializes Bluetooth starts and stops.
+    bluetooth_switch: tokio::sync::Mutex<()>,
     pub(crate) assets: Option<Arc<dyn StaticAssets>>,
     pub(crate) html: Option<Arc<dyn HtmlRenderer>>,
     events: broadcast::Sender<Event>,
@@ -153,7 +213,119 @@ impl Inner {
         let config = lock(&self.config);
         Settings {
             lan_enabled: config.lan_enabled,
+            bluetooth_enabled: config.bluetooth_enabled,
             default_printer: config.default_printer.clone(),
+        }
+    }
+
+    /// `oneosx-` + the first 4 hex chars of the install id.
+    pub(crate) fn bluetooth_name(&self) -> String {
+        let config = lock(&self.config);
+        let id = config.install_id.as_deref().unwrap_or_default();
+        format!("oneosx-{}", id.get(..4).unwrap_or(id))
+    }
+
+    pub(crate) fn bluetooth_status(&self) -> BluetoothStatus {
+        lock(&self.bluetooth).status.clone()
+    }
+
+    /// Records a status of the service started as `generation` (`None`:
+    /// whatever runs) and announces it when it changed.
+    fn set_bluetooth_status(&self, generation: Option<u64>, status: BluetoothStatus) {
+        let mut state = lock(&self.bluetooth);
+        if generation.is_some_and(|g| g != state.generation) || state.status == status {
+            return;
+        }
+        state.status = status.clone();
+        // Sent under the lock so concurrent reports cannot reorder.
+        self.emit(Event::Bluetooth { bluetooth: status });
+    }
+
+    /// Brings Bluetooth access in line with the setting: starts it when on
+    /// and not running (or failed), stops it when off.
+    pub(crate) async fn reconcile_bluetooth(self: &Arc<Self>) {
+        let _switch = self.bluetooth_switch.lock().await;
+        let wanted = lock(&self.config).bluetooth_enabled;
+        let (running, failed) = {
+            let state = lock(&self.bluetooth);
+            (
+                state.service.is_some(),
+                matches!(state.status, BluetoothStatus::Unavailable { .. }),
+            )
+        };
+        if wanted {
+            if running && !failed {
+                return;
+            }
+            self.stop_bluetooth().await;
+            self.start_bluetooth().await;
+        } else {
+            self.stop_bluetooth().await;
+            self.set_bluetooth_status(None, BluetoothStatus::Off);
+        }
+    }
+
+    async fn stop_bluetooth(&self) {
+        let (service, shutdown) = {
+            let mut state = lock(&self.bluetooth);
+            state.generation += 1;
+            (state.service.take(), state.shutdown.take())
+        };
+        if let Some(shutdown) = shutdown {
+            shutdown.send_replace(true);
+        }
+        if let Some(service) = service {
+            // Platform teardown may block.
+            if let Err(err) = tokio::task::spawn_blocking(move || drop(service)).await {
+                tracing::error!(error = %err, "stopping Bluetooth access panicked");
+            }
+            tracing::info!("Bluetooth access stopped");
+        }
+    }
+
+    async fn start_bluetooth(self: &Arc<Self>) {
+        let name = self.bluetooth_name();
+        let generation = {
+            let mut state = lock(&self.bluetooth);
+            state.generation += 1;
+            state.generation
+        };
+        self.set_bluetooth_status(Some(generation), BluetoothStatus::Starting);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let router = crate::http::router(Arc::clone(self), shutdown_rx);
+        let weak = Arc::downgrade(self);
+        let on_status: StatusSink = Arc::new(move |status| {
+            if let Some(inner) = weak.upgrade() {
+                inner.set_bluetooth_status(Some(generation), status);
+            }
+        });
+        let starter = Arc::clone(&self.bluetooth_starter);
+        let runtime = self.runtime.clone();
+        let advertised = name.clone();
+        let started =
+            tokio::task::spawn_blocking(move || starter(router, runtime, &advertised, on_status))
+                .await
+                .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))
+                .and_then(|result| result);
+        match started {
+            Ok(service) => {
+                tracing::info!(%name, "Bluetooth access started");
+                let mut state = lock(&self.bluetooth);
+                state.service = Some(service);
+                state.shutdown = Some(shutdown);
+                // Unless the service already reported something newer.
+                if state.status == BluetoothStatus::Starting {
+                    let advertising = BluetoothStatus::Advertising { name, clients: 0 };
+                    state.status = advertising.clone();
+                    self.emit(Event::Bluetooth {
+                        bluetooth: advertising,
+                    });
+                }
+            }
+            Err(error) => {
+                tracing::warn!(code = ?error.code, error = %error.message, "Bluetooth access unavailable");
+                self.set_bluetooth_status(Some(generation), BluetoothStatus::Unavailable { error });
+            }
         }
     }
 
@@ -227,6 +399,14 @@ impl Agent {
     }
 
     pub(crate) async fn start_on(opts: AgentOptions, ports: Vec<u16>) -> Result<Agent, AgentError> {
+        Self::start_with(opts, ports, Backends::default()).await
+    }
+
+    pub(crate) async fn start_with(
+        opts: AgentOptions,
+        ports: Vec<u16>,
+        backends: Backends,
+    ) -> Result<Agent, AgentError> {
         let AgentOptions {
             data_dir,
             system,
@@ -242,19 +422,38 @@ impl Agent {
                         format!("cannot create {}: {err}", data_dir.display()),
                     )
                 })?;
-                let config = ConfigStore::new(&data_dir).load()?;
+                let store = ConfigStore::new(&data_dir);
+                let mut config = store.load()?;
+                if config.install_id.is_none() {
+                    config.install_id = Some(ids::hex(&ids::random_bytes::<16>()?));
+                    store.save(&config)?;
+                }
                 Ok::<_, AgentError>((config, is_portable(&data_dir)))
             })
             .await
             .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))??
         };
         let lan = config.lan_enabled;
+        let bluetooth = config.bluetooth_enabled;
         let inner = Arc::new(Inner {
             store: ConfigStore::new(&data_dir),
             data_dir,
             portable,
             runtime: Handle::current(),
             system: Arc::from(system),
+            ipp: backends.ipp,
+            bluetooth_starter: backends.bluetooth,
+            bluetooth: Mutex::new(BluetoothState {
+                status: if bluetooth {
+                    BluetoothStatus::Starting
+                } else {
+                    BluetoothStatus::Off
+                },
+                service: None,
+                shutdown: None,
+                generation: 0,
+            }),
+            bluetooth_switch: tokio::sync::Mutex::new(()),
             assets,
             html,
             events: broadcast::channel(EVENT_CAPACITY).0,
@@ -277,6 +476,13 @@ impl Agent {
             inner.rebind(&mut slot, lan).await;
         }
         spawn_refresh_loops(&inner);
+        if bluetooth {
+            // Starting may take a while; the agent is usable meanwhile.
+            let starting = Arc::clone(&inner);
+            inner
+                .runtime
+                .spawn(async move { starting.reconcile_bluetooth().await });
+        }
         tracing::info!(data_dir = %inner.data_dir.display(), portable, "agent started");
         Ok(Agent { inner })
     }
@@ -294,12 +500,43 @@ impl Agent {
         self.inner.printer_list()
     }
 
+    /// Adds a network printer. IPP printers must answer first (`ipps`:
+    /// their certificate is trusted from now on). Blocks while the printer
+    /// is contacted; call from a blocking thread.
+    ///
+    /// Errors: `invalid_printer_config`, and for IPP printers
+    /// `connect_failed`, `connect_timeout`, `ipp_rejected`.
     pub fn add_network_printer(&self, p: NewNetworkPrinter) -> Result<Printer, AgentError> {
         self.inner.add_network_printer(p)
     }
 
+    /// Renames, re-profiles or re-addresses a printer; see
+    /// [`PrinterUpdate`]. Blocks while an IPP printer is contacted; call
+    /// from a blocking thread.
     pub fn update_printer(&self, id: &str, u: PrinterUpdate) -> Result<Printer, AgentError> {
         self.inner.update_printer(id, u)
+    }
+
+    /// Browses the LAN (mDNS) for IPP, IPPS and RAW printers for
+    /// `duration` (1..=15 s). Nothing is added.
+    ///
+    /// Errors: `bad_request` for a duration out of range, `internal` when
+    /// multicast DNS cannot be used.
+    pub async fn discover_printers(
+        &self,
+        duration: Duration,
+    ) -> Result<Vec<DiscoveredPrinter>, AgentError> {
+        if !discovery::DURATION.contains(&duration) {
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "discovery takes 1 to 15 seconds",
+            ));
+        }
+        let found = tokio::task::spawn_blocking(move || discovery::browse(duration))
+            .await
+            .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))??;
+        let config = lock(&self.inner.config);
+        Ok(discovery::merge(found, &config.network_printers))
     }
 
     /// Errors: `system_printer_read_only` for system printers,
@@ -308,14 +545,17 @@ impl Agent {
         self.inner.remove_printer(id)
     }
 
-    /// Document capabilities of a printer. Network printers report
-    /// `documents: false` until M3. Errors: `printer_not_found`.
+    /// Document capabilities of a printer. RAW network printers accept
+    /// documents once their profile has a command language and media.
+    /// Errors: `printer_not_found`, `printer_offline` (IPP printer not
+    /// reached yet).
     pub fn capabilities(&self, id: &str) -> Result<Capabilities, AgentError> {
         self.inner.capabilities(id)
     }
 
-    /// Queues a one-page A4 test PDF on a system printer.
-    /// Errors: `printer_not_found`, `documents_not_supported`.
+    /// Queues a one-page A4 test PDF.
+    /// Errors: `printer_not_found`, `documents_not_supported`,
+    /// `media_required`.
     pub fn test_page(&self, id: &str) -> Result<JobRecord, AgentError> {
         let request = JobRequest {
             printer: Some(id.to_owned()),
@@ -384,19 +624,29 @@ impl Agent {
         self.inner.settings()
     }
 
+    /// State of Bluetooth access.
+    pub fn bluetooth(&self) -> BluetoothStatus {
+        self.inner.bluetooth_status()
+    }
+
     /// Applies and persists settings. Changing `lanEnabled` (or any update
     /// while the service is down) rebinds the listener, preferring the
-    /// current port; the outcome is reported by a `service` event.
+    /// current port; the outcome is reported by a `service` event. Giving
+    /// `bluetoothEnabled` starts or stops Bluetooth access before this
+    /// returns; the outcome is reported by `bluetooth` events (a failure to
+    /// start is a status, not an error).
     pub async fn update_settings(&self, u: SettingsUpdate) -> Result<Settings, AgentError> {
         let inner = &self.inner;
         let mut slot = inner.server.lock().await;
         let before = inner.settings();
         let lan = u.lan_enabled.unwrap_or(before.lan_enabled);
-        if lan != before.lan_enabled {
+        let bluetooth = u.bluetooth_enabled.unwrap_or(before.bluetooth_enabled);
+        if lan != before.lan_enabled || bluetooth != before.bluetooth_enabled {
             let worker = Arc::clone(inner);
             tokio::task::spawn_blocking(move || {
                 worker.update_config(|config| {
                     config.lan_enabled = lan;
+                    config.bluetooth_enabled = bluetooth;
                     Ok(())
                 })
             })
@@ -405,17 +655,27 @@ impl Agent {
         }
         let settings = inner.settings();
         if settings != before {
-            tracing::info!(lan_enabled = settings.lan_enabled, "settings changed");
+            tracing::info!(
+                lan_enabled = settings.lan_enabled,
+                bluetooth_enabled = settings.bluetooth_enabled,
+                "settings changed"
+            );
             inner.emit(Event::Settings {
                 settings: settings.clone(),
             });
         }
-        if !lan {
+        // Codes are redeemed over the LAN or Bluetooth; with both off,
+        // outstanding ones must not work later.
+        if !lan && !bluetooth {
             inner.clear_pairings();
         }
         let failed = matches!(*lock(&inner.service), ServiceState::Failed(_));
         if lan != before.lan_enabled || failed {
             inner.rebind(&mut slot, lan).await;
+        }
+        drop(slot);
+        if u.bluetooth_enabled.is_some() {
+            inner.reconcile_bluetooth().await;
         }
         Ok(settings)
     }
@@ -479,6 +739,7 @@ fn spawn_refresh_loops(inner: &Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{FakeSystem, TestAgent, eventually};
 
     #[test]
     fn data_dir_prefers_portable_directory_next_to_exe() {
@@ -500,6 +761,159 @@ mod tests {
         assert_eq!(
             resolve_data_dir(&exe, fallback),
             (root.path().join("data"), true)
+        );
+    }
+
+    fn bluetooth(on: bool) -> SettingsUpdate {
+        SettingsUpdate {
+            bluetooth_enabled: Some(on),
+            ..SettingsUpdate::default()
+        }
+    }
+
+    fn advertising(name: &str, clients: u32) -> BluetoothStatus {
+        BluetoothStatus::Advertising {
+            name: name.to_owned(),
+            clients,
+        }
+    }
+
+    #[tokio::test]
+    async fn bluetooth_follows_the_setting() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        assert_eq!(t.agent.bluetooth(), BluetoothStatus::Off);
+        let mut events = t.agent.subscribe();
+        let settings = t.agent.update_settings(bluetooth(true)).await.unwrap();
+        assert!(settings.bluetooth_enabled);
+        let install_id = lock(&t.agent.inner().config).install_id.clone().unwrap();
+        let name = format!("oneosx-{}", &install_id[..4]);
+        assert_eq!(t.bluetooth.name().as_deref(), Some(name.as_str()));
+        assert_eq!(t.agent.bluetooth(), advertising(&name, 0));
+        assert_eq!(t.bluetooth.running(), 1);
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        assert_eq!(
+            seen,
+            [
+                Event::Settings {
+                    settings: settings.clone()
+                },
+                Event::Bluetooth {
+                    bluetooth: BluetoothStatus::Starting
+                },
+                Event::Bluetooth {
+                    bluetooth: advertising(&name, 0)
+                },
+            ]
+        );
+
+        t.bluetooth.report(advertising(&name, 2));
+        assert_eq!(t.agent.bluetooth(), advertising(&name, 2));
+        // Enabling again keeps the running service.
+        t.agent.update_settings(bluetooth(true)).await.unwrap();
+        assert_eq!(t.bluetooth.starts(), 1);
+
+        let settings = t.agent.update_settings(bluetooth(false)).await.unwrap();
+        assert!(!settings.bluetooth_enabled);
+        assert_eq!(t.agent.bluetooth(), BluetoothStatus::Off);
+        assert_eq!(t.bluetooth.running(), 0);
+        // Late reports of the stopped service change nothing.
+        t.bluetooth.report(advertising(&name, 1));
+        assert_eq!(t.agent.bluetooth(), BluetoothStatus::Off);
+        let saved = std::fs::read_to_string(t.dir.path().join("config.json")).unwrap();
+        assert!(saved.contains("\"bluetoothEnabled\": false"), "{saved}");
+    }
+
+    #[tokio::test]
+    async fn failed_bluetooth_is_a_status_and_can_be_retried() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        t.bluetooth.fail_with(Some(AgentError::new(
+            ErrorCode::BluetoothUnavailable,
+            "Bluetooth is off",
+        )));
+        let settings = t.agent.update_settings(bluetooth(true)).await.unwrap();
+        assert!(settings.bluetooth_enabled);
+        assert!(matches!(
+            t.agent.bluetooth(),
+            BluetoothStatus::Unavailable { error } if error.code == ErrorCode::BluetoothUnavailable
+        ));
+        assert_eq!(t.bluetooth.running(), 0);
+        assert_eq!(
+            t.agent.create_pairing().unwrap_err().code,
+            ErrorCode::LanDisabled
+        );
+
+        t.bluetooth.fail_with(None);
+        t.agent.update_settings(bluetooth(true)).await.unwrap();
+        assert!(matches!(
+            t.agent.bluetooth(),
+            BluetoothStatus::Advertising { .. }
+        ));
+        assert_eq!(t.bluetooth.starts(), 2);
+
+        // A service that failed while running is replaced on the next try.
+        t.bluetooth.report(BluetoothStatus::Unavailable {
+            error: AgentError::new(ErrorCode::BluetoothUnavailable, "adapter removed"),
+        });
+        t.agent.update_settings(bluetooth(true)).await.unwrap();
+        assert_eq!(t.bluetooth.starts(), 3);
+        assert_eq!(t.bluetooth.running(), 1);
+        assert!(matches!(
+            t.agent.bluetooth(),
+            BluetoothStatus::Advertising { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn bluetooth_name_and_setting_survive_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = {
+            let t = TestAgent::start(FakeSystem::new(&[])).await;
+            t.agent.update_settings(bluetooth(true)).await.unwrap();
+            std::fs::copy(
+                t.dir.path().join("config.json"),
+                dir.path().join("config.json"),
+            )
+            .unwrap();
+            t.bluetooth.name().unwrap()
+        };
+        let t = TestAgent::start_in(FakeSystem::new(&[]), dir).await;
+        eventually("Bluetooth to start with the agent", || {
+            t.bluetooth.running() == 1
+        })
+        .await;
+        assert_eq!(t.bluetooth.name(), Some(name.clone()));
+        eventually("advertising", || {
+            t.agent.bluetooth() == advertising(&name, 0)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pairing_codes_end_when_lan_and_bluetooth_are_off() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        t.agent.update_settings(bluetooth(true)).await.unwrap();
+        let kept = t.agent.create_pairing().unwrap();
+        let dropped = t.agent.create_pairing().unwrap();
+        // LAN off alone keeps codes usable over Bluetooth.
+        t.agent
+            .update_settings(SettingsUpdate {
+                lan_enabled: Some(false),
+                ..SettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        t.agent.inner().pair(&kept.code, None).unwrap();
+        t.agent.update_settings(bluetooth(false)).await.unwrap();
+        assert_eq!(
+            t.agent.inner().pair(&dropped.code, None).unwrap_err().code,
+            ErrorCode::PairingCodeInvalid
+        );
+        assert_eq!(
+            t.agent.create_pairing().unwrap_err().code,
+            ErrorCode::LanDisabled
         );
     }
 

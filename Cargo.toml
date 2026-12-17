@@ -19,5 +19,7 @@ expect_used = "warn"
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+# Unwinding lets the agent fail a job when a document parser panics instead of
+# exiting (see `raster::guarded`).
+panic = "unwind"
 strip = true

@@ -5,6 +5,7 @@ import {
   type Capabilities,
   type ColorMode,
   type Duplex,
+  type Halftone,
   type JobRecord,
   type LabelTemplate,
   type Orientation,
@@ -178,6 +179,7 @@ export function PrintForm({ agent, printer, onQueued, onError }: PrintFormProps)
   const [duplex, setDuplex] = useState<Duplex | "">("");
   const [color, setColor] = useState<ColorMode | "">("");
   const [scaleChoice, setScaleChoice] = useState<Scale | "">(readScalePreference);
+  const [halftone, setHalftone] = useState<Halftone>("threshold");
   const [pageRanges, setPageRanges] = useState("");
   const [tray, setTray] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
@@ -238,6 +240,8 @@ export function PrintForm({ agent, printer, onQueued, onError }: PrintFormProps)
   const caps = capabilitiesFor === printerId ? capabilities : null;
   const capsError = capabilitiesFor === printerId ? capabilitiesError : null;
   const documentsSupported = caps?.documents === true;
+  // The agent turns documents into 1-bit bitmaps only for RAW label and receipt printers.
+  const rasterized = printer?.kind === "network" && printer.protocol === "raw";
   const fileUnsupported = caps !== null && !caps.documents;
 
   const replaceDocument = (next: PreparedDocument | null) => {
@@ -380,6 +384,7 @@ export function PrintForm({ agent, printer, onQueued, onError }: PrintFormProps)
     const ranges = picked.document.content.type === "pdf" ? pageRanges.trim() : "";
     if (ranges !== "") options.pages = ranges;
     if (trayValue !== "") options.tray = trayValue;
+    if (rasterized && halftone !== "threshold") options.halftone = halftone;
 
     const built: Built = { content: picked.document.content, documentName: picked.document.name };
     if (Object.keys(options).length > 0) built.options = options;
@@ -883,6 +888,19 @@ export function PrintForm({ agent, printer, onQueued, onError }: PrintFormProps)
                           <option value="">{t("optionDefault")}</option>
                           <option value="color">{t("colorColor")}</option>
                           <option value="monochrome">{t("colorMonochrome")}</option>
+                        </SelectField>
+                      )}
+                      {rasterized && (
+                        <SelectField
+                          id={`${id}-halftone`}
+                          label={t("halftone")}
+                          value={halftone}
+                          onChange={(value) => {
+                            setHalftone(value as Halftone);
+                          }}
+                        >
+                          <option value="threshold">{t("halftoneThreshold")}</option>
+                          <option value="dither">{t("halftoneDither")}</option>
                         </SelectField>
                       )}
                       {caps.trays.length > 0 && (

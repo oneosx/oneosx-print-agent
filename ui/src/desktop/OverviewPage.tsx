@@ -1,14 +1,13 @@
-import { ArrowUpRight, Code, Server } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Server } from "lucide-react";
 import type { ReactNode } from "react";
 
-import type { ServiceStatus } from "../api";
+import type { BluetoothStatus, ServiceStatus } from "../api";
 import { t } from "../i18n/desktop";
 import { errorText } from "../i18n/errors";
 import type { Page } from "./App";
-import { CopyButton } from "./CopyButton";
 import { isToday } from "./format";
 import { useNow } from "./hooks";
-import { serviceLabel, serviceTone } from "./status";
+import { bluetoothText, serviceLabel, serviceTone } from "./status";
 import { useStore, type Load } from "./store";
 import { Badge, Card, LoadError, LoadingRegion, PageHeader, Skeleton } from "./ui";
 
@@ -19,7 +18,6 @@ export function OverviewPage({ onNavigate }: { onNavigate: (page: Page) => void 
   const readyPrinters = state.printers.filter((p) => p.status.state === "ready").length;
   const jobsToday = state.jobs.filter((job) => isToday(job.createdAt, now));
   const failedToday = jobsToday.filter((job) => job.state === "failed").length;
-  const defaultPrinter = state.printers.find((p) => p.isDefault);
 
   return (
     <>
@@ -36,7 +34,7 @@ export function OverviewPage({ onNavigate }: { onNavigate: (page: Page) => void 
           </Badge>
         </div>
         <div className="mt-4">
-          <ServiceDetail service={state.service} load={state.overviewLoad} />
+          <ServiceDetail service={state.service} bluetooth={state.bluetooth} load={state.overviewLoad} />
         </div>
       </Card>
 
@@ -72,12 +70,31 @@ export function OverviewPage({ onNavigate }: { onNavigate: (page: Page) => void 
         </Stat>
       </div>
 
-      <SdkSnippet printerId={defaultPrinter?.id ?? null} />
+      <p className="text-sm text-fg-muted">
+        <button
+          type="button"
+          onClick={() => {
+            onNavigate("help");
+          }}
+          className="focus-ring inline-flex cursor-default items-center gap-1 rounded-md font-medium text-accent-text transition-colors duration-150 hover:text-fg"
+        >
+          {t("overviewHelpLink")}
+          <ArrowRight className="size-3.5" strokeWidth={2} aria-hidden />
+        </button>
+      </p>
     </>
   );
 }
 
-function ServiceDetail({ service, load }: { service: ServiceStatus | null; load: Load }) {
+function ServiceDetail({
+  service,
+  bluetooth,
+  load,
+}: {
+  service: ServiceStatus | null;
+  bluetooth: BluetoothStatus | null;
+  load: Load;
+}) {
   if (!service) {
     if (load.status === "error") return <LoadError error={load.error} />;
     return (
@@ -87,17 +104,42 @@ function ServiceDetail({ service, load }: { service: ServiceStatus | null; load:
           <Skeleton className="h-5 w-44" />
           <Skeleton className="h-5 w-24" />
           <Skeleton className="h-5 w-56" />
+          <Skeleton className="h-5 w-16" />
+          <Skeleton className="h-5 w-40" />
         </div>
       </LoadingRegion>
     );
   }
 
+  // Bluetooth runs independently of the HTTP service.
+  const bluetoothRow = bluetooth && (
+    <>
+      <dt className="text-fg-muted">{t("serviceBluetooth")}</dt>
+      <dd
+        className={
+          bluetooth.state === "unavailable"
+            ? "text-warning"
+            : bluetooth.state === "advertising"
+              ? "text-fg"
+              : "text-fg-subtle"
+        }
+      >
+        {bluetoothText(bluetooth)}
+      </dd>
+    </>
+  );
+
   if (service.state === "failed") {
     return (
-      <div className="flex flex-col gap-1 text-sm">
-        <p className="font-medium text-danger">{errorText(service.error.code, service.error.message)}</p>
-        <p className="text-fg-muted">{t("serviceFailedHint")}</p>
-        <p className="text-xs text-fg-subtle">{t("errorDetail", { message: service.error.message })}</p>
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-1 text-sm">
+          <p className="font-medium text-danger">{errorText(service.error.code, service.error.message)}</p>
+          <p className="text-fg-muted">{t("serviceFailedHint")}</p>
+          <p className="text-xs text-fg-subtle">{t("errorDetail", { message: service.error.message })}</p>
+        </div>
+        {bluetoothRow && (
+          <dl className="grid grid-cols-[7rem_1fr] items-baseline gap-x-6 gap-y-3 text-sm">{bluetoothRow}</dl>
+        )}
       </div>
     );
   }
@@ -120,6 +162,7 @@ function ServiceDetail({ service, load }: { service: ServiceStatus | null; load:
           </ul>
         )}
       </dd>
+      {bluetoothRow}
     </dl>
   );
 }
@@ -156,62 +199,5 @@ function Stat({
         {load.status === "ready" ? children : load.status === "loading" ? <Skeleton className="h-6 w-12" /> : "–"}
       </span>
     </button>
-  );
-}
-
-function SdkSnippet({ printerId }: { printerId: string | null }) {
-  const lines = [
-    `import { connect } from "@oneosx/print-agent";`,
-    ``,
-    `const agent = await connect(); // ${t("sdkCommentConnect")}`,
-    `const job = await agent.print({`,
-    `  printer: ${JSON.stringify(printerId ?? "printer-id")}, // ${t("sdkCommentPrinter")}`,
-    `  content: {`,
-    `    type: "label",`,
-    `    label: {`,
-    `      widthMm: 100,`,
-    `      heightMm: 150,`,
-    `      title: order.carrier,`,
-    `      barcode: { value: order.waybillNo },`,
-    `      lines: [order.receiver, order.address],`,
-    `    },`,
-    `  },`,
-    `  idempotencyKey: order.id, // ${t("sdkCommentIdempotency")}`,
-    `});`,
-    `await job.done(); // ${t("sdkCommentDone")}`,
-  ];
-
-  return (
-    <Card className="overflow-hidden">
-      <div className="flex items-start justify-between gap-4 p-5 pb-4">
-        <div className="min-w-0">
-          <h2 className="flex items-center gap-2 text-[15px] font-semibold text-fg">
-            <Code className="size-4 text-fg-subtle" strokeWidth={1.9} aria-hidden />
-            {t("sdkTitle")}
-          </h2>
-          <p className="mt-1 text-sm text-fg-muted">{t("sdkDescription")}</p>
-        </div>
-        <CopyButton text={lines.join("\n")} />
-      </div>
-      <pre className="overflow-x-auto border-t border-line bg-well px-5 py-4 font-mono text-[12.5px] leading-[1.7] text-fg">
-        <code>
-          {lines.map((line, index) => {
-            const comment = line.indexOf(" // ");
-            return (
-              <span key={index} className="block">
-                {comment < 0 ? (
-                  line || " "
-                ) : (
-                  <>
-                    {line.slice(0, comment)}
-                    <span className="text-fg-subtle">{line.slice(comment)}</span>
-                  </>
-                )}
-              </span>
-            );
-          })}
-        </code>
-      </pre>
-    </Card>
   );
 }

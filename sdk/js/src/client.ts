@@ -38,7 +38,10 @@ export interface PairOptions {
 }
 
 export interface SubscribeHandlers {
-  /** Every state change of this client's own jobs. */
+  /**
+   * Every state change of this client's own jobs. Over Bluetooth, changes seen by polling: jobs
+   * still in progress once, then every change.
+   */
   job?(record: JobRecord): void;
   /** The printer list, once after each (re)connect and whenever it changes. */
   printers?(printers: Printer[]): void;
@@ -57,6 +60,7 @@ export interface DoneOptions {
 }
 
 export interface Agent {
+  /** The agent's HTTP address, or `bluetooth:<device id>` for an agent reached over Bluetooth. */
   readonly baseUrl: string;
   readonly version: string;
   printers(): Promise<Printer[]>;
@@ -67,7 +71,10 @@ export interface Agent {
   /** This client's own jobs, newest first. */
   jobs(): Promise<JobRecord[]>;
   job(id: string): Promise<Job>;
-  /** Live job and printer events over one shared connection. Returns the unsubscribe function. */
+  /**
+   * Live job and printer events over one shared connection. Returns the unsubscribe function.
+   * Bluetooth carries no events, so there it polls every 2 s while anyone subscribes.
+   */
   subscribe(handlers: SubscribeHandlers): () => void;
 }
 
@@ -85,7 +92,8 @@ export interface Job {
    * was already sent cannot be canceled, so it keeps waiting for the real outcome: a job that may
    * still print is never reported as failed. Network hiccups while waiting are retried.
    *
-   * Follows the event stream while `subscribe()` is active, else polls every 500 ms.
+   * Follows the event stream while `subscribe()` is active, else polls every 500 ms (every 2 s
+   * over Bluetooth).
    */
   done(options?: DoneOptions): Promise<JobRecord>;
   /** Cancels a queued job; throws `job_not_cancelable` once it is being sent or finished. */
@@ -93,6 +101,8 @@ export interface Job {
 }
 
 const POLL_INTERVAL_MS = 500;
+/** Bluetooth links are slow and shared; poll them gently. */
+export const BLUETOOTH_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_DONE_TIMEOUT_MS = 60_000;
 const RECONNECT_MIN_MS = 500;
 const RECONNECT_MAX_MS = 30_000;
@@ -135,7 +145,7 @@ export async function connect(options: ConnectOptions = {}): Promise<Agent> {
   if (options.token === undefined && options.authorize !== false) {
     await http.json("POST", "/authorize");
   }
-  return new AgentClient(found.baseUrl, found.version, http);
+  return new AgentClient(found.baseUrl, found.version, http, new EventHub(http));
 }
 
 /**
@@ -189,13 +199,19 @@ async function healthCheck(fetchFn: typeof fetch, baseUrl: string, timeoutMs: nu
   }
 }
 
-interface RequestOptions {
+export interface RequestOptions {
   body?: unknown;
   signal?: AbortSignal | undefined;
   accept?: string;
 }
 
-class Http {
+/** Carries API requests to the agent: HTTP, or Bluetooth (`bluetooth.ts`). */
+export interface Transport {
+  /** Sends a request to `/api/v1<path>`; resolves with the parsed 2xx body, else throws `PrintAgentError`. */
+  json<T>(method: string, path: string, options?: RequestOptions): Promise<T>;
+}
+
+class Http implements Transport {
   readonly #baseUrl: string;
   readonly #token: string | undefined;
   readonly #fetch: typeof fetch;
@@ -249,19 +265,24 @@ class Http {
 }
 
 async function errorFromResponse(response: Response): Promise<PrintAgentError> {
-  let code: string | undefined;
-  let message: string | undefined;
+  let body: unknown;
   try {
-    const body: unknown = await response.json();
-    const error = isObject(body) ? body.error : undefined;
-    if (isObject(error) && typeof error.code === "string") {
-      code = error.code;
-      if (typeof error.message === "string") message = error.message;
-    }
+    body = await response.json();
   } catch {
     // Not an agent error body (e.g. a proxy page); fall back to the status.
   }
-  const status = response.status;
+  return errorFromBody(response.status, body);
+}
+
+/** The error for a non-2xx answer: the agent's `{ error: { code, message } }`, else one derived from `status`. */
+export function errorFromBody(status: number, body: unknown): PrintAgentError {
+  let code: string | undefined;
+  let message: string | undefined;
+  const error = isObject(body) ? body.error : undefined;
+  if (isObject(error) && typeof error.code === "string") {
+    code = error.code;
+    if (typeof error.message === "string") message = error.message;
+  }
   return new PrintAgentError(
     // Passed through even when this SDK version does not know the code yet.
     (code ?? codeForStatus(status)) as ErrorCode,
@@ -285,7 +306,7 @@ function codeForStatus(status: number): ErrorCode {
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
@@ -309,7 +330,7 @@ function safely(callback: () => void): void {
 }
 
 /** Resolves true after `ms`, or false as soon as `signal` aborts. */
-function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
+export function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
     const onAbort = () => {
@@ -351,17 +372,18 @@ async function toWireRequest(request: PrintRequest): Promise<Record<string, unkn
   return body;
 }
 
-class AgentClient implements Agent {
+/** The `Agent` over any transport; `events` decides between a live stream and polling. */
+export class AgentClient implements Agent {
   readonly baseUrl: string;
   readonly version: string;
-  readonly #http: Http;
-  readonly #events: EventHub;
+  readonly #http: Transport;
+  readonly #events: Events;
 
-  constructor(baseUrl: string, version: string, http: Http) {
+  constructor(baseUrl: string, version: string, transport: Transport, events: Events) {
     this.baseUrl = baseUrl;
     this.version = version;
-    this.#http = http;
-    this.#events = new EventHub(http);
+    this.#http = transport;
+    this.#events = events;
   }
 
   async printers(): Promise<Printer[]> {
@@ -404,8 +426,20 @@ interface StreamWatcher {
   connection(): void;
 }
 
+/** Where job and printer updates come from: a live stream, or polling. */
+export interface Events {
+  /** True while a stream is open, so job events arrive without polling. */
+  readonly connected: boolean;
+  /** How often `Job.done()` polls while no stream is open. */
+  readonly pollIntervalMs: number;
+  subscribe(handlers: SubscribeHandlers): () => void;
+  /** Feeds stream events to a waiting `Job.done()`. */
+  watch(watcher: StreamWatcher): () => void;
+}
+
 /** One `GET /events` connection shared by all subscribers, open while anyone subscribes. */
-class EventHub {
+class EventHub implements Events {
+  readonly pollIntervalMs = POLL_INTERVAL_MS;
   readonly #http: Http;
   readonly #subscribers = new Set<{ handlers: SubscribeHandlers }>();
   readonly #watchers = new Set<StreamWatcher>();
@@ -562,6 +596,91 @@ class EventHub {
   }
 }
 
+/**
+ * Polls `GET /printers` and `GET /jobs` while anyone subscribes, for transports without an event
+ * stream (Bluetooth). Never `connected`, so `Job.done()` polls on its own.
+ */
+export class PollingHub implements Events {
+  readonly connected = false;
+  readonly pollIntervalMs: number;
+  readonly #http: Transport;
+  readonly #subscribers = new Set<{ handlers: SubscribeHandlers }>();
+  #controller: AbortController | null = null;
+
+  constructor(transport: Transport, pollIntervalMs: number) {
+    this.#http = transport;
+    this.pollIntervalMs = pollIntervalMs;
+  }
+
+  subscribe(handlers: SubscribeHandlers): () => void {
+    const entry = { handlers };
+    this.#subscribers.add(entry);
+    if (!this.#controller) {
+      const controller = new AbortController();
+      this.#controller = controller;
+      void this.#run(controller.signal).finally(() => {
+        if (this.#controller === controller) this.#controller = null;
+      });
+    }
+    return () => {
+      if (!this.#subscribers.delete(entry) || this.#subscribers.size > 0) return;
+      this.#controller?.abort();
+      this.#controller = null;
+    };
+  }
+
+  watch(): () => void {
+    // Nothing streams; waiting jobs poll by themselves.
+    return () => undefined;
+  }
+
+  async #run(signal: AbortSignal): Promise<void> {
+    /** Printer list last reported; null until reported after (re)connecting. */
+    let printersSeen: string | null = null;
+    /** Serialized record per job id from the previous poll; null before the first poll. */
+    let jobsSeen: Map<string, string> | null = null;
+    while (!signal.aborted) {
+      try {
+        const [{ printers }, { jobs }] = await Promise.all([
+          this.#http.json<{ printers: Printer[] }>("GET", "/printers", { signal }),
+          this.#http.json<{ jobs: JobRecord[] }>("GET", "/jobs", { signal }),
+        ]);
+        if (signal.aborted) return;
+        const printersKey = JSON.stringify(printers);
+        if (printersKey !== printersSeen) {
+          printersSeen = printersKey;
+          this.#emit((handlers) => handlers.printers?.(printers));
+        }
+        const next = new Map<string, string>();
+        // Oldest first, as the changes happened.
+        for (const record of [...jobs].reverse()) {
+          const key = JSON.stringify(record);
+          next.set(record.id, key);
+          const changed = jobsSeen === null ? !isDone(record) : jobsSeen.get(record.id) !== key;
+          if (changed) this.#emit((handlers) => handlers.job?.(record));
+        }
+        jobsSeen = next;
+      } catch (caught) {
+        if (signal.aborted) return;
+        const error =
+          caught instanceof PrintAgentError
+            ? caught
+            : new PrintAgentError("network_error", "The connection to the print agent dropped.", { cause: caught });
+        printersSeen = null;
+        this.#emit((handlers) => handlers.error?.(error));
+        // Client errors (revoked token) do not heal by retrying.
+        const status = error.status;
+        if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) return;
+      }
+      if (!(await sleep(this.pollIntervalMs, signal))) return;
+    }
+  }
+
+  #emit(call: (handlers: SubscribeHandlers) => void): void {
+    for (const { handlers } of [...this.#subscribers]) safely(() => call(handlers));
+  }
+}
+
 const TERMINAL_STATES: Record<JobState, boolean> = {
   queued: false,
   sending: false,
@@ -638,10 +757,10 @@ class Wakeup {
 class JobHandle implements Job {
   readonly id: string;
   #record: JobRecord;
-  readonly #http: Http;
-  readonly #events: EventHub;
+  readonly #http: Transport;
+  readonly #events: Events;
 
-  constructor(record: JobRecord, http: Http, events: EventHub) {
+  constructor(record: JobRecord, http: Transport, events: Events) {
     this.id = record.id;
     this.#record = record;
     this.#http = http;
@@ -746,7 +865,7 @@ class JobHandle implements Job {
           if (isDone(this.#record)) continue;
         }
 
-        await wakeup.wait(retrySoon || !this.#events.connected ? POLL_INTERVAL_MS : undefined);
+        await wakeup.wait(retrySoon || !this.#events.connected ? this.#events.pollIntervalMs : undefined);
       }
     } finally {
       unwatch();

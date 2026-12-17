@@ -5,25 +5,30 @@ import {
   Pencil,
   Plus,
   Printer as PrinterIcon,
+  Radar,
   Star,
   StarOff,
   Trash2,
 } from "lucide-react";
-import { useEffect, useId, useState, type SubmitEvent } from "react";
+import { useEffect, useId, useRef, useState, type SubmitEvent } from "react";
 
 import {
+  discoverPrinters,
   getCapabilities,
   toIpcError,
   type Capabilities,
   type CommandLanguage,
+  type DiscoveredPrinter,
   type IpcError,
+  type Media,
+  type NetworkProtocol,
   type Printer,
   type PrinterProfile,
 } from "../api";
 import { t } from "../i18n/desktop";
 import { errorText } from "../i18n/errors";
 import { useAction } from "./hooks";
-import { PrinterStateBadge, profileSummary } from "./status";
+import { PrinterStateBadge, formatMm, mediaSummary, printerProtocol, profileSummary } from "./status";
 import { useStore } from "./store";
 import { useToast } from "./toast";
 import {
@@ -39,6 +44,7 @@ import {
   LoadError,
   LoadingRegion,
   PageHeader,
+  SegmentedControl,
   Select,
   Skeleton,
 } from "./ui";
@@ -46,7 +52,20 @@ import {
 const LANGUAGES: readonly CommandLanguage[] = ["tspl", "zpl", "escpos", "cpcl", "none"];
 const ENCODINGS: readonly string[] = ["gbk", "gb18030", "utf-8", "big5", "shift_jis", "euc-kr", "windows-1252"];
 const DEFAULT_PROFILE: PrinterProfile = { language: "tspl", dpi: 203, encoding: "gbk" };
-const DEFAULT_PORT = 9100;
+const PROTOCOLS: readonly NetworkProtocol[] = ["raw", "ipp", "ipps"];
+/** Mirrors the agent's defaults for `NewNetworkPrinter.port` and `.path`. */
+const DEFAULT_PORTS: Record<NetworkProtocol, number> = { raw: 9100, ipp: 631, ipps: 631 };
+const DEFAULT_IPP_PATH = "/ipp/print";
+/** Label template gap default (`LabelTemplate.gapMm`). */
+const DEFAULT_GAP_MM = 3;
+
+type MediaKind = "label" | "roll" | "none";
+const MEDIA_KINDS: readonly MediaKind[] = ["label", "roll", "none"];
+
+function mediaKindOf(media: Media | undefined): MediaKind {
+  if (!media) return "none";
+  return media.heightMm === undefined ? "roll" : "label";
+}
 
 type DialogState = { kind: "add" } | { kind: "edit"; printer: Printer } | { kind: "remove"; printer: Printer } | null;
 
@@ -146,14 +165,28 @@ function PrinterCard({
 }) {
   const { actions } = useStore();
   const notify = useToast();
+  // The profile decides what RAW printers support (language, media).
+  const capabilities = useCapabilities(printer.id, JSON.stringify(printer.profile));
   const test = useAction(actions.testPrint);
   const setDefault = useAction(actions.setDefaultPrinter);
   const error = test.error ?? setDefault.error;
-  const tspl = printer.profile.language === "tspl";
+  const { profile } = printer;
+  // Labels in the command language, else the document test page.
+  const testable =
+    profile.language !== "none" || (capabilities.status === "ready" && capabilities.capabilities.documents);
+  const showTestHint = !testable && capabilities.status !== "loading";
   const hintId = useId();
   const details = printer.status.details ?? [];
   const spoolerJobs = printer.status.spoolerJobs ?? 0;
   const Icon = printer.kind === "network" ? Network : PrinterIcon;
+  const protocol = printerProtocol(printer);
+  // IPP printers print documents themselves; their profile only matters once
+  // a command language is set.
+  const showProfile = !(protocol === "ipp" || protocol === "ipps") || profile.language !== "none";
+  const meta = [
+    printer.kind === "network" ? t("kindNetwork") : t("kindSystem"),
+    ...(protocol ? [t(`protocol.${protocol}`)] : []),
+  ];
 
   return (
     <li>
@@ -175,7 +208,7 @@ function PrinterCard({
               )}
             </div>
             <p className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs leading-5 text-fg-muted">
-              <span>{printer.kind === "network" ? t("kindNetwork") : t("kindSystem")}</span>
+              <span>{meta.join(" · ")}</span>
               {printer.address && (
                 <>
                   <span className="text-fg-subtle" aria-hidden>
@@ -184,11 +217,18 @@ function PrinterCard({
                   <span className="font-mono">{printer.address}</span>
                 </>
               )}
-              <span className="text-fg-subtle" aria-hidden>
-                ·
-              </span>
-              <span>{profileSummary(printer.profile)}</span>
+              {showProfile && (
+                <>
+                  <span className="text-fg-subtle" aria-hidden>
+                    ·
+                  </span>
+                  <span>{profileSummary(profile)}</span>
+                </>
+              )}
             </p>
+            {profile.media && (
+              <p className="text-xs leading-5 text-fg-muted tabular-nums">{mediaSummary(profile.media)}</p>
+            )}
             {(details.length > 0 || spoolerJobs > 0) && (
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                 {details.map((detail) => (
@@ -201,7 +241,7 @@ function PrinterCard({
                 )}
               </div>
             )}
-            <PrinterCapabilities printerId={printer.id} />
+            <PrinterCapabilities load={capabilities} />
           </div>
           <PrinterStateBadge state={printer.status.state} />
         </div>
@@ -214,8 +254,8 @@ function PrinterCard({
             variant="ghost"
             icon={FileOutput}
             busy={test.busy}
-            disabled={!tspl}
-            aria-describedby={tspl ? undefined : hintId}
+            disabled={!testable}
+            aria-describedby={showTestHint ? hintId : undefined}
             onClick={() => {
               setDefault.reset();
               void test.run(printer.id).then((ok) => {
@@ -262,7 +302,7 @@ function PrinterCard({
               {t("remove")}
             </Button>
           )}
-          {!tspl && (
+          {showTestHint && (
             <span id={hintId} className="ml-auto pr-1 text-xs text-fg-subtle">
               {t("testPrintUnsupported")}
             </span>
@@ -278,7 +318,8 @@ type CapabilitiesLoad =
   | { status: "ready"; capabilities: Capabilities }
   | { status: "error"; error: IpcError };
 
-function useCapabilities(printerId: string): CapabilitiesLoad {
+/** Reloads when `revision` changes (capabilities follow the printer's profile). */
+function useCapabilities(printerId: string, revision: string): CapabilitiesLoad {
   const [state, setState] = useState<CapabilitiesLoad>({ status: "loading" });
 
   useEffect(() => {
@@ -293,14 +334,14 @@ function useCapabilities(printerId: string): CapabilitiesLoad {
     );
     return () => {
       active = false;
+      setState({ status: "loading" });
     };
-  }, [printerId]);
+  }, [printerId, revision]);
 
   return state;
 }
 
-function PrinterCapabilities({ printerId }: { printerId: string }) {
-  const load = useCapabilities(printerId);
+function PrinterCapabilities({ load }: { load: CapabilitiesLoad }) {
   const [expanded, setExpanded] = useState(false);
 
   if (load.status === "loading") {
@@ -367,9 +408,12 @@ function PrinterCapabilities({ printerId }: { printerId: string }) {
               <span className="truncate text-fg" title={paper.name}>
                 {paper.name}
               </span>
-              <span className="whitespace-nowrap text-fg-subtle tabular-nums">
-                {t("paperSizeValue", { width: paper.widthMm, height: paper.heightMm })}
-              </span>
+              {/* Continuous rolls report height 0; their name already says roll. */}
+              {paper.heightMm > 0 && (
+                <span className="whitespace-nowrap text-fg-subtle tabular-nums">
+                  {t("paperSizeValue", { width: formatMm(paper.widthMm), height: formatMm(paper.heightMm) })}
+                </span>
+              )}
               {paper.id === capabilities.defaultPaper && <Badge tone="accent">{t("defaultPaper")}</Badge>}
             </li>
           ))}
@@ -411,8 +455,12 @@ interface FormErrors {
   name?: string;
   host?: string;
   port?: string;
+  path?: string;
   dpi?: string;
   encoding?: string;
+  mediaWidth?: string;
+  mediaHeight?: string;
+  mediaGap?: string;
 }
 
 function parseInteger(text: string, min: number, max: number): number | null {
@@ -420,6 +468,30 @@ function parseInteger(text: string, min: number, max: number): number | null {
   if (!/^\d+$/.test(trimmed)) return null;
   const value = Number(trimmed);
   return value >= min && value <= max ? value : null;
+}
+
+/** Plain decimal (`80`, `2.5`) within `min..=max`. */
+function parseDecimal(text: string, min: number, max: number): number | null {
+  const trimmed = text.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return value >= min && value <= max ? value : null;
+}
+
+/** Same bounds as the agent's profile validation. */
+const MEDIA_WIDTH_MM = [10, 300] as const;
+const MEDIA_HEIGHT_MM = [10, 2000] as const;
+const MEDIA_GAP_MM = [0, 20] as const;
+
+/** Splits `host:port` / `[v6]:port` as the agent formats `Printer.address`. */
+function splitAddress(address: string): { host: string; port: string } {
+  const colon = address.lastIndexOf(":");
+  if (colon < 0) return { host: address, port: "" };
+  const host = address.slice(0, colon);
+  return {
+    host: host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host,
+    port: address.slice(colon + 1),
+  };
 }
 
 function PrinterForm({
@@ -433,46 +505,128 @@ function PrinterForm({
 }) {
   const { actions } = useStore();
   const profile = printer?.profile ?? DEFAULT_PROFILE;
-  const editsName = printer === null || printer.kind === "network";
+  const adding = printer === null;
+  // Network printers: name and connection are editable.
+  const network = adding || printer.kind === "network";
+  const original = printer?.address ? splitAddress(printer.address) : null;
+  const originalProtocol = printer ? printerProtocol(printer) : null;
 
   const [name, setName] = useState(printer?.name ?? "");
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState(String(DEFAULT_PORT));
+  const [protocol, setProtocol] = useState<NetworkProtocol>(originalProtocol ?? "raw");
+  const [host, setHost] = useState(original?.host ?? "");
+  const [port, setPort] = useState(original?.port ?? String(DEFAULT_PORTS.raw));
+  const [path, setPath] = useState(DEFAULT_IPP_PATH);
   const [language, setLanguage] = useState<CommandLanguage>(profile.language);
+  // Untouched profiles of new printers follow the protocol's defaults.
+  const [profileTouched, setProfileTouched] = useState(!adding);
   const [dpi, setDpi] = useState(String(profile.dpi));
   const [encoding, setEncoding] = useState(profile.encoding);
+  const [mediaKind, setMediaKind] = useState<MediaKind>(mediaKindOf(profile.media));
+  const [mediaWidth, setMediaWidth] = useState(profile.media ? formatMm(profile.media.widthMm) : "");
+  const [mediaHeight, setMediaHeight] = useState(
+    profile.media?.heightMm === undefined ? "" : formatMm(profile.media.heightMm),
+  );
+  const [mediaGap, setMediaGap] = useState(formatMm(profile.media?.gapMm ?? DEFAULT_GAP_MM));
   const [submitted, setSubmitted] = useState(false);
   const encodingListId = useId();
   const profileId = useId();
+  const mediaId = useId();
+  const protocolHintId = useId();
+
+  const ipp = protocol !== "raw";
+  // Only network printers fed raw commands use media; other profiles keep
+  // whatever they had.
+  const editsMedia = network && !ipp;
+  // The agent does not report an existing IPP printer's path; it is kept
+  // unless the printer becomes an IPP printer now.
+  const editsPath = ipp && (adding || originalProtocol === "raw");
+
+  const applyProtocol = (next: NetworkProtocol) => {
+    // Mirror the agent's default profile per protocol (IPP: no command
+    // language, utf-8).
+    if (!profileTouched) {
+      setLanguage(next === "raw" ? DEFAULT_PROFILE.language : "none");
+      setEncoding(next === "raw" ? DEFAULT_PROFILE.encoding : "utf-8");
+    }
+    setProtocol(next);
+  };
+
+  const changeProtocol = (next: NetworkProtocol) => {
+    // Keep a port the user typed; follow the default otherwise.
+    if (port.trim() === "" || port.trim() === String(DEFAULT_PORTS[protocol])) {
+      setPort(String(DEFAULT_PORTS[next]));
+    }
+    applyProtocol(next);
+  };
+
+  const pick = (found: DiscoveredPrinter) => {
+    setName(found.model ?? found.name);
+    setHost(found.host);
+    setPort(String(found.port));
+    setPath(found.path ?? DEFAULT_IPP_PATH);
+    applyProtocol(found.protocol);
+  };
+
+  const media = (): Media | undefined => {
+    if (!editsMedia) return profile.media;
+    const widthMm = parseDecimal(mediaWidth, ...MEDIA_WIDTH_MM);
+    if (mediaKind === "none" || widthMm === null) return undefined;
+    if (mediaKind === "roll") return { widthMm, gapMm: 0 };
+    const heightMm = parseDecimal(mediaHeight, ...MEDIA_HEIGHT_MM) ?? undefined;
+    const gapMm = parseDecimal(mediaGap, ...MEDIA_GAP_MM) ?? DEFAULT_GAP_MM;
+    return heightMm === undefined ? undefined : { widthMm, heightMm, gapMm };
+  };
 
   const save = useAction(async () => {
+    const nextMedia = media();
     const nextProfile: PrinterProfile = {
       language,
       dpi: parseInteger(dpi, 100, 600) ?? profile.dpi,
       encoding: encoding.trim().toLowerCase(),
+      ...(nextMedia ? { media: nextMedia } : {}),
     };
+    const nextPort = parseInteger(port, 1, 65535) ?? DEFAULT_PORTS[protocol];
     if (!printer) {
       await actions.addNetworkPrinter({
         name: name.trim(),
         host: host.trim(),
-        port: parseInteger(port, 1, 65535) ?? DEFAULT_PORT,
-        profile: nextProfile,
+        port: nextPort,
+        protocol,
+        ...(ipp ? { path: path.trim() } : {}),
+        // IPP printers left at the defaults get the agent's IPP profile,
+        // which uses the printer's own resolution.
+        ...(ipp && !profileTouched ? {} : { profile: nextProfile }),
       });
     } else {
-      const renamed = editsName && name.trim() !== printer.name;
+      const changed = network && original !== null;
+      const hostChanged = changed && host.trim() !== original.host;
+      const portChanged = changed && String(nextPort) !== original.port;
+      const protocolChanged = network && protocol !== originalProtocol;
       await actions.updatePrinter(printer.id, {
         profile: nextProfile,
-        ...(renamed ? { name: name.trim() } : {}),
+        ...(network && name.trim() !== printer.name ? { name: name.trim() } : {}),
+        ...(hostChanged ? { host: host.trim() } : {}),
+        ...(portChanged || protocolChanged ? { port: nextPort } : {}),
+        ...(protocolChanged ? { protocol } : {}),
+        ...(protocolChanged && editsPath ? { path: path.trim() } : {}),
       });
     }
   });
 
   const errors: FormErrors = {};
-  if (editsName && !name.trim()) errors.name = t("validationRequired");
-  if (!printer && !host.trim()) errors.host = t("validationRequired");
-  if (!printer && parseInteger(port, 1, 65535) === null) errors.port = t("validationPort");
+  if (network && !name.trim()) errors.name = t("validationRequired");
+  if (network && !host.trim()) errors.host = t("validationRequired");
+  if (network && parseInteger(port, 1, 65535) === null) errors.port = t("validationPort");
+  if (editsPath && !/^\/\S*$/.test(path.trim())) errors.path = t("validationPath");
   if (parseInteger(dpi, 100, 600) === null) errors.dpi = t("validationDpi");
   if (!encoding.trim()) errors.encoding = t("validationRequired");
+  if (editsMedia && mediaKind !== "none") {
+    if (parseDecimal(mediaWidth, ...MEDIA_WIDTH_MM) === null) errors.mediaWidth = t("validationMediaWidth");
+    if (mediaKind === "label") {
+      if (parseDecimal(mediaHeight, ...MEDIA_HEIGHT_MM) === null) errors.mediaHeight = t("validationMediaHeight");
+      if (parseDecimal(mediaGap, ...MEDIA_GAP_MM) === null) errors.mediaGap = t("validationMediaGap");
+    }
+  }
   const valid = Object.keys(errors).length === 0;
   const shown: FormErrors = submitted ? errors : {};
 
@@ -487,7 +641,9 @@ function PrinterForm({
 
   return (
     <form noValidate onSubmit={onSubmit} className="flex flex-col gap-3">
-      {editsName && (
+      {adding && <Discovery onPick={pick} />}
+
+      {network && (
         <Field label={t("printerName")} error={shown.name ?? null}>
           {(control) => (
             <input
@@ -503,37 +659,72 @@ function PrinterForm({
           )}
         </Field>
       )}
-      {!printer && (
-        <div className="grid grid-cols-[1fr_7.5rem] gap-3">
-          <Field label={t("printerHost")} error={shown.host ?? null}>
-            {(control) => (
-              <input
-                {...control}
-                className={`${INPUT_CLASS} font-mono`}
-                value={host}
-                placeholder="192.168.1.50"
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(e) => {
-                  setHost(e.target.value);
-                }}
+      {network && (
+        <>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[13px] font-medium text-fg">
+              {t("printerProtocol")}
+            </span>
+            <div aria-describedby={protocolHintId} className="flex">
+              <SegmentedControl
+                label={t("printerProtocol")}
+                value={protocol}
+                options={PROTOCOLS.map((p) => ({ value: p, label: t(`protocolOption.${p}`) }))}
+                onChange={changeProtocol}
               />
-            )}
-          </Field>
-          <Field label={t("printerPort")} error={shown.port ?? null}>
-            {(control) => (
-              <input
-                {...control}
-                className={`${INPUT_CLASS} font-mono tabular-nums`}
-                value={port}
-                inputMode="numeric"
-                onChange={(e) => {
-                  setPort(e.target.value);
-                }}
-              />
-            )}
-          </Field>
-        </div>
+            </div>
+            <p id={protocolHintId} className="text-xs leading-4 text-fg-subtle">
+              {t(`protocolHint.${protocol}`)}
+            </p>
+          </div>
+          <div className="grid grid-cols-[1fr_7.5rem] gap-3">
+            <Field label={t("printerHost")} error={shown.host ?? null}>
+              {(control) => (
+                <input
+                  {...control}
+                  className={`${INPUT_CLASS} font-mono`}
+                  value={host}
+                  placeholder="192.168.1.50"
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(e) => {
+                    setHost(e.target.value);
+                  }}
+                />
+              )}
+            </Field>
+            <Field label={t("printerPort")} error={shown.port ?? null}>
+              {(control) => (
+                <input
+                  {...control}
+                  className={`${INPUT_CLASS} font-mono tabular-nums`}
+                  value={port}
+                  inputMode="numeric"
+                  onChange={(e) => {
+                    setPort(e.target.value);
+                  }}
+                />
+              )}
+            </Field>
+          </div>
+          {editsPath && (
+            <Field label={t("printerPath")} error={shown.path ?? null}>
+              {(control) => (
+                <input
+                  {...control}
+                  className={`${INPUT_CLASS} font-mono`}
+                  value={path}
+                  placeholder={DEFAULT_IPP_PATH}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(e) => {
+                    setPath(e.target.value);
+                  }}
+                />
+              )}
+            </Field>
+          )}
+        </>
       )}
 
       <fieldset aria-labelledby={profileId} className="flex flex-col gap-3 rounded-xl border border-line bg-well p-4">
@@ -541,7 +732,7 @@ function PrinterForm({
           <h3 id={profileId} className="text-[13px] font-semibold text-fg">
             {t("printerProfile")}
           </h3>
-          <p className="mt-0.5 text-xs text-fg-subtle">{t("profileHint")}</p>
+          <p className="mt-0.5 text-xs text-fg-subtle">{ipp ? t("profileHintIpp") : t("profileHint")}</p>
         </div>
         <Field label={t("profileLanguage")}>
           {(control) => (
@@ -550,7 +741,10 @@ function PrinterForm({
               value={language}
               onChange={(e) => {
                 const next = LANGUAGES.find((l) => l === e.target.value);
-                if (next) setLanguage(next);
+                if (next) {
+                  setLanguage(next);
+                  setProfileTouched(true);
+                }
               }}
             >
               {LANGUAGES.map((l) => (
@@ -571,6 +765,7 @@ function PrinterForm({
                 inputMode="numeric"
                 onChange={(e) => {
                   setDpi(e.target.value);
+                  setProfileTouched(true);
                 }}
               />
             )}
@@ -587,6 +782,7 @@ function PrinterForm({
                   spellCheck={false}
                   onChange={(e) => {
                     setEncoding(e.target.value);
+                    setProfileTouched(true);
                   }}
                 />
                 <datalist id={encodingListId}>
@@ -598,6 +794,74 @@ function PrinterForm({
             )}
           </Field>
         </div>
+
+        {editsMedia && (
+          <div role="group" aria-labelledby={mediaId} className="flex flex-col gap-3 border-t border-line pt-3">
+            <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+              <div className="min-w-0">
+                <h4 id={mediaId} className="text-[13px] font-semibold text-fg">
+                  {t("mediaTitle")}
+                </h4>
+                <p className="mt-0.5 text-xs text-fg-subtle">{t("mediaHint")}</p>
+              </div>
+              <SegmentedControl
+                label={t("mediaKind")}
+                value={mediaKind}
+                options={MEDIA_KINDS.map((kind) => ({ value: kind, label: t(`mediaKind.${kind}`) }))}
+                onChange={setMediaKind}
+              />
+            </div>
+            {mediaKind !== "none" && (
+              <div className="grid grid-cols-3 gap-3">
+                <Field label={t("mediaWidth")} error={shown.mediaWidth ?? null}>
+                  {(control) => (
+                    <input
+                      {...control}
+                      className={`${INPUT_CLASS} font-mono tabular-nums`}
+                      value={mediaWidth}
+                      placeholder={mediaKind === "roll" ? "72" : "100"}
+                      inputMode="decimal"
+                      onChange={(e) => {
+                        setMediaWidth(e.target.value);
+                      }}
+                    />
+                  )}
+                </Field>
+                {mediaKind === "label" && (
+                  <>
+                    <Field label={t("mediaHeight")} error={shown.mediaHeight ?? null}>
+                      {(control) => (
+                        <input
+                          {...control}
+                          className={`${INPUT_CLASS} font-mono tabular-nums`}
+                          value={mediaHeight}
+                          placeholder="150"
+                          inputMode="decimal"
+                          onChange={(e) => {
+                            setMediaHeight(e.target.value);
+                          }}
+                        />
+                      )}
+                    </Field>
+                    <Field label={t("mediaGap")} error={shown.mediaGap ?? null}>
+                      {(control) => (
+                        <input
+                          {...control}
+                          className={`${INPUT_CLASS} font-mono tabular-nums`}
+                          value={mediaGap}
+                          inputMode="decimal"
+                          onChange={(e) => {
+                            setMediaGap(e.target.value);
+                          }}
+                        />
+                      )}
+                    </Field>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </fieldset>
 
       <ErrorMessage error={save.error} detail />
@@ -612,5 +876,103 @@ function PrinterForm({
         </Button>
       </div>
     </form>
+  );
+}
+
+type DiscoveryState =
+  | { status: "idle" }
+  | { status: "searching" }
+  | { status: "done"; printers: DiscoveredPrinter[] }
+  | { status: "error"; error: IpcError };
+
+/** mDNS search on demand (it may raise a firewall prompt); results fill the form. */
+function Discovery({ onPick }: { onPick: (printer: DiscoveredPrinter) => void }) {
+  const [state, setState] = useState<DiscoveryState>({ status: "idle" });
+  const mounted = useRef(true);
+  const titleId = useId();
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const search = () => {
+    setState({ status: "searching" });
+    discoverPrinters().then(
+      (printers) => {
+        if (mounted.current) setState({ status: "done", printers });
+      },
+      (reason: unknown) => {
+        if (mounted.current) setState({ status: "error", error: toIpcError(reason) });
+      },
+    );
+  };
+
+  const searching = state.status === "searching";
+
+  return (
+    <section aria-labelledby={titleId} className="rounded-xl border border-line bg-well">
+      <div className="flex items-center justify-between gap-3 px-4 py-3">
+        <div className="min-w-0">
+          <h3 id={titleId} className="text-[13px] font-semibold text-fg">
+            {t("discoverTitle")}
+          </h3>
+          <p className="mt-0.5 text-xs text-fg-subtle">{t("discoverHint")}</p>
+        </div>
+        <Button size="sm" icon={Radar} busy={searching} onClick={search}>
+          {state.status === "idle" ? t("discover") : t("discoverAgain")}
+        </Button>
+      </div>
+      {searching && (
+        <p role="status" className="border-t border-line px-4 py-3 text-xs text-fg-muted">
+          {t("discoverSearching")}
+        </p>
+      )}
+      {state.status === "error" && (
+        <ErrorMessage error={state.error} detail className="border-t border-line px-4 py-3" />
+      )}
+      {state.status === "done" && state.printers.length === 0 && (
+        <p role="status" className="border-t border-line px-4 py-3 text-xs text-fg-muted">
+          {t("discoverEmpty")}
+        </p>
+      )}
+      {state.status === "done" && state.printers.length > 0 && (
+        <ul className="max-h-44 divide-y divide-line overflow-y-auto border-t border-line">
+          {state.printers.map((found) => {
+            const title = found.model ?? found.name;
+            return (
+              <li key={`${found.protocol}://${found.host}:${String(found.port)}`}>
+                <button
+                  type="button"
+                  disabled={found.added}
+                  aria-label={t("discoverUse", { name: title })}
+                  onClick={() => {
+                    onPick(found);
+                  }}
+                  className="focus-ring flex w-full cursor-default items-center gap-3 px-4 py-2.5 text-left transition-colors duration-150 hover:bg-surface-2 disabled:opacity-60 disabled:hover:bg-transparent"
+                >
+                  <Network className="size-4 shrink-0 text-fg-subtle" strokeWidth={1.8} aria-hidden />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[13px] font-medium text-fg" title={title}>
+                      {title}
+                    </span>
+                    <span className="block truncate font-mono text-xs text-fg-muted">
+                      {`${found.host}:${String(found.port)}${found.protocol === "raw" ? "" : (found.path ?? "")}`}
+                    </span>
+                  </span>
+                  {found.added ? (
+                    <Badge tone="neutral">{t("discoverAdded")}</Badge>
+                  ) : (
+                    <Badge tone="info">{t(`protocol.${found.protocol}`)}</Badge>
+                  )}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
   );
 }

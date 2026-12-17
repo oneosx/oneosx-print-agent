@@ -3,9 +3,21 @@ import { useId, type ReactNode } from "react";
 import type { SettingsUpdate } from "../api";
 import { t } from "../i18n/desktop";
 import { useAction } from "./hooks";
+import { bluetoothText, bluetoothTone } from "./status";
 import { useStore } from "./store";
 import { THEME_OPTIONS, useThemePreference } from "./theme";
-import { Badge, Card, ErrorMessage, LoadError, LoadingRegion, PageHeader, SegmentedControl, Skeleton, Switch } from "./ui";
+import {
+  Badge,
+  Card,
+  ErrorMessage,
+  LoadError,
+  LoadingRegion,
+  PageHeader,
+  SegmentedControl,
+  Skeleton,
+  StatusDot,
+  Switch,
+} from "./ui";
 
 export function SettingsPage() {
   const { state } = useStore();
@@ -59,6 +71,26 @@ export function SettingsPage() {
             </>
           )}
         </Card>
+
+        {state.settings && (
+          <Card>
+            <ToggleRow
+              title={t("bluetoothTitle")}
+              description={t("bluetoothDescription")}
+              checked={state.settings.bluetoothEnabled}
+              update={(bluetoothEnabled) => ({ bluetoothEnabled })}
+            />
+            {state.bluetooth && state.bluetooth.state !== "off" && (
+              <p
+                role="status"
+                className="-mt-1 flex items-center gap-2 px-5 pb-4 text-[13px] leading-5 text-fg-muted"
+              >
+                <StatusDot tone={bluetoothTone(state.bluetooth)} />
+                <span className="min-w-0 break-words">{bluetoothText(state.bluetooth)}</span>
+              </p>
+            )}
+          </Card>
+        )}
 
         <InfoCard />
       </div>

@@ -4,13 +4,13 @@
 
 ## 当前状态
 
-- M1、M2 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、打印机能力查询、系统打印队列跟踪）。剩下在真实 Windows、GP-1134T 和 A4 打印机上验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
-- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`encode`（文本编码、TSPL 标签）、`system`（winspool、Windows.Data.Pdf 渲染、开发用的模拟打印机）、`render`（HTML 转 PDF 的接口）、`http`、`config`、`events`。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
+- M1–M3 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机和蓝牙设备上验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
+- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧、转进 HTTP 路由）、`system`（winspool、Windows.Data.Pdf 渲染、开发用的模拟打印机）、`render`（HTML 转 PDF 的接口）、`http`、`config`、`events`。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
 - 下面的目录结构是目标形态，表里的模块按里程碑逐个建，没建的模块不要先建空壳。代码和本文件有出入时以代码为准，并在同一个 PR 里更新本文件。
 - 技术选型已确定：桌面外壳用 Tauri 2，界面用 React。要换选型，先改 README 和本文件，再动代码。
 - 项目没有历史包袱。不需要兼容雏形的端口、接口路径或任何旧客户端。
-- 当前里程碑是 README 路线图里的 M0。不要顺手实现后面里程碑的内容。
-- 三项技术验证还没做，结论出来前不要把相关实现写死：Windows 下 PDF 引擎的链接方式、各浏览器访问本机服务的行为、Windows 电脑作为蓝牙外设接收任务的可行性。
+- 只做当前里程碑（README 路线图里第一个没勾完的功能里程碑）。不要顺手实现后面里程碑的内容。
+- 两项技术验证还没在真实环境做：各浏览器访问本机服务的行为、电脑作为蓝牙外设在真实手机上的连接和配对。结论出来前不要围绕它们做假设性的兼容代码。
 
 ## 项目是什么
 
@@ -48,11 +48,13 @@ relay/            云端中转的参考实现（M4 才建）
 | `job` | 任务、内容类型、打印参数、状态机、最近记录 |
 | `queue` | 每台打印机一条串行队列，超时、取消、幂等 |
 | `printer` | 打印机注册表（系统打印机加用户配置的网络和蓝牙打印机）、档案（指令集、分辨率、纸张）、能力查询、状态 |
-| `render` | HTML 转 PDF 的接口（实现在 `src-tauri/src/render.rs`，用系统 WebView）；PDF 和图片到设备或位图在 `system` 的后端里 |
+| `render` | HTML 转 PDF 的接口（实现在 `src-tauri/src/render.rs`，用系统 WebView） |
+| `raster` | PDF 和图片到打印机分辨率的位图（`hayro`），给 RAW 和 IPP 打印机用；系统打印机由 `system` 后端渲染 |
 | `encode` | 标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL 字节 |
-| `transport` | 输出通道：系统打印队列、RAW TCP、IPP、`mock`（M1 里是 `system` 和 `net` 两个模块） |
+| `transport` | 输出通道：系统打印队列（`system`）、RAW TCP（`net`）、IPP（`ipp`）、模拟打印机 |
+| `discovery` | 局域网打印机发现（mDNS） |
 | `http` | 网络接入：axum 路由、来源授权、令牌、跨域、事件推送 |
-| `bluetooth` | 蓝牙接入：助手作为外设提供服务，分块接收任务（M3） |
+| `bluetooth` | 蓝牙接入：助手作为外设提供服务，分帧接收请求，转进和 HTTP 相同的路由 |
 | `config` | 配置的读写和默认值 |
 
 任务的处理路径由内容类型和打印机类型决定，只有下面这几种，不要新增旁路：
@@ -201,7 +203,8 @@ pnpm tauri build --no-bundle     # 单文件可执行程序，不生成安装包
 
 提交前跑与改动相关的检查。只改 Rust 就不必跑前端检查，反之亦然。
 
-`cfg(windows)` 的代码在 macOS 和 Linux 上不会被编译。改了这部分代码，用 `cargo clippy -p oneosx-print-agent-desktop --target x86_64-pc-windows-msvc -- -D warnings` 检查。这条命令需要 `rustup target add x86_64-pc-windows-msvc`，以及 PATH 里有 `llvm-rc`（tauri 的构建脚本要用）。没有条件就依赖 CI 的 Windows 任务。
+`cfg(windows)` 的代码在 macOS 和 Linux 上不会被编译。改了这部分代码，在 macOS 或 Linux 上用 `scripts/check-windows.sh`（参数传给 `cargo clippy`，如 `-p oneosx-print-agent`）做 Windows 目标的类型检查。它需要 `rustup target add x86_64-pc-windows-msvc` 和 clang，只检查不链接；以 CI 的 Windows 任务为准。
+发布配置是 `panic = "unwind"`：第三方解析库（如 `hayro`）的 panic 由 `raster` 捕获，变成任务失败，不能让整个助手退出。不要改回 `abort`。
 
 发布：版本号在根 `Cargo.toml` 的 `workspace.package.version`，推送同名的 `v*` 标签触发 `.github/workflows/release.yml`。
 
