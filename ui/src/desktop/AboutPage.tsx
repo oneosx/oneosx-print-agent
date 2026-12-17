@@ -35,7 +35,7 @@ const LINKS: readonly { label: DesktopMessageKey; value: string; href: string; i
   { label: "aboutWebsite", value: "oneosx.com", href: "https://oneosx.com", icon: Globe },
   { label: "aboutSource", value: "GitHub", href: REPOSITORY, icon: CodeXml },
   { label: "aboutIssues", value: "GitHub Issues", href: `${REPOSITORY}/issues`, icon: Bug },
-  { label: "aboutLicense", value: "MIT", href: `${REPOSITORY}/blob/main/LICENSE`, icon: Scale },
+  { label: "aboutLicense", value: "Apache-2.0", href: `${REPOSITORY}/blob/main/LICENSE`, icon: Scale },
 ];
 
 export function AboutPage() {

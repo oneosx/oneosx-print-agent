@@ -311,4 +311,4 @@ pnpm tauri dev                     # 启动界面开发服务器和桌面程序
 
 ## 许可证
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE)，见 [NOTICE](NOTICE)。

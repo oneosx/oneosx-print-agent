@@ -32,7 +32,7 @@
     "targets": ["app", "appimage"],
     "category": "Utility",
     "shortDescription": "Silent printing for browsers, phones and other devices",
-    "license": "MIT",
+    "license": "Apache-2.0",
     "macOS": {
       "bundleName": "oneosx Print Agent",
       "minimumSystemVersion": "11.0",
