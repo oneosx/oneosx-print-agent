@@ -16,6 +16,13 @@ path = "src/main.rs"
 name = "html_render"
 harness = false
 
+# A plain `cargo build`/`cargo run` embeds the built UI (`ui/dist`), like a
+# release. `pnpm tauri dev` builds without default features and loads the
+# Vite dev server (`devUrl`) instead.
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
