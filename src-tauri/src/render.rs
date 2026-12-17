@@ -101,6 +101,9 @@ mod windows {
 
     use super::{render_failed, valid_page};
 
+    /// No navigation id recorded yet.
+    const NO_NAVIGATION: u64 = u64::MAX;
+
     /// WebView2 user data and PDF output of one render live in one temp
     /// directory that is removed when the render finishes.
     struct TempDir(PathBuf);
