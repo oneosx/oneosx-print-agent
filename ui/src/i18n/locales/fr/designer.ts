@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "Glissez pour réordonner (Alt + ↑ / ↓) ; double-clic ou F2 pour renommer",
 
   properties: "Propriétés",
+  collapseLeft: "Réduire le panneau des calques",
+  expandLeft: "Afficher le panneau des calques",
+  collapseRight: "Réduire le panneau des propriétés",
+  expandRight: "Afficher le panneau des propriétés",
   pageSettings: "Page",
   selectedCount: "{count} éléments sélectionnés",
   name: "Nom",

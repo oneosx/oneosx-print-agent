@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "Arraste para reordenar (Alt + ↑ / ↓); clique duplo ou F2 para renomear",
 
   properties: "Propriedades",
+  collapseLeft: "Recolher painel de camadas",
+  expandLeft: "Expandir painel de camadas",
+  collapseRight: "Recolher painel de propriedades",
+  expandRight: "Expandir painel de propriedades",
   pageSettings: "Página",
   selectedCount: "{count} elementos selecionados",
   name: "Nome",

@@ -15,6 +15,7 @@ import {
   CopyPlus,
   ImageUp,
   Italic,
+  PanelRightClose,
   Plus,
   SendToBack,
   Trash2,
@@ -56,21 +57,32 @@ import {
 const MM = "mm";
 const PT = "pt";
 
-export function PropertiesPanel() {
+export function PropertiesPanel({ onCollapse }: { onCollapse?: () => void }) {
   const { state } = useDesigner();
   const selected = selectedElements(state);
   const [first] = selected;
-  if (first === undefined) return <PageProperties />;
+  if (first === undefined) return <PageProperties onCollapse={onCollapse} />;
   // Keyed so local field drafts never leak from one element to the next.
-  if (selected.length === 1) return <ElementProperties key={first.id} element={first} />;
-  return <MultiProperties elements={selected} />;
+  if (selected.length === 1) return <ElementProperties key={first.id} element={first} onCollapse={onCollapse} />;
+  return <MultiProperties elements={selected} onCollapse={onCollapse} />;
 }
 
-function PanelTitle({ title, detail }: { title: string; detail?: string | undefined }) {
+function PanelTitle({
+  title,
+  detail,
+  onCollapse,
+}: {
+  title: string;
+  detail?: string | undefined;
+  onCollapse?: (() => void) | undefined;
+}) {
   return (
-    <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
+    <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line pr-2 pl-4">
       <h2 className="truncate text-[13px] font-semibold text-fg">{title}</h2>
       {detail && <span className="truncate font-mono text-xs text-fg-subtle">{detail}</span>}
+      {onCollapse && (
+        <IconButton icon={PanelRightClose} label={t("collapseRight")} onClick={onCollapse} className="ml-auto" />
+      )}
     </div>
   );
 }
@@ -96,7 +108,7 @@ export function presetLabel(preset: PagePreset): string {
 /** Height used when continuous paper is switched off. */
 const DEFAULT_HEIGHT_MM = 100;
 
-function PageProperties() {
+function PageProperties({ onCollapse }: { onCollapse?: (() => void) | undefined }) {
   const { state, dispatch } = useDesigner();
   const { page, name } = state.template;
   const height = page.heightMm;
@@ -111,7 +123,7 @@ function PageProperties() {
 
   return (
     <>
-      <PanelTitle title={t("pageSettings")} />
+      <PanelTitle title={t("pageSettings")} onCollapse={onCollapse} />
       <PropGroup title={t("name")}>
         <TextInput
           label={t("name")}
@@ -487,11 +499,17 @@ function OutputGroup({ elements, single }: { elements: TemplateElement[]; single
   );
 }
 
-function MultiProperties({ elements }: { elements: TemplateElement[] }) {
+function MultiProperties({
+  elements,
+  onCollapse,
+}: {
+  elements: TemplateElement[];
+  onCollapse?: (() => void) | undefined;
+}) {
   const ids = elements.map((e) => e.id);
   return (
     <>
-      <PanelTitle title={t("selectedCount", { count: elements.length })} />
+      <PanelTitle title={t("selectedCount", { count: elements.length })} onCollapse={onCollapse} />
       <LayoutGroup elements={elements} actions={<SelectionActions ids={ids} />} />
       <OutputGroup elements={elements} single={null} />
     </>
@@ -501,14 +519,20 @@ function MultiProperties({ elements }: { elements: TemplateElement[] }) {
 // ---------------------------------------------------------------------------
 // One element
 
-function ElementProperties({ element }: { element: TemplateElement }) {
+function ElementProperties({
+  element,
+  onCollapse,
+}: {
+  element: TemplateElement;
+  onCollapse?: (() => void) | undefined;
+}) {
   const { dispatch } = useDesigner();
   const set = (patch: ElementPatch) => {
     dispatch({ type: "update", ids: [element.id], patch });
   };
   return (
     <>
-      <PanelTitle title={paletteLabel(paletteItemOf(element))} detail={element.id} />
+      <PanelTitle title={paletteLabel(paletteItemOf(element))} detail={element.id} onCollapse={onCollapse} />
       <PropGroup title={t("name")}>
         <TextInput
           label={t("layerName")}

@@ -2,6 +2,7 @@
 // properties. The draft autosaves locally; design requests from web pages
 // take over the page until they are answered.
 
+import { PanelLeftClose, PanelLeftOpen, PanelRightOpen } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState, type KeyboardEvent } from "react";
 
 import { saveTextFile, toIpcError } from "../api";
@@ -10,7 +11,7 @@ import { Button, ConfirmDialog, Dialog } from "../desktop/ui";
 import { errorText } from "../i18n/errors";
 import { t } from "../i18n/designer";
 import { DesignerCanvas, type CanvasHandle } from "./canvas";
-import { CONTROL_CLASS } from "./controls";
+import { CONTROL_CLASS, IconButton } from "./controls";
 import { DataPanel } from "./DataPanel";
 import { MAX_TEMPLATE_FILE_BYTES, parseTemplate, sdkSnippet, templateFileName, templateJson } from "./io";
 import { LayersPanel } from "./LayersPanel";
@@ -32,6 +33,31 @@ import { Toolbar, type FileActions } from "./Toolbar";
 /** Autosave runs this long after the last change. */
 const AUTOSAVE_MS = 500;
 
+/** Which side panels are open; kept across sessions. */
+const PANELS_KEY = "oneosx.designer.panels";
+
+interface Panels {
+  left: boolean;
+  right: boolean;
+}
+
+function loadPanels(): Panels {
+  try {
+    const stored = JSON.parse(localStorage.getItem(PANELS_KEY) ?? "{}") as Partial<Panels> | null;
+    return { left: stored?.left !== false, right: stored?.right !== false };
+  } catch {
+    return { left: true, right: true };
+  }
+}
+
+function savePanels(panels: Panels): void {
+  try {
+    localStorage.setItem(PANELS_KEY, JSON.stringify(panels));
+  } catch {
+    // Not persisted; applies for this session.
+  }
+}
+
 function restoreDraft(): DesignerState {
   const draft = loadDraft();
   const state = initialState();
@@ -49,6 +75,12 @@ export default function DesignerPage() {
   const canvas = useRef<CanvasHandle>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<Tab>("layers");
+  const [panels, setPanels] = useState<Panels>(loadPanels);
+  const setPanel = (side: keyof Panels, open: boolean) => {
+    const next = { ...panels, [side]: open };
+    setPanels(next);
+    savePanels(next);
+  };
   const [job, setJob] = useState<"preview" | "print" | null>(null);
   /** Waits for "discard changes" before replacing the template. */
   const [discard, setDiscard] = useState<(() => void) | null>(null);
@@ -173,34 +205,68 @@ export default function DesignerPage() {
           }}
         />
         <div className="flex min-h-0 flex-1">
-          <aside className="flex w-60 shrink-0 flex-col border-r border-line bg-surface">
-            <Tabs tab={tab} onChange={setTab} />
-            <div
-              id={`designer-panel-${tab}`}
-              role="tabpanel"
-              aria-labelledby={`designer-tab-${tab}`}
-              className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
-            >
-              {tab === "layers" ? (
-                <LayersPanel
-                  onPointerSelect={() => {
-                    canvas.current?.focus();
-                  }}
-                />
-              ) : (
-                <DataPanel />
-              )}
-            </div>
-          </aside>
+          {panels.left ? (
+            <aside className="flex w-60 shrink-0 flex-col border-r border-line bg-surface">
+              <Tabs
+                tab={tab}
+                onChange={setTab}
+                onCollapse={() => {
+                  setPanel("left", false);
+                }}
+              />
+              <div
+                id={`designer-panel-${tab}`}
+                role="tabpanel"
+                aria-labelledby={`designer-tab-${tab}`}
+                className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+              >
+                {tab === "layers" ? (
+                  <LayersPanel
+                    onPointerSelect={() => {
+                      canvas.current?.focus();
+                    }}
+                  />
+                ) : (
+                  <DataPanel />
+                )}
+              </div>
+            </aside>
+          ) : (
+            <aside className="flex w-9 shrink-0 flex-col items-center border-r border-line bg-surface py-2">
+              <IconButton
+                icon={PanelLeftOpen}
+                label={t("expandLeft")}
+                onClick={() => {
+                  setPanel("left", true);
+                }}
+              />
+            </aside>
+          )}
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <DesignerCanvas ref={canvas} />
           </div>
-          <aside
-            aria-label={t("properties")}
-            className="w-72 shrink-0 overflow-y-auto overscroll-contain border-l border-line bg-surface"
-          >
-            <PropertiesPanel />
-          </aside>
+          {panels.right ? (
+            <aside
+              aria-label={t("properties")}
+              className="w-72 shrink-0 overflow-y-auto overscroll-contain border-l border-line bg-surface"
+            >
+              <PropertiesPanel
+                onCollapse={() => {
+                  setPanel("right", false);
+                }}
+              />
+            </aside>
+          ) : (
+            <aside className="flex w-9 shrink-0 flex-col items-center border-l border-line bg-surface py-2">
+              <IconButton
+                icon={PanelRightOpen}
+                label={t("expandRight")}
+                onClick={() => {
+                  setPanel("right", true);
+                }}
+              />
+            </aside>
+          )}
         </div>
       </div>
       <input
@@ -261,7 +327,7 @@ export default function DesignerPage() {
 
 const TABS: readonly Tab[] = ["layers", "data"];
 
-function Tabs({ tab, onChange }: { tab: Tab; onChange: (tab: Tab) => void }) {
+function Tabs({ tab, onChange, onCollapse }: { tab: Tab; onChange: (tab: Tab) => void; onCollapse: () => void }) {
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
@@ -270,29 +336,32 @@ function Tabs({ tab, onChange }: { tab: Tab; onChange: (tab: Tab) => void }) {
     document.getElementById(`designer-tab-${next}`)?.focus();
   };
   return (
-    <div role="tablist" onKeyDown={onKeyDown} className="flex h-11 shrink-0 items-end gap-4 border-b border-line px-4">
-      {TABS.map((value) => {
-        const selected = value === tab;
-        return (
-          <button
-            key={value}
-            id={`designer-tab-${value}`}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            aria-controls={`designer-panel-${value}`}
-            tabIndex={selected ? 0 : -1}
-            onClick={() => {
-              onChange(value);
-            }}
-            className={`focus-ring -mb-px flex h-11 cursor-default items-center border-b-2 text-[13px] font-medium transition-colors duration-150 ${
-              selected ? "border-accent text-fg" : "border-transparent text-fg-muted hover:text-fg"
-            }`}
-          >
-            {value === "layers" ? t("tabLayers") : t("tabData")}
-          </button>
-        );
-      })}
+    <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line pr-2 pl-4">
+      <div role="tablist" onKeyDown={onKeyDown} className="flex h-full flex-1 items-end gap-4">
+        {TABS.map((value) => {
+          const selected = value === tab;
+          return (
+            <button
+              key={value}
+              id={`designer-tab-${value}`}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-controls={`designer-panel-${value}`}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => {
+                onChange(value);
+              }}
+              className={`focus-ring -mb-px flex h-11 cursor-default items-center border-b-2 text-[13px] font-medium transition-colors duration-150 ${
+                selected ? "border-accent text-fg" : "border-transparent text-fg-muted hover:text-fg"
+              }`}
+            >
+              {value === "layers" ? t("tabLayers") : t("tabData")}
+            </button>
+          );
+        })}
+      </div>
+      <IconButton icon={PanelLeftClose} label={t("collapseLeft")} onClick={onCollapse} />
     </div>
   );
 }

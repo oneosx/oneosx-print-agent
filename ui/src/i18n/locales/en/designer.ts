@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "Drag to reorder (Alt + ↑ / ↓); double-click or F2 to rename",
 
   properties: "Properties",
+  collapseLeft: "Collapse layers panel",
+  expandLeft: "Expand layers panel",
+  collapseRight: "Collapse properties panel",
+  expandRight: "Expand properties panel",
   pageSettings: "Page",
   selectedCount: "{count} elements selected",
   name: "Name",

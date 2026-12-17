@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "ドラッグで並べ替え（Alt + ↑ / ↓）、ダブルクリックか F2 で名前を変更",
 
   properties: "プロパティ",
+  collapseLeft: "レイヤーパネルを閉じる",
+  expandLeft: "レイヤーパネルを開く",
+  collapseRight: "プロパティパネルを閉じる",
+  expandRight: "プロパティパネルを開く",
   pageSettings: "ページ",
   selectedCount: "{count} 個を選択中",
   name: "名前",

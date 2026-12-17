@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "끌어서 순서 변경(Alt + ↑ / ↓), 두 번 클릭하거나 F2로 이름 변경",
 
   properties: "속성",
+  collapseLeft: "레이어 패널 접기",
+  expandLeft: "레이어 패널 펼치기",
+  collapseRight: "속성 패널 접기",
+  expandRight: "속성 패널 펼치기",
   pageSettings: "페이지",
   selectedCount: "요소 {count}개 선택됨",
   name: "이름",

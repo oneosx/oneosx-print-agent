@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "Перетащите для порядка (Alt + ↑ / ↓); двойной щелчок или F2 — переименовать",
 
   properties: "Свойства",
+  collapseLeft: "Свернуть панель слоёв",
+  expandLeft: "Развернуть панель слоёв",
+  collapseRight: "Свернуть панель свойств",
+  expandRight: "Развернуть панель свойств",
   pageSettings: "Страница",
   selectedCount: "Выбрано элементов: {count}",
   name: "Название",

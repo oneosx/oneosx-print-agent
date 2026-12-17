@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "拖曳排序（Alt + ↑ / ↓），按兩下或按 F2 改名",
 
   properties: "屬性",
+  collapseLeft: "收起圖層面板",
+  expandLeft: "展開圖層面板",
+  collapseRight: "收起屬性面板",
+  expandRight: "展開屬性面板",
   pageSettings: "頁面",
   selectedCount: "已選 {count} 個元素",
   name: "名稱",

@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "Seret untuk mengurutkan (Alt + ↑ / ↓); klik dua kali atau F2 untuk mengganti nama",
 
   properties: "Properti",
+  collapseLeft: "Tutup panel lapisan",
+  expandLeft: "Buka panel lapisan",
+  collapseRight: "Tutup panel properti",
+  expandRight: "Buka panel properti",
   pageSettings: "Halaman",
   selectedCount: "{count} elemen dipilih",
   name: "Nama",

@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "Zum Sortieren ziehen (Alt + ↑ / ↓); Doppelklick oder F2 zum Umbenennen",
 
   properties: "Eigenschaften",
+  collapseLeft: "Ebenenbereich ausblenden",
+  expandLeft: "Ebenenbereich einblenden",
+  collapseRight: "Eigenschaftenbereich ausblenden",
+  expandRight: "Eigenschaftenbereich einblenden",
   pageSettings: "Seite",
   selectedCount: "{count} Elemente ausgewählt",
   name: "Name",

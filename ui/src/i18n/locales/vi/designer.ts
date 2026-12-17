@@ -74,6 +74,10 @@ const messages = {
   layerReorderHint: "Kéo để sắp xếp (Alt + ↑ / ↓); bấm đúp hoặc F2 để đổi tên",
 
   properties: "Thuộc tính",
+  collapseLeft: "Thu gọn bảng lớp",
+  expandLeft: "Mở rộng bảng lớp",
+  collapseRight: "Thu gọn bảng thuộc tính",
+  expandRight: "Mở rộng bảng thuộc tính",
   pageSettings: "Trang",
   selectedCount: "Đã chọn {count} phần tử",
   name: "Tên",
