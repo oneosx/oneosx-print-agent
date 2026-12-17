@@ -19,17 +19,20 @@ initTheme();
 await initI18n(getStoredLanguage(), ["mobile", "errors"]);
 document.title = t("appName");
 
-const [{ App, Loading }, { startSession, takePairCode }] = await Promise.all([import("./App"), import("./session")]);
+const [{ App, Loading }, { hasPairRequest, startSession, takePairRequest }] = await Promise.all([
+  import("./App"),
+  import("./session"),
+]);
 
 // Started once outside React: the pairing code is single use, so it must not
 // be redeemed again by a re-render or StrictMode's double effects.
-const pairCode = takePairCode();
-const session = startSession(pairCode);
+const pairRequest = takePairRequest();
+const session = startSession(pairRequest);
 
 // A QR code opened in an already-open tab only changes the hash; start over
 // so the new code is redeemed.
 window.addEventListener("hashchange", () => {
-  if (new URLSearchParams(location.hash.slice(1)).has("pair")) location.reload();
+  if (hasPairRequest()) location.reload();
 });
 
 const root = document.getElementById("root");
@@ -37,7 +40,7 @@ if (!root) throw new Error("missing #root element");
 
 createRoot(root).render(
   <StrictMode>
-    <Suspense fallback={<Loading pairing={pairCode !== null} />}>
+    <Suspense fallback={<Loading pairing={pairRequest !== null} />}>
       <App initial={session} />
     </Suspense>
   </StrictMode>,

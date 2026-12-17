@@ -150,6 +150,16 @@ fn main() {
             commands::print_calibration_page,
             commands::get_design_request,
             commands::finish_design,
+            commands::connect_peer,
+            commands::peer_printers,
+            commands::add_peer_printers,
+            commands::get_relay,
+            commands::set_relay,
+            commands::create_relay_pairing,
+            commands::set_printer_shared,
+            commands::list_raw_ports,
+            commands::add_raw_port,
+            commands::remove_raw_port,
         ])
         .run(tauri::generate_context!());
 

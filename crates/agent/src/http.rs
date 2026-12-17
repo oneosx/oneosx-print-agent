@@ -94,6 +94,11 @@ pub(crate) fn router(
         .route("/m", get(mobile_page))
         .route("/m/", get(mobile_page))
         .route("/assets/{file}", get(asset))
+        .route(crate::share::ICON_PATH, get(shared_printer_icon))
+        .route(
+            "/ipp/print/{id}",
+            post(shared_printer).layer(DefaultBodyLimit::max(crate::share::MAX_REQUEST_BYTES)),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -591,6 +596,30 @@ fn static_file(state: &AppState, path: &str, cache: &'static str) -> Response {
         Body::from(bytes),
     )
         .into_response()
+}
+
+/// IPP requests to a printer shared on the LAN (AirPrint / Mopria).
+async fn shared_printer(
+    State(state): State<AppState>,
+    Peer(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let answer = crate::share::serve(state.inner, peer, id, &headers, body).await?;
+    Ok(([(CONTENT_TYPE, "application/ipp")], answer).into_response())
+}
+
+async fn shared_printer_icon(headers: HeaderMap) -> Result<Response, ApiError> {
+    let png = crate::share::icon(&headers)?;
+    Ok((
+        [
+            (CONTENT_TYPE, "image/png"),
+            (CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        png,
+    )
+        .into_response())
 }
 
 async fn not_found() -> ApiError {

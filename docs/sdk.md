@@ -236,6 +236,30 @@ agent.disconnect();
 - 连接断开时进行中的请求报 `network_error`，下一次调用自动重连。提交任务时带上 `idempotencyKey`，重试不会重复出纸。
 - 协议（GATT 服务、分帧、校验）见 [bluetooth.md](bluetooth.md)，App 可以按它直接实现。UUID 由 SDK 导出（`BLUETOOTH_SERVICE_UUID` 等）。
 
+## 云端中转
+
+手机或业务后台和助手不在同一个网络时，可以经云端中转连接助手。助手在“设置 › 云端中转”里连上中转服务后，“配对设备”里的“云端中转”页给出配对链接 `https://<中转>/m/#relay=<助手>&code=<配对码>&key=<公钥>`（10 分钟内有效，只能用一次）。
+
+```js
+import { connect, pairRelay, parseRelayLink } from "@oneosx/print-agent";
+
+parseRelayLink(link); // { relay, agent, code, key }，链接不对时报 bad_request
+const credentials = await pairRelay(link, "门店后台");
+saveSecret(JSON.stringify(credentials)); // { relay, agent, device, token, key }
+
+const agent = await connect({ relay: credentials });
+console.log(agent.endpoint); // "relay:<助手 ID>"
+const job = await agent.print({ content: { type: "label", label }, idempotencyKey: order.id });
+await job.done();
+```
+
+- 内容端到端加密：配对时手机（或后台）和助手用 ECDH 直接约定密钥，之后每个请求都用设备密钥加密（AES-256-GCM）。中转服务只转发密文，看不到令牌、打印内容和打印机。凭据里有设备令牌和密钥，要像密码一样保存。
+- 只用 WebCrypto（`crypto.subtle`），浏览器页面必须是 HTTPS；Node 20 及以上可以直接用。
+- `relay` 不能和 `baseUrl`、`endpoints`、`token` 同时传。
+- 中转不推送事件：`subscribe()` 和 `job.done()` 每 2 秒轮询一次。可以预览，但不能查看缩略图和输出，也不能打开设计器，这些调用报 `not_found`。
+- 助手没连着中转时报 `relay_offline`，助手没有及时应答时报 `relay_timeout`，`subscribe()` 和 `job.done()` 会继续重试。设备授权被撤销时报 `unauthorized`，需要重新配对。设备时间与助手相差超过 5 分钟时报 `request_expired`。
+- `print()` 报 `relay_timeout` 时任务可能已经到了助手，重试时带相同的 `idempotencyKey`。
+
 ## 错误码
 
 所有调用失败都抛 `PrintAgentError`，`code` 是稳定的错误码，`status` 是 HTTP 状态（有的话）。完整列表见 `sdk/js/src/errors.ts` 的 `ERROR_CODES`，界面上的中英文说明见 `ui/src/i18n/errors.ts`。较新的助手可能返回 SDK 还不认识的错误码，按原样传出。
@@ -254,6 +278,8 @@ agent.disconnect();
 | `tls_pin_mismatch` | IPPS 打印机的证书与添加时不同 |
 | `bluetooth_unavailable` | 浏览器不支持 Web Bluetooth、蓝牙已关闭，或助手端蓝牙不可用 |
 | `invalid_frame` | 蓝牙消息损坏或不完整，可以重试 |
+| `relay_offline` / `relay_timeout` | 助手没连着云端中转，或没有及时应答 |
+| `request_expired` | 经中转的请求过期：设备时间与助手相差超过 5 分钟 |
 | `wait_timeout` | `job.done()` 超时，任务已取消；`design()` 超过 2 小时 |
 | `invalid_template` | 模板不合规则，信息里有元素 ID 和字段 |
 | `invalid_barcode` | 条码内容不符合码制要求 |

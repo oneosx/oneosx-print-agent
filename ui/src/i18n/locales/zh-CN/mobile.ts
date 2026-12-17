@@ -12,6 +12,7 @@ const messages = {
   pairStep3: "用手机扫码",
   pairRevoked: "授权已失效，请重新扫码。",
   pairFailed: "配对失败：{error}",
+  pairInvalid: "二维码无效，请重新扫码。",
   resumePairing: "沿用配对",
 
   connectFailedTitle: "连不上打印助手",
@@ -27,6 +28,7 @@ const messages = {
   languageSystem: "跟随系统（{language}）",
   unpair: "解除配对",
   unpairConfirm: "解除后需重新扫码，确定吗？",
+  viaRelay: "经云端中转连接",
 
   statusConnecting: "正在连接",
   statusLive: "连接正常",

@@ -1268,9 +1268,9 @@ fn signal(message: Option<zbus::Result<Message>>) -> Event {
 
 #[cfg(test)]
 mod tests {
-    use super::super::dispatch::Dispatcher;
     use super::super::session::Hub;
     use super::*;
+    use crate::tunnel::{self, Dispatcher};
 
     fn value(value: impl Into<Value<'static>>) -> OwnedValue {
         OwnedValue::try_from(value.into()).unwrap()
@@ -1357,7 +1357,10 @@ mod tests {
             "/api/v1/health",
             axum::routing::get(|| async { axum::Json("x".repeat(100)) }),
         );
-        let hub = Hub::new(Handle::current(), Dispatcher::new(router));
+        let hub = Hub::new(
+            Handle::current(),
+            Dispatcher::new(router, &tunnel::BLUETOOTH),
+        );
         let context = Arc::new(Context::new(hub, "oneosx-test".into(), Arc::new(|_| {})));
         let (output, outputs) = mpsc::unbounded_channel();
         let shared = Shared {

@@ -170,6 +170,9 @@ async fn serve(options: RunOptions, data_dir: PathBuf, logs: LogTail) -> Result<
 
     shutdown_signal().await;
     tracing::info!("stopping");
+    // Withdraws shared printers from the LAN (blocks at most ~1 s).
+    let stopping = agent.clone();
+    let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
     Ok(())
 }
 

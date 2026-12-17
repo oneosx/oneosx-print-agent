@@ -431,6 +431,8 @@ mod tests {
             path: Some("/ipp/print".to_owned()),
             tls_pin: None,
             profile: PrinterProfile::default(),
+            peer: None,
+            remote_printer: None,
         };
         let printers = merge(
             vec![

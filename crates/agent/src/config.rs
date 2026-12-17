@@ -60,6 +60,18 @@ pub(crate) struct Config {
     /// does not list them, so a printer that reappears stays hidden.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden_printers: BTreeSet<String>,
+    /// Virtual RAW ports, sorted by port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_ports: Vec<crate::raw_port::RawPortConfig>,
+    /// Cloud relay connection and identity.
+    #[serde(default, skip_serializing_if = "crate::relay::RelayConfig::is_empty")]
+    pub relay: crate::relay::RelayConfig,
+    /// Other computers' agents that agent printers forward to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<crate::peer::PeerConfig>,
+    /// Printer ids shared on the LAN as AirPrint / Mopria printers.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shared_printers: BTreeSet<String>,
 }
 
 impl Default for Config {
@@ -77,6 +89,10 @@ impl Default for Config {
             network_printers: Vec::new(),
             profiles: BTreeMap::new(),
             hidden_printers: BTreeSet::new(),
+            raw_ports: Vec::new(),
+            relay: crate::relay::RelayConfig::default(),
+            peers: Vec::new(),
+            shared_printers: BTreeSet::new(),
         }
     }
 }
@@ -90,6 +106,10 @@ pub(crate) struct StoredDevice {
     pub paired_at: String,
     /// Lowercase hex SHA-256 of the bearer token.
     pub token_sha256: String,
+    /// Devices paired over the cloud relay: their AES-256-GCM key (32
+    /// bytes, base64url without padding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_key: Option<String>,
 }
 
 /// Whether `id` is an install id as the agent writes it.
@@ -153,6 +173,15 @@ impl Config {
         });
         self.hidden_printers
             .retain(|id| keep(printers::is_system_id(id), "hidden printer", id));
+        crate::raw_port::sanitize(&mut self.raw_ports);
+        crate::relay::sanitize(&mut self.relay, &mut self.devices);
+        crate::peer::sanitize(&mut self.peers, &mut self.network_printers);
+        let network_printers = &self.network_printers;
+        self.shared_printers.retain(|id| {
+            let valid = printers::is_system_id(id)
+                || network_printers.iter().any(|printer| printer.id == *id);
+            keep(valid, "shared printer", id)
+        });
         self
     }
 }
@@ -309,6 +338,7 @@ mod tests {
             name: "iPhone 15".to_owned(),
             paired_at: "2026-12-16T08:00:00.000Z".to_owned(),
             token_sha256: crate::ids::sha256_hex(b"token"),
+            relay_key: None,
         });
         config.install_id = Some("0123456789abcdef0123456789abcdef".to_owned());
         config.bluetooth_enabled = true;
@@ -329,6 +359,8 @@ mod tests {
                 }),
                 ..PrinterProfile::default()
             },
+            peer: None,
+            remote_printer: None,
         });
         config.network_printers.push(NetworkPrinterConfig {
             id: "net-0123456789ac".to_owned(),
@@ -345,6 +377,8 @@ mod tests {
                 media: None,
                 calibration: Default::default(),
             },
+            peer: None,
+            remote_printer: None,
         });
         config.profiles.insert(
             "sys-3f9a1c0d2b7e".to_owned(),
@@ -464,6 +498,7 @@ mod tests {
             name: "x".to_owned(),
             paired_at: String::new(),
             token_sha256: "plaintext-token".to_owned(),
+            relay_key: None,
         });
         let mut bad_printer = config.network_printers[0].clone();
         bad_printer.id = "net-ffffffffffff".to_owned();

@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "휴대폰으로 QR 코드를 스캔합니다",
   pairRevoked: "권한이 만료되었습니다. 다시 스캔하세요.",
   pairFailed: "페어링 실패: {error}",
+  pairInvalid: "QR 코드가 올바르지 않습니다. 다시 스캔하세요.",
   resumePairing: "이전 페어링 사용",
 
   connectFailedTitle: "프린트 에이전트에 연결할 수 없음",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "시스템 설정({language})",
   unpair: "페어링 해제",
   unpairConfirm: "해제하면 다시 스캔해야 합니다. 해제할까요?",
+  viaRelay: "클라우드 릴레이로 연결됨",
 
   statusConnecting: "연결 중",
   statusLive: "연결됨",

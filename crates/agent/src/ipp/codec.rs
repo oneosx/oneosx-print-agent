@@ -7,7 +7,7 @@
 use std::fmt;
 
 /// Delimiter tags that start an attribute group.
-pub(super) mod group {
+pub(crate) mod group {
     pub const OPERATION: u8 = 0x01;
     pub const JOB: u8 = 0x02;
     pub const END: u8 = 0x03;
@@ -15,7 +15,7 @@ pub(super) mod group {
 }
 
 /// Value tags (RFC 8010 section 3.5.2).
-pub(super) mod tag {
+pub(crate) mod tag {
     pub const INTEGER: u8 = 0x21;
     pub const BOOLEAN: u8 = 0x22;
     pub const ENUM: u8 = 0x23;
@@ -42,11 +42,11 @@ pub(super) mod tag {
 const MAX_DEPTH: usize = 16;
 
 /// `units` of a resolution value.
-pub(super) const DOTS_PER_INCH: i8 = 3;
-pub(super) const DOTS_PER_CM: i8 = 4;
+pub(crate) const DOTS_PER_INCH: i8 = 3;
+pub(crate) const DOTS_PER_CM: i8 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Value {
+pub(crate) enum Value {
     Integer(i32),
     Boolean(bool),
     Enum(i32),
@@ -89,7 +89,7 @@ pub(super) enum Value {
 
 impl Value {
     /// Keyword, text, name, URI, MIME type and similar string values.
-    pub(super) fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Value::Text(s)
             | Value::Name(s)
@@ -106,7 +106,7 @@ impl Value {
     }
 
     /// Integer and enum values.
-    pub(super) fn as_int(&self) -> Option<i32> {
+    pub(crate) fn as_int(&self) -> Option<i32> {
         match self {
             Value::Integer(n) | Value::Enum(n) => Some(*n),
             _ => None,
@@ -139,21 +139,21 @@ impl Value {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Attribute {
+pub(crate) struct Attribute {
     pub name: String,
     /// At least one value.
     pub values: Vec<Value>,
 }
 
 impl Attribute {
-    pub(super) fn new(name: &str, value: Value) -> Self {
+    pub(crate) fn new(name: &str, value: Value) -> Self {
         Self {
             name: name.to_owned(),
             values: vec![value],
         }
     }
 
-    pub(super) fn with_values(name: &str, values: Vec<Value>) -> Self {
+    pub(crate) fn with_values(name: &str, values: Vec<Value>) -> Self {
         Self {
             name: name.to_owned(),
             values,
@@ -162,13 +162,13 @@ impl Attribute {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Group {
+pub(crate) struct Group {
     pub tag: u8,
     pub attributes: Vec<Attribute>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Message {
+pub(crate) struct Message {
     pub version: (u8, u8),
     /// Operation id in requests, status code in responses.
     pub code: u16,
@@ -178,7 +178,7 @@ pub(super) struct Message {
 
 impl Message {
     /// First attribute called `name` in a group with tag `group`.
-    pub(super) fn attribute(&self, group: u8, name: &str) -> Option<&Attribute> {
+    pub(crate) fn attribute(&self, group: u8, name: &str) -> Option<&Attribute> {
         self.groups
             .iter()
             .filter(|g| g.tag == group)
@@ -187,7 +187,7 @@ impl Message {
     }
 
     /// Encodes the message including the end-of-attributes tag.
-    pub(super) fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::with_capacity(512);
         out.extend_from_slice(&[self.version.0, self.version.1]);
         out.extend_from_slice(&self.code.to_be_bytes());
@@ -204,7 +204,7 @@ impl Message {
 
     /// Decodes a message; returns it and the offset of the document data
     /// that follows the attributes.
-    pub(super) fn decode(input: &[u8]) -> Result<(Message, usize), DecodeError> {
+    pub(crate) fn decode(input: &[u8]) -> Result<(Message, usize), DecodeError> {
         let mut reader = Reader { input, pos: 0 };
         let version = (reader.u8()?, reader.u8()?);
         let code = reader.u16()?;
@@ -254,7 +254,7 @@ impl Message {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct EncodeError(pub &'static str);
+pub(crate) struct EncodeError(pub &'static str);
 
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -263,7 +263,7 @@ impl fmt::Display for EncodeError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct DecodeError(pub &'static str);
+pub(crate) struct DecodeError(pub &'static str);
 
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -3,12 +3,14 @@ import {
   Crosshair,
   EyeOff,
   FileOutput,
+  Laptop,
   Network,
   Pencil,
   Plus,
   Printer as PrinterIcon,
   Radar,
   RotateCcw,
+  Share2,
   Star,
   StarOff,
   Trash2,
@@ -27,6 +29,7 @@ import {
   type IpcError,
   type Media,
   type NetworkProtocol,
+  type PeerConnection,
   type Printer,
   type PrinterProfile,
 } from "../api";
@@ -34,6 +37,7 @@ import { t } from "../i18n/desktop";
 import { errorText } from "../i18n/errors";
 import { CalibrationDialog, isCalibrated } from "./CalibrationDialog";
 import { useAction } from "./hooks";
+import { RawPortsSection } from "./RawPorts";
 import { PrinterStateBadge, formatMm, mediaSummary, printerProtocol, profileSummary } from "./status";
 import { useStore } from "./store";
 import { useToast } from "./toast";
@@ -58,9 +62,11 @@ import {
 const LANGUAGES: readonly CommandLanguage[] = ["tspl", "zpl", "escpos", "cpcl", "none"];
 const ENCODINGS: readonly string[] = ["gbk", "gb18030", "utf-8", "big5", "shift_jis", "euc-kr", "windows-1252"];
 const DEFAULT_PROFILE: PrinterProfile = { language: "tspl", dpi: 203, encoding: "gbk" };
-const PROTOCOLS: readonly NetworkProtocol[] = ["raw", "ipp", "ipps"];
+/** Protocols of printers added by address; `agent` printers come from another computer's agent. */
+type DirectProtocol = Exclude<NetworkProtocol, "agent">;
+const PROTOCOLS: readonly DirectProtocol[] = ["raw", "ipp", "ipps"];
 /** Mirrors the agent's defaults for `NewNetworkPrinter.port` and `.path`. */
-const DEFAULT_PORTS: Record<NetworkProtocol, number> = { raw: 9100, ipp: 631, ipps: 631 };
+const DEFAULT_PORTS: Record<DirectProtocol, number> = { raw: 9100, ipp: 631, ipps: 631 };
 const DEFAULT_IPP_PATH = "/ipp/print";
 /** Label template gap default (`LabelTemplate.gapMm`). */
 const DEFAULT_GAP_MM = 3;
@@ -73,7 +79,10 @@ function mediaKindOf(media: Media | undefined): MediaKind {
   return media.heightMm === undefined ? "roll" : "label";
 }
 
-type DialogState = { kind: "add" } | { kind: "edit" | "remove" | "calibrate"; printer: Printer } | null;
+type DialogState =
+  | { kind: "add" | "peer" }
+  | { kind: "edit" | "remove" | "calibrate"; printer: Printer }
+  | null;
 
 export function PrintersPage() {
   const { state, actions } = useStore();
@@ -95,15 +104,26 @@ export function PrintersPage() {
       <PageHeader
         title={t("pagePrinters")}
         actions={
-          <Button
-            variant="primary"
-            icon={Plus}
-            onClick={() => {
-              setDialog({ kind: "add" });
-            }}
-          >
-            {t("addPrinter")}
-          </Button>
+          <>
+            <Button
+              icon={Laptop}
+              title={t("peerDialogTitle")}
+              onClick={() => {
+                setDialog({ kind: "peer" });
+              }}
+            >
+              {t("addFromComputer")}
+            </Button>
+            <Button
+              variant="primary"
+              icon={Plus}
+              onClick={() => {
+                setDialog({ kind: "add" });
+              }}
+            >
+              {t("addPrinter")}
+            </Button>
+          </>
         }
       />
 
@@ -136,6 +156,8 @@ export function PrintersPage() {
               key={printer.id}
               printer={printer}
               userDefault={state.settings?.defaultPrinter === printer.id}
+              // Sharing runs on the LAN listener only.
+              sharingPaused={state.settings?.lanEnabled === false}
               onEdit={() => {
                 setDialog({ kind: "edit", printer });
               }}
@@ -152,6 +174,17 @@ export function PrintersPage() {
       )}
       {state.printersLoad.status === "ready" && <HiddenPrinters printers={hidden} />}
 
+      <RawPortsSection />
+
+      <Dialog
+        open={dialog?.kind === "peer"}
+        onClose={close}
+        icon={Laptop}
+        title={t("peerDialogTitle")}
+        description={t("peerDialogDescription")}
+      >
+        <PeerFlow onDone={close} />
+      </Dialog>
       <PrinterDialog
         open={dialog?.kind === "add" || dialog?.kind === "edit"}
         printer={dialog?.kind === "edit" ? dialog.printer : null}
@@ -267,6 +300,7 @@ function HiddenPrinters({ printers }: { printers: HiddenPrinter[] }) {
 function PrinterCard({
   printer,
   userDefault,
+  sharingPaused,
   onEdit,
   onCalibrate,
   onRemove,
@@ -274,6 +308,8 @@ function PrinterCard({
   printer: Printer;
   /** Chosen by the user (rather than the OS default), so it can be unset. */
   userDefault: boolean;
+  /** LAN access is off: shared printers are not offered until it is back on. */
+  sharingPaused: boolean;
   onEdit: () => void;
   onCalibrate: () => void;
   onRemove: () => void;
@@ -284,7 +320,13 @@ function PrinterCard({
   const capabilities = useCapabilities(printer.id, JSON.stringify(printer.profile));
   const test = useAction(actions.testPrint);
   const setDefault = useAction(actions.setDefaultPrinter);
-  const error = test.error ?? setDefault.error;
+  const share = useAction(actions.setPrinterShared);
+  const error = test.error ?? setDefault.error ?? share.error;
+  const resetErrors = () => {
+    test.reset();
+    setDefault.reset();
+    share.reset();
+  };
   const { profile } = printer;
   // Labels in the command language, else the document test page.
   const testable =
@@ -293,15 +335,24 @@ function PrinterCard({
   const hintId = useId();
   const details = printer.status.details ?? [];
   const spoolerJobs = printer.status.spoolerJobs ?? 0;
-  const Icon = printer.kind === "network" ? Network : PrinterIcon;
   const protocol = printerProtocol(printer);
+  // A printer of another computer's agent: that agent renders and calibrates.
+  const remote = protocol === "agent";
+  const Icon = remote ? Laptop : printer.kind === "network" ? Network : PrinterIcon;
   // IPP printers print documents themselves; their profile only matters once
   // a command language is set.
-  const showProfile = !(protocol === "ipp" || protocol === "ipps") || profile.language !== "none";
-  const meta = [
-    printer.kind === "network" ? t("kindNetwork") : t("kindSystem"),
-    ...(protocol ? [t(`protocol.${protocol}`)] : []),
-  ];
+  const showProfile = !remote && (!(protocol === "ipp" || protocol === "ipps") || profile.language !== "none");
+  const meta = remote
+    ? [t("kindAgent")]
+    : [
+        printer.kind === "network" ? t("kindNetwork") : t("kindSystem"),
+        ...(protocol ? [t(`protocol.${protocol}`)] : []),
+      ];
+  const shared = printer.shared === true;
+  // The agent stops advertising a RAW printer whose paper size was removed,
+  // and resumes once it is set again.
+  const shareNeedsMedia = shared && protocol === "raw" && !profile.media;
+  const sharePaused = shared && (sharingPaused || shareNeedsMedia);
 
   return (
     <li>
@@ -321,11 +372,19 @@ function PrinterCard({
                   {t("defaultPrinter")}
                 </Badge>
               )}
-              {isCalibrated(profile.calibration) && (
+              {!remote && isCalibrated(profile.calibration) && (
                 <Badge tone="neutral">
                   <Crosshair className="size-3" aria-hidden />
                   {t("calibrated")}
                 </Badge>
+              )}
+              {shared && (
+                <span title={t("shareHint")}>
+                  <Badge tone={sharePaused ? "warning" : "info"}>
+                    <Share2 className="size-3" aria-hidden />
+                    {sharePaused ? t("sharePaused") : t("sharedBadge")}
+                  </Badge>
+                </span>
               )}
             </div>
             <p className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs leading-5 text-fg-muted">
@@ -347,8 +406,13 @@ function PrinterCard({
                 </>
               )}
             </p>
-            {profile.media && (
+            {!remote && profile.media && (
               <p className="text-xs leading-5 text-fg-muted tabular-nums">{mediaSummary(profile.media)}</p>
+            )}
+            {sharePaused && (
+              <p className="text-xs leading-5 text-fg-muted">
+                {t(sharingPaused ? "sharePausedHint" : "sharePausedMediaHint")}
+              </p>
             )}
             {(details.length > 0 || spoolerJobs > 0) && (
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -378,7 +442,7 @@ function PrinterCard({
             disabled={!testable}
             aria-describedby={showTestHint ? hintId : undefined}
             onClick={() => {
-              setDefault.reset();
+              resetErrors();
               void test.run(printer.id).then((ok) => {
                 if (ok) notify(t("testPrintQueued", { printer: printer.name }));
               });
@@ -393,7 +457,7 @@ function PrinterCard({
               icon={StarOff}
               busy={setDefault.busy}
               onClick={() => {
-                test.reset();
+                resetErrors();
                 void setDefault.run(null);
               }}
             >
@@ -407,7 +471,7 @@ function PrinterCard({
                 icon={Star}
                 busy={setDefault.busy}
                 onClick={() => {
-                  test.reset();
+                  resetErrors();
                   void setDefault.run(printer.id);
                 }}
               >
@@ -415,12 +479,28 @@ function PrinterCard({
               </Button>
             )
           )}
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={Share2}
+            busy={share.busy}
+            aria-pressed={shared}
+            title={t("shareHint")}
+            onClick={() => {
+              resetErrors();
+              void share.run(printer.id, !shared);
+            }}
+          >
+            {shared ? t("unshare") : t("share")}
+          </Button>
           <Button size="sm" variant="ghost" icon={Pencil} onClick={onEdit}>
             {t("edit")}
           </Button>
-          <Button size="sm" variant="ghost" icon={Crosshair} onClick={onCalibrate}>
-            {t("calibrate")}
-          </Button>
+          {!remote && (
+            <Button size="sm" variant="ghost" icon={Crosshair} onClick={onCalibrate}>
+              {t("calibrate")}
+            </Button>
+          )}
           <Button size="sm" variant="dangerGhost" icon={Trash2} onClick={onRemove}>
             {t("remove")}
           </Button>
@@ -555,11 +635,14 @@ function PrinterDialog({
   printer: Printer | null;
   onClose: () => void;
 }) {
+  const remote = printer !== null && printerProtocol(printer) === "agent";
   const description = !printer
     ? t("printerDialogAddDescription")
-    : printer.kind === "system"
-      ? t("printerDialogEditSystem")
-      : undefined;
+    : remote
+      ? t("printerDialogEditAgent")
+      : printer.kind === "system"
+        ? t("printerDialogEditSystem")
+        : undefined;
   return (
     <Dialog
       open={open}
@@ -568,8 +651,201 @@ function PrinterDialog({
       title={printer ? t("printerDialogEdit") : t("printerDialogAdd")}
       {...(description ? { description } : {})}
     >
-      <PrinterForm printer={printer} onDone={onClose} onCancel={onClose} />
+      {printer && remote ? (
+        <RenameForm printer={printer} onDone={onClose} />
+      ) : (
+        <PrinterForm printer={printer} onDone={onClose} onCancel={onClose} />
+      )}
     </Dialog>
+  );
+}
+
+/** Printers of another computer: only the name is edited here; that computer keeps the profile. */
+function RenameForm({ printer, onDone }: { printer: Printer; onDone: () => void }) {
+  const { actions } = useStore();
+  const [name, setName] = useState(printer.name);
+  const [submitted, setSubmitted] = useState(false);
+  const save = useAction(async () => {
+    if (name.trim() !== printer.name) await actions.updatePrinter(printer.id, { name: name.trim() });
+  });
+  const error = name.trim() ? null : t("validationRequired");
+
+  const onSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSubmitted(true);
+    if (error) return;
+    void save.run().then((ok) => {
+      if (ok) onDone();
+    });
+  };
+
+  return (
+    <form noValidate onSubmit={onSubmit} className="flex flex-col gap-3">
+      <Field label={t("printerName")} error={submitted ? error : null}>
+        {(control) => (
+          <input
+            {...control}
+            className={INPUT_CLASS}
+            value={name}
+            maxLength={64}
+            autoComplete="off"
+            onChange={(e) => {
+              setName(e.target.value);
+            }}
+          />
+        )}
+      </Field>
+      {printer.address && (
+        <p className="text-xs text-fg-muted">
+          {t("kindAgent")} · <span className="font-mono">{printer.address}</span>
+        </p>
+      )}
+      <ErrorMessage error={save.error} detail />
+      <div className="sticky -bottom-6 -mx-6 -mb-6 mt-1 flex justify-end gap-2 border-t border-line bg-well px-6 py-3.5">
+        <Button onClick={onDone} disabled={save.busy}>
+          {t("cancel")}
+        </Button>
+        <Button type="submit" variant="primary" busy={save.busy}>
+          {t("save")}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+/** The only link form the agent accepts: `http://<ip>:<port>/m/#pair=<code>`. */
+const PEER_LINK = /^http:\/\/[^/\s]+\/m\/#pair=[\w-]+$/;
+
+type PeerState = { step: "link" } | { step: "pick"; connection: PeerConnection; selected: ReadonlySet<string> };
+
+/** Mounted only while the dialog is open: paste the other computer's pairing link, then pick its printers. */
+function PeerFlow({ onDone }: { onDone: () => void }) {
+  const { actions } = useStore();
+  const notify = useToast();
+  const [link, setLink] = useState("");
+  const [submitted, setSubmitted] = useState(false);
+  const [flow, setFlow] = useState<PeerState>({ step: "link" });
+  const connect = useAction(async () => {
+    const connection = await actions.connectPeer(link.trim());
+    setFlow({ step: "pick", connection, selected: new Set() });
+  });
+  const add = useAction(async (peer: string, printers: string[]) => {
+    const added = await actions.addPeerPrinters(peer, printers);
+    notify(t("peerPrintersAdded", { count: added.length }));
+  });
+
+  if (flow.step === "link") {
+    const error = PEER_LINK.test(link.trim()) ? null : t("validationPeerLink");
+    const onSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      setSubmitted(true);
+      if (error) return;
+      void connect.run();
+    };
+    return (
+      <form noValidate onSubmit={onSubmit} className="flex flex-col gap-3">
+        <Field label={t("peerLink")} error={submitted ? error : null}>
+          {(control) => (
+            <input
+              {...control}
+              className={`${INPUT_CLASS} font-mono`}
+              value={link}
+              placeholder="http://192.168.1.20:19100/m/#pair=…"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => {
+                setLink(e.target.value);
+              }}
+            />
+          )}
+        </Field>
+        <ErrorMessage error={connect.error} detail />
+        <div className="sticky -bottom-6 -mx-6 -mb-6 mt-1 flex justify-end gap-2 border-t border-line bg-well px-6 py-3.5">
+          <Button onClick={onDone} disabled={connect.busy}>
+            {t("cancel")}
+          </Button>
+          <Button type="submit" variant="primary" busy={connect.busy}>
+            {t("peerConnect")}
+          </Button>
+        </div>
+      </form>
+    );
+  }
+
+  const { connection, selected } = flow;
+  const toggle = (id: string, on: boolean) => {
+    const next = new Set(selected);
+    if (on) next.add(id);
+    else next.delete(id);
+    setFlow({ step: "pick", connection, selected: next });
+  };
+  const selectable = connection.printers.some((p) => !p.added);
+
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-[13px] font-medium text-fg">
+        {t("peerPrintersTitle")} <span className="font-mono font-normal text-fg-muted">{connection.address}</span>
+      </p>
+      {connection.printers.length === 0 ? (
+        <p role="status" className="rounded-xl border border-line bg-well px-4 py-3 text-xs text-fg-muted">
+          {t("peerPrintersEmpty")}
+        </p>
+      ) : (
+        <ul className="max-h-72 divide-y divide-line overflow-y-auto rounded-xl border border-line bg-well">
+          {connection.printers.map((printer) => (
+            <li key={printer.id}>
+              <label
+                className={`flex items-center gap-3 px-4 py-2.5 ${printer.added ? "opacity-60" : "hover:bg-surface-2"}`}
+              >
+                <input
+                  type="checkbox"
+                  className="focus-ring size-4 shrink-0 accent-accent"
+                  checked={printer.added || selected.has(printer.id)}
+                  disabled={printer.added || add.busy}
+                  onChange={(e) => {
+                    toggle(printer.id, e.target.checked);
+                  }}
+                />
+                <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg" title={printer.name}>
+                  {printer.name}
+                </span>
+                {printer.added ? (
+                  <Badge tone="neutral">{t("discoverAdded")}</Badge>
+                ) : (
+                  <PrinterStateBadge state={printer.status.state} />
+                )}
+              </label>
+            </li>
+          ))}
+        </ul>
+      )}
+      <ErrorMessage error={add.error} detail />
+      <div className="sticky -bottom-6 -mx-6 -mb-6 mt-1 flex justify-end gap-2 border-t border-line bg-well px-6 py-3.5">
+        {selectable ? (
+          <>
+            <Button onClick={onDone} disabled={add.busy}>
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              busy={add.busy}
+              disabled={selected.size === 0}
+              onClick={() => {
+                void add.run(connection.peer, [...selected]).then((ok) => {
+                  if (ok) onDone();
+                });
+              }}
+            >
+              {t("add")}
+            </Button>
+          </>
+        ) : (
+          <Button variant="primary" onClick={onDone}>
+            {t("done")}
+          </Button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -631,10 +907,12 @@ function PrinterForm({
   // Network printers: name and connection are editable.
   const network = adding || printer.kind === "network";
   const original = printer?.address ? splitAddress(printer.address) : null;
-  const originalProtocol = printer ? printerProtocol(printer) : null;
+  const printerKind = printer ? printerProtocol(printer) : null;
+  // Agent printers use `RenameForm`.
+  const originalProtocol = printerKind === "agent" ? null : printerKind;
 
   const [name, setName] = useState(printer?.name ?? "");
-  const [protocol, setProtocol] = useState<NetworkProtocol>(originalProtocol ?? "raw");
+  const [protocol, setProtocol] = useState<DirectProtocol>(originalProtocol ?? "raw");
   const [host, setHost] = useState(original?.host ?? "");
   const [port, setPort] = useState(original?.port ?? String(DEFAULT_PORTS.raw));
   const [path, setPath] = useState(DEFAULT_IPP_PATH);
@@ -663,7 +941,7 @@ function PrinterForm({
   // unless the printer becomes an IPP printer now.
   const editsPath = ipp && (adding || originalProtocol === "raw");
 
-  const applyProtocol = (next: NetworkProtocol) => {
+  const applyProtocol = (next: DirectProtocol) => {
     // Mirror the agent's default profile per protocol (IPP: no command
     // language, utf-8).
     if (!profileTouched) {
@@ -673,7 +951,7 @@ function PrinterForm({
     setProtocol(next);
   };
 
-  const changeProtocol = (next: NetworkProtocol) => {
+  const changeProtocol = (next: DirectProtocol) => {
     // Keep a port the user typed; follow the default otherwise.
     if (port.trim() === "" || port.trim() === String(DEFAULT_PORTS[protocol])) {
       setPort(String(DEFAULT_PORTS[next]));

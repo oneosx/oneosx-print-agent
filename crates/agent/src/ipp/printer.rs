@@ -35,7 +35,7 @@ pub(super) const REQUESTED: &[&str] = &[
 
 /// A width x height in hundredths of millimetres (IPP's unit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Size {
+pub(crate) struct Size {
     pub x: i32,
     pub y: i32,
 }
@@ -48,11 +48,11 @@ impl Size {
         }
     }
 
-    pub(super) fn width_mm(self) -> f32 {
+    pub(crate) fn width_mm(self) -> f32 {
         self.x as f32 / 100.0
     }
 
-    pub(super) fn height_mm(self) -> f32 {
+    pub(crate) fn height_mm(self) -> f32 {
         self.y as f32 / 100.0
     }
 }
@@ -362,7 +362,7 @@ impl PrinterAttributes {
 /// A parsed PWG 5101.1 self-describing media name, e.g.
 /// `iso_a4_210x297mm` or `na_letter_8.5x11in`.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct MediaName<'a> {
+pub(crate) struct MediaName<'a> {
     pub class: &'a str,
     pub size_name: &'a str,
     pub width: &'a str,
@@ -371,7 +371,7 @@ pub(super) struct MediaName<'a> {
     pub size: Size,
 }
 
-pub(super) fn parse_media_name(keyword: &str) -> Option<MediaName<'_>> {
+pub(crate) fn parse_media_name(keyword: &str) -> Option<MediaName<'_>> {
     let (class, rest) = keyword.split_once('_')?;
     let (size_name, dims) = rest.rsplit_once('_')?;
     let (dims, unit, hundredths_per_unit) = match (dims.strip_suffix("mm"), dims.strip_suffix("in"))

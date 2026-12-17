@@ -1,5 +1,5 @@
 import type { Agent, JobRecord, PrintAgentError, Printer } from "@oneosx/print-agent";
-import { EllipsisVertical, LogOut, Smartphone } from "lucide-react";
+import { Cloud, EllipsisVertical, LogOut, Smartphone } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { t } from "../i18n/mobile";
@@ -120,7 +120,11 @@ export function PrintScreen({ agent, deviceName, onSignOut }: PrintScreenProps) 
               {t(LINK[link].label)}
             </p>
           </div>
-          <HeaderMenu deviceName={deviceName} onUnpair={() => { onSignOut(); }} />
+          <HeaderMenu
+            deviceName={deviceName}
+            relayed={agent.endpoint.startsWith("relay:")}
+            onUnpair={() => { onSignOut(); }}
+          />
         </div>
       </header>
 
@@ -140,7 +144,14 @@ export function PrintScreen({ agent, deviceName, onSignOut }: PrintScreenProps) 
   );
 }
 
-function HeaderMenu({ deviceName, onUnpair }: { deviceName: string | null; onUnpair: () => void }) {
+interface HeaderMenuProps {
+  deviceName: string | null;
+  /** Connected through the agent's cloud relay (`relay:<agent id>`). */
+  relayed: boolean;
+  onUnpair: () => void;
+}
+
+function HeaderMenu({ deviceName, relayed, onUnpair }: HeaderMenuProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -195,6 +206,12 @@ function HeaderMenu({ deviceName, onUnpair }: { deviceName: string | null; onUnp
               </span>
               <span className="min-w-0 flex-1 truncate text-[15px] font-medium">{deviceName}</span>
             </div>
+          )}
+          {relayed && (
+            <p className="flex items-center gap-2 px-2.5 pb-3 text-[13px] text-fg-muted">
+              <Cloud aria-hidden className="size-4 shrink-0" />
+              {t("viaRelay")}
+            </p>
           )}
           <div className="px-1 pb-2">
             <p className="px-1.5 pb-2 text-[13px] font-medium text-fg-subtle">{t("appearance")}</p>

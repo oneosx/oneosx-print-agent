@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "Quét mã QR",
   pairRevoked: "Quyền đã hết hạn. Hãy quét lại.",
   pairFailed: "Ghép nối thất bại: {error}",
+  pairInvalid: "Mã QR không hợp lệ. Hãy quét lại.",
   resumePairing: "Dùng ghép nối cũ",
 
   connectFailedTitle: "Không kết nối được trợ lý",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "Theo hệ thống ({language})",
   unpair: "Hủy ghép nối",
   unpairConfirm: "Sau khi hủy, cần quét lại mới in được. Hủy ghép nối?",
+  viaRelay: "Kết nối qua máy chủ chuyển tiếp đám mây",
 
   statusConnecting: "Đang kết nối",
   statusLive: "Đã kết nối",

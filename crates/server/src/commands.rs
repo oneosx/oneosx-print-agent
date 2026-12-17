@@ -15,7 +15,9 @@ use base64::engine::general_purpose::STANDARD;
 use oneosx_print_agent::admin;
 use oneosx_print_agent::error::{AgentError, ErrorCode};
 use oneosx_print_agent::template::{BarcodeRequest, PrintTemplate};
-use oneosx_print_agent::{JobRequest, NewNetworkPrinter, PrinterUpdate, SettingsUpdate, Source};
+use oneosx_print_agent::{
+    JobRequest, NewNetworkPrinter, NewRawPort, PrinterUpdate, SettingsUpdate, Source,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -57,6 +59,39 @@ struct Discover {
 #[derive(Deserialize)]
 struct Origin {
     origin: String,
+}
+
+#[derive(Deserialize)]
+struct ConnectPeer {
+    link: String,
+}
+
+#[derive(Deserialize)]
+struct PeerId {
+    peer: String,
+}
+
+#[derive(Deserialize)]
+struct AddPeerPrinters {
+    peer: String,
+    printers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SetRelay {
+    url: Option<String>,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct SetShared {
+    id: String,
+    shared: bool,
+}
+
+#[derive(Deserialize)]
+struct AddRawPort {
+    port: NewRawPort,
 }
 
 #[derive(Deserialize)]
@@ -202,6 +237,42 @@ pub async fn invoke(
         "revoke_device" => {
             let Id { id } = parse(args)?;
             json(agent.revoke_device(&id)?)
+        }
+        "connect_peer" => {
+            let ConnectPeer { link } = parse(args)?;
+            json(agent.connect_peer(link).await?)
+        }
+        "peer_printers" => {
+            let PeerId { peer } = parse(args)?;
+            json(agent.peer_printers(peer).await?)
+        }
+        "add_peer_printers" => {
+            let AddPeerPrinters { peer, printers } = parse(args)?;
+            json(agent.add_peer_printers(peer, printers).await?)
+        }
+        "get_relay" => json(agent.relay()),
+        // These write the config file: off the runtime's worker threads.
+        "set_relay" => {
+            let SetRelay { url, enabled } = parse(args)?;
+            let agent = agent.clone();
+            json(blocking(move || agent.set_relay(url, enabled)).await?)
+        }
+        "create_relay_pairing" => json(agent.create_relay_pairing()?),
+        "set_printer_shared" => {
+            let SetShared { id, shared } = parse(args)?;
+            let agent = agent.clone();
+            json(blocking(move || agent.set_printer_shared(&id, shared)).await?)
+        }
+        "list_raw_ports" => json(agent.raw_ports()),
+        "add_raw_port" => {
+            let AddRawPort { port } = parse(args)?;
+            let agent = agent.clone();
+            json(blocking(move || agent.add_raw_port(port)).await?)
+        }
+        "remove_raw_port" => {
+            let Id { id } = parse(args)?;
+            let agent = agent.clone();
+            json(blocking(move || agent.remove_raw_port(&id)).await?)
         }
         "get_settings" => json(agent.settings()),
         "update_settings" => {

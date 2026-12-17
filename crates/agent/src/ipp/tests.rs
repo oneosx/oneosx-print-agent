@@ -426,6 +426,48 @@ fn refused_requests_are_ipp_rejected() {
 }
 
 #[test]
+fn busy_printers_get_the_job_again() {
+    // Busy twice, then accepted.
+    let left = AtomicU32::new(2);
+    let accept = printer_handler(printer_attributes_with(&["application/pdf"], Vec::new()));
+    let printer = FakePrinter::start(move |request| {
+        if request.code == OP_PRINT_JOB
+            && left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Reply::Ipp(response(request, 0x0507, Vec::new()));
+        }
+        accept(request)
+    });
+    assert_eq!(print_raw(&printer.target(), "job", b"^XA^XZ").unwrap(), 42);
+    let documents: Vec<Vec<u8>> = printer
+        .received()
+        .into_iter()
+        .filter(|r| r.message.code == OP_PRINT_JOB)
+        .map(|r| r.document)
+        .collect();
+    assert_eq!(
+        documents,
+        vec![b"^XA^XZ".to_vec(); 3],
+        "sent again, unchanged"
+    );
+}
+
+#[test]
+fn printers_busy_for_too_long_fail_the_job() {
+    let printer = FakePrinter::start(|request| Reply::Ipp(response(request, 0x0507, Vec::new())));
+    let err = print_raw(&printer.target(), "job", b"^XA^XZ").unwrap_err();
+    assert_eq!(err.code, ErrorCode::IppRejected);
+    assert!(err.message.contains("server-error-busy"));
+    let attempts = printer.received().len();
+    assert!(
+        (3..=12).contains(&attempts),
+        "retried with backoff, then gave up: {attempts}"
+    );
+}
+
+#[test]
 fn http_errors_are_ipp_rejected() {
     let printer = FakePrinter::start(|_| {
         Reply::Raw(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec())

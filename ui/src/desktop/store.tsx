@@ -25,10 +25,15 @@ import type {
   JobState,
   LogLine,
   NewNetworkPrinter,
+  NewRawPort,
   OriginRequest,
   Pairing,
+  PeerConnection,
   Printer,
   PrinterUpdate,
+  RawPort,
+  RelayInfo,
+  RelayPairing,
   ServiceStatus,
   SettingsUpdate,
   UpdateStatus,
@@ -67,6 +72,10 @@ export interface State {
   devices: Device[];
   devicesLoad: Load;
   settings: AgentSettings | null;
+  relay: RelayInfo | null;
+  relayLoad: Load;
+  rawPorts: RawPort[];
+  rawPortsLoad: Load;
   /** `null` until loaded, and always on the server (no autostart there). */
   autostart: boolean | null;
   settingsLoad: Load;
@@ -98,6 +107,10 @@ const initialState: State = {
   devices: [],
   devicesLoad: loading,
   settings: null,
+  relay: null,
+  relayLoad: loading,
+  rawPorts: [],
+  rawPortsLoad: loading,
   autostart: null,
   settingsLoad: loading,
   logs: [],
@@ -113,6 +126,8 @@ type LoadKey =
   | "requestsLoad"
   | "devicesLoad"
   | "settingsLoad"
+  | "relayLoad"
+  | "rawPortsLoad"
   | "logsLoad";
 
 type Action =
@@ -129,6 +144,10 @@ type Action =
   | { type: "devicesLoaded"; devices: Device[] }
   | { type: "settingsLoaded"; settings: api.Settings }
   | { type: "logsLoaded"; logs: LogLine[] }
+  | { type: "relayLoaded"; relay: RelayInfo }
+  | { type: "rawPortsLoaded"; ports: RawPort[] }
+  | { type: "rawPortUpserted"; port: RawPort }
+  | { type: "rawPortRemoved"; id: string }
   | { type: "printerUpserted"; printer: Printer }
   | { type: "printerRemoved"; id: string }
   | { type: "defaultPrinterSet"; id: string | null }
@@ -233,6 +252,19 @@ function reduce(state: State, action: Action): State {
       const live = state.logs.filter((line) => !seen.has(logKey(line)));
       return { ...state, logs: capLogs([...action.logs, ...live]), logsLoad: ready };
     }
+    case "relayLoaded":
+      return { ...state, relay: action.relay, relayLoad: ready };
+    case "rawPortsLoaded":
+      return { ...state, rawPorts: action.ports, rawPortsLoad: ready };
+    case "rawPortUpserted": {
+      const exists = state.rawPorts.some((p) => p.id === action.port.id);
+      const rawPorts = exists
+        ? state.rawPorts.map((p) => (p.id === action.port.id ? action.port : p))
+        : [...state.rawPorts, action.port];
+      return { ...state, rawPorts };
+    }
+    case "rawPortRemoved":
+      return { ...state, rawPorts: state.rawPorts.filter((p) => p.id !== action.id) };
     case "printerUpserted": {
       const exists = state.printers.some((p) => p.id === action.printer.id);
       const printers = exists
@@ -292,6 +324,10 @@ function reduceEvent(state: State, event: AgentEvent): State {
       return { ...state, settings: event.settings };
     case "bluetooth":
       return { ...state, bluetooth: event.bluetooth };
+    case "relay":
+      return { ...state, relay: event.relay, relayLoad: ready };
+    case "rawPorts":
+      return { ...state, rawPorts: event.ports, rawPortsLoad: ready };
     case "update":
       return { ...state, update: event.update };
     // The designer page follows these itself (`getDesignRequest`).
@@ -317,6 +353,13 @@ export interface Actions {
   revokeDevice: (id: string) => Promise<void>;
   updateSettings: (update: SettingsUpdate) => Promise<void>;
   checkUpdates: () => Promise<UpdateStatus>;
+  connectPeer: (link: string) => Promise<PeerConnection>;
+  addPeerPrinters: (peer: string, printers: string[]) => Promise<Printer[]>;
+  setRelay: (url: string | null, enabled: boolean) => Promise<RelayInfo>;
+  createRelayPairing: () => Promise<RelayPairing>;
+  setPrinterShared: (id: string, shared: boolean) => Promise<Printer>;
+  addRawPort: (port: NewRawPort) => Promise<RawPort>;
+  removeRawPort: (id: string) => Promise<void>;
 }
 
 function createActions(dispatch: Dispatch<Action>): Actions {
@@ -377,6 +420,32 @@ function createActions(dispatch: Dispatch<Action>): Actions {
       const update = await api.checkUpdates();
       dispatch({ type: "updateChecked", update });
       return update;
+    },
+    connectPeer: api.connectPeer,
+    async addPeerPrinters(peer, printers) {
+      const added = await api.addPeerPrinters(peer, printers);
+      for (const printer of added) dispatch({ type: "printerUpserted", printer });
+      return added;
+    },
+    async setRelay(url, enabled) {
+      const relay = await api.setRelay(url, enabled);
+      dispatch({ type: "relayLoaded", relay });
+      return relay;
+    },
+    createRelayPairing: api.createRelayPairing,
+    async setPrinterShared(id, shared) {
+      const printer = await api.setPrinterShared(id, shared);
+      dispatch({ type: "printerUpserted", printer });
+      return printer;
+    },
+    async addRawPort(port) {
+      const added = await api.addRawPort(port);
+      dispatch({ type: "rawPortUpserted", port: added });
+      return added;
+    },
+    async removeRawPort(id) {
+      await api.removeRawPort(id);
+      dispatch({ type: "rawPortRemoved", id });
     },
   };
 }
@@ -440,6 +509,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }));
       load(dispatch, "devicesLoad", api.listDevices, (devices) => ({ type: "devicesLoaded", devices }));
       load(dispatch, "settingsLoad", api.getSettings, (settings) => ({ type: "settingsLoaded", settings }));
+      load(dispatch, "relayLoad", api.getRelay, (relay) => ({ type: "relayLoaded", relay }));
+      load(dispatch, "rawPortsLoad", api.listRawPorts, (ports) => ({ type: "rawPortsLoaded", ports }));
       load(dispatch, "logsLoad", api.getLogs, (logs) => ({ type: "logsLoaded", logs }));
     };
 

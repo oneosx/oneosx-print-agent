@@ -8,6 +8,8 @@ import type {
   Printer,
   PrinterProfile,
   PrinterState,
+  RawPortState,
+  RelayStatus,
   ServiceStatus,
   Source,
   SpoolerJobStatus,
@@ -73,7 +75,54 @@ export function sourceLabel(source: Source): string {
       return source.deviceName;
     case "local":
       return t("sourceLocal");
+    case "shared":
+      return t("sourceShared", { client: source.client });
+    case "rawPort":
+      return t("sourceRawPort", { port: source.port, client: source.client });
   }
+}
+
+export function relayTone(status: RelayStatus): Tone {
+  switch (status.state) {
+    case "connected":
+      return "success";
+    case "connecting":
+      return "info";
+    case "failed":
+      return "danger";
+    case "off":
+      return "neutral";
+  }
+}
+
+/** `已连接`, `连接中…`, `连接失败：原因`. */
+export function relayText(status: RelayStatus): string {
+  switch (status.state) {
+    case "off":
+      return t("relayOff");
+    case "connecting":
+      return t("relayConnecting");
+    case "connected":
+      return t("relayConnected");
+    case "failed":
+      return t("relayFailed", { reason: errorText(status.error.code, status.error.message) });
+  }
+}
+
+const RAW_PORT_TONES: Record<RawPortState["state"], Tone> = {
+  listening: "success",
+  inactive: "neutral",
+  failed: "danger",
+};
+
+export function RawPortStateBadge({ status }: { status: RawPortState }) {
+  return (
+    <span title={status.state === "failed" ? errorText(status.error.code, status.error.message) : undefined}>
+      <Badge tone={RAW_PORT_TONES[status.state]} dot>
+        {t(`rawPortState.${status.state}`)}
+      </Badge>
+    </span>
+  );
 }
 
 /** `TSPL · 203 dpi · gbk` */

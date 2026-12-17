@@ -231,9 +231,14 @@ pub(crate) struct Inner {
     /// Serializes binds; holds the running listener.
     server: tokio::sync::Mutex<Option<ServerHandle>>,
     /// Ports to try, in order.
-    ports: Vec<u16>,
+    pub(crate) ports: Vec<u16>,
     pub(crate) server_mode: Option<ServerMode>,
     pub(crate) designs: crate::design::Designs,
+    pub(crate) raw_ports: crate::raw_port::RawPorts,
+    pub(crate) share: crate::share::Share,
+    /// Cloud relay connection; its lock may be held while taking `config`,
+    /// never the reverse.
+    pub(crate) relay: crate::relay::Relay,
 }
 
 impl Inner {
@@ -587,6 +592,9 @@ impl Agent {
             ports,
             server_mode,
             designs: crate::design::Designs::new(design),
+            raw_ports: crate::raw_port::RawPorts::default(),
+            share: crate::share::Share::default(),
+            relay: crate::relay::Relay::default(),
         });
         // Printers are listed before the listener opens, so the first
         // request already sees them.
@@ -595,6 +603,9 @@ impl Agent {
             let mut slot = inner.server.lock().await;
             inner.rebind(&mut slot, lan).await;
         }
+        // Nothing listened before, so no listener needs to stop.
+        drop(inner.sync_raw_ports());
+        crate::share::spawn(&inner);
         spawn_refresh_loops(&inner);
         if bluetooth {
             // Starting may take a while; the agent is usable meanwhile.
@@ -603,6 +614,8 @@ impl Agent {
                 .runtime
                 .spawn(async move { starting.reconcile_bluetooth().await });
         }
+        // Connects in the background when enabled.
+        inner.restart_relay();
         tracing::info!(data_dir = %inner.data_dir.display(), portable, "agent started");
         Ok(Agent { inner })
     }
@@ -680,6 +693,48 @@ impl Agent {
     /// Errors: `printer_not_found` when `id` is not hidden.
     pub fn restore_printer(&self, id: &str) -> Result<(), AgentError> {
         self.inner.restore_printer(id)
+    }
+
+    /// Pairs with another computer's agent using the link from its pairing
+    /// dialog (`http://<ip>:<port>/m/#pair=<code>`, the only accepted
+    /// form), stores it as a peer (address and device token; this
+    /// computer's name is the device name there) and lists its printers.
+    /// Pairing again with a known address renews that peer's token.
+    ///
+    /// Errors: `bad_request` (link), `connect_failed`, `connect_timeout`,
+    /// `write_failed`, `pairing_code_invalid`.
+    pub async fn connect_peer(
+        &self,
+        link: String,
+    ) -> Result<crate::peer::PeerConnection, AgentError> {
+        self.inner.connect_peer(link).await
+    }
+
+    /// Lists the printers of a stored peer (to add more later).
+    ///
+    /// Errors: `not_found`, `peer_unauthorized`, `connect_failed`,
+    /// `connect_timeout`, `write_failed`.
+    pub async fn peer_printers(
+        &self,
+        peer: String,
+    ) -> Result<crate::peer::PeerConnection, AgentError> {
+        self.inner.peer_printers(peer).await
+    }
+
+    /// Adds printers of a stored peer as network printers with protocol
+    /// `agent` and returns them (already added ones as they are). Jobs for
+    /// them are forwarded unchanged; the other agent renders, encodes and
+    /// calibrates them. Removing the last printer of a peer forgets it.
+    ///
+    /// Errors: `not_found` (peer), `bad_request` (no printers),
+    /// `printer_not_found` (not offered by the peer), `peer_unauthorized`,
+    /// `connect_failed`, `connect_timeout`, `write_failed`.
+    pub async fn add_peer_printers(
+        &self,
+        peer: String,
+        printers: Vec<String>,
+    ) -> Result<Vec<Printer>, AgentError> {
+        self.inner.add_peer_printers(peer, printers).await
     }
 
     /// Document capabilities of a printer. RAW network printers accept
@@ -921,6 +976,9 @@ impl Agent {
         if lan != before.lan_enabled || failed {
             inner.rebind(&mut slot, lan).await;
         }
+        if lan != before.lan_enabled {
+            inner.reconcile_raw_ports().await;
+        }
         drop(slot);
         if u.bluetooth_enabled.is_some() {
             inner.reconcile_bluetooth().await;
@@ -981,6 +1039,82 @@ impl Agent {
     /// Whether the data directory is the portable `<exe dir>/data`.
     pub fn portable(&self) -> bool {
         self.inner.portable
+    }
+
+    /// Virtual RAW ports with their state. Changes come as `rawPorts`
+    /// events.
+    pub fn raw_ports(&self) -> Vec<crate::raw_port::RawPort> {
+        self.inner.raw_port_list()
+    }
+
+    /// Adds a virtual RAW port: bytes a connection sends to it print
+    /// unchanged on `printer`. A `lan` port listens on all interfaces, only
+    /// while LAN access is on; otherwise on 127.0.0.1. A port that cannot be
+    /// bound is still saved and reported as failed (`listen_failed` with the
+    /// OS reason); it is retried on the next change. Writes the
+    /// configuration file.
+    ///
+    /// Errors: `bad_request` (port 0, the agent's own HTTP port, or a port
+    /// already configured), `printer_not_found`.
+    pub fn add_raw_port(
+        &self,
+        port: crate::raw_port::NewRawPort,
+    ) -> Result<crate::raw_port::RawPort, AgentError> {
+        self.inner.add_raw_port(port)
+    }
+
+    /// Shares (or stops sharing) a printer on the LAN as an IPP Everywhere
+    /// / AirPrint / Mopria printer. Allowed for every printer kind. Sharing
+    /// is active (and advertised over multicast DNS) only while LAN access
+    /// runs; it is remembered otherwise. Writes the configuration file and
+    /// may read the printer's capabilities: call from a blocking thread.
+    /// Emits a `printers` event.
+    ///
+    /// Errors: `printer_not_found`.
+    pub fn set_printer_shared(&self, id: &str, shared: bool) -> Result<Printer, AgentError> {
+        self.inner.set_printer_shared(id, shared)
+    }
+
+    /// Call before the process exits: withdraws the multicast DNS
+    /// advertisement of shared printers so phones drop them right away.
+    /// Blocks for at most about a second; later calls do nothing.
+    pub fn shutdown(&self) {
+        self.inner.stop_sharing();
+    }
+
+    /// Stops listening on a virtual RAW port (open connections end without
+    /// a job) and forgets it. Errors: `not_found`.
+    pub fn remove_raw_port(&self, id: &str) -> Result<(), AgentError> {
+        self.inner.remove_raw_port(id)
+    }
+
+    /// Cloud relay settings and connection state.
+    pub fn relay(&self) -> crate::relay::RelayInfo {
+        self.inner.relay_info()
+    }
+
+    /// Sets the relay base URL (`https://host[:port][/path]`, no query or
+    /// fragment; `http://` only for loopback hosts) and whether the agent
+    /// connects. The URL is normalized (lowercase scheme and host, no
+    /// trailing slash). Connecting or disconnecting starts right away;
+    /// `relay` events report the progress. The first URL creates the
+    /// agent's relay identity, which is kept when the URL changes.
+    ///
+    /// Errors: `bad_request` (URL).
+    pub fn set_relay(
+        &self,
+        url: Option<String>,
+        enabled: bool,
+    ) -> Result<crate::relay::RelayInfo, AgentError> {
+        self.inner.set_relay(url, enabled)
+    }
+
+    /// A one-time pairing link (and its QR code) for a phone page or a
+    /// backend to pair over the relay; valid 10 minutes.
+    ///
+    /// Errors: `relay_not_configured` unless connected to the relay.
+    pub fn create_relay_pairing(&self) -> Result<crate::relay::RelayPairing, AgentError> {
+        self.inner.create_relay_pairing()
     }
 
     #[cfg(test)]

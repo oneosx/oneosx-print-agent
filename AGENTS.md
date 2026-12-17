@@ -4,8 +4,8 @@
 
 ## 当前状态
 
-- M1–M3 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机和蓝牙设备上验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
-- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧、转进 HTTP 路由）、`system`（Windows 上是 winspool 和 Windows.Data.Pdf 渲染，macOS、Linux 上通过 IPP 直连本机 CUPS）、`render`（HTML 转 PDF 的接口、`sandbox_html`）、`admin`（桌面 IPC 命令和服务器管理接口共用的命令层）、`logging`（日志初始化和界面用的日志尾巴）、`http`、`server`、`config`、`events`。`crates/server` 是无界面服务器版（`oneosx-print-server`）：管理接口、登录、无头 Chromium 渲染 HTML、内嵌界面资源。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
+- M1–M6 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入，全平台和服务器版，模板、设计器和校准，助手之间转发、云端中转、AirPrint / Mopria 共享、虚拟网络打印机）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机、蓝牙设备、iPhone / 安卓和两台电脑之间验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
+- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧，经 `tunnel` 转进 HTTP 路由）、`tunnel`（蓝牙和中转共用的请求分发：按通道限定可达接口和响应大小）、`relay`（云端中转客户端：WebSocket 连出、端到端加密、中转配对）、`peer`（其他电脑上的助手：配对、转发任务、跟踪对方任务）、`raw_port`（虚拟网络打印机：RAW 端口监听）、`share`（共享为 AirPrint / Mopria 打印机：IPP 服务端、URF 和 PWG 位图解码、mDNS 广播）、`system`（Windows 上是 winspool 和 Windows.Data.Pdf 渲染，macOS、Linux 上通过 IPP 直连本机 CUPS）、`render`（HTML 转 PDF 的接口、`sandbox_html`）、`admin`（桌面 IPC 命令和服务器管理接口共用的命令层）、`logging`（日志初始化和界面用的日志尾巴）、`http`、`server`、`config`、`events`。`crates/server` 是无界面服务器版（`oneosx-print-server`）：管理接口、登录、无头 Chromium 渲染 HTML、内嵌界面资源。`relay/` 是可自行部署的云端中转服务（`oneosx-print-relay`）：无状态转发密文信封、限流、内嵌手机页。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
 - 下面的目录结构是目标形态，表里的模块按里程碑逐个建，没建的模块不要先建空壳。代码和本文件有出入时以代码为准，并在同一个 PR 里更新本文件。
 - 技术选型已确定：桌面外壳用 Tauri 2，界面用 React。要换选型，先改 README 和本文件，再动代码。
 - 项目没有历史包袱。不需要兼容雏形的端口、接口路径或任何旧客户端。
@@ -35,13 +35,13 @@ Cargo.toml        workspace
 crates/agent/     核心库：任务、队列、渲染、指令编码、输出通道、HTTP 服务、配置、共用的管理命令
 crates/server/    无界面服务器版：管理 HTTP 接口、登录、HTML 渲染（无头 Chromium）、内嵌界面
 src-tauri/        桌面外壳：窗口、托盘、开机启动、单实例、IPC 命令、HTML 渲染
-packaging/linux/  服务器版的 systemd 服务文件
+packaging/linux/  服务器版和中转服务的 systemd 服务文件
 ui/               前端：桌面界面和手机端页面
 sdk/js/           浏览器接入用的 JS SDK
-relay/            云端中转的参考实现（M6 才建）
+relay/            云端中转服务（oneosx-print-relay），可自行部署
 ```
 
-依赖方向只有一个：`src-tauri` 和 `crates/server` 依赖 `crates/agent`，反过来不行，两者之间也不互相依赖。`crates/agent` 不依赖任何 GUI 库，必须能脱离外壳单独测试。HTML 转 PDF 由 `crates/agent` 定义接口：桌面版用系统 WebView 实现（Windows 是 WebView2，macOS 是 WKWebView，Linux 是 WebKitGTK），服务器版用无头 Chromium 实现；两者都先经过 `render::sandbox_html`。
+依赖方向只有一个：`src-tauri` 和 `crates/server` 依赖 `crates/agent`，反过来不行，两者之间也不互相依赖。`relay/` 不依赖任何 crate，只通过协议和助手交互（协议定义在 `crates/agent/src/relay/`，SDK 的实现在 `sdk/js/src/relay.ts`，两边改动必须同步）。`crates/agent` 不依赖任何 GUI 库，必须能脱离外壳单独测试。HTML 转 PDF 由 `crates/agent` 定义接口：桌面版用系统 WebView 实现（Windows 是 WebView2，macOS 是 WKWebView，Linux 是 WebKitGTK），服务器版用无头 Chromium 实现；两者都先经过 `render::sandbox_html`。
 
 `crates/agent` 内部按职责分模块：
 
@@ -56,7 +56,11 @@ relay/            云端中转的参考实现（M6 才建）
 | `transport` | 输出通道：系统打印队列（`system`：winspool 或 CUPS）、RAW TCP（`net`）、IPP（`ipp`） |
 | `discovery` | 局域网打印机发现（mDNS） |
 | `http` | 网络接入：axum 路由、来源授权、令牌、跨域、事件推送 |
-| `bluetooth` | 蓝牙接入：助手作为外设提供服务，分帧接收请求，转进和 HTTP 相同的路由 |
+| `bluetooth` | 蓝牙接入：助手作为外设提供服务，分帧接收请求，经 `tunnel` 转进和 HTTP 相同的路由 |
+| `relay` | 云端中转：助手连出到中转服务，解密请求后经 `tunnel` 转进和 HTTP 相同的路由 |
+| `peer` | 其他电脑上的助手：配对、转发任务、跟踪对方任务 |
+| `share` | 共享为 AirPrint / Mopria 打印机：IPP 服务端、mDNS 广播 |
+| `raw_port` | 虚拟网络打印机：监听 RAW 端口，收到的字节作为原始指令任务 |
 | `config` | 配置的读写和默认值 |
 
 任务的处理路径由内容类型和打印机类型决定，只有下面这几种，不要新增旁路：
@@ -67,6 +71,7 @@ relay/            云端中转的参考实现（M6 才建）
 | 文档（PDF、图片、HTML） | 有驱动的系统打印机 | HTML 经 `render` 转成 PDF，后端渲染并输出到驱动，随后跟踪系统打印队列到 `printed` |
 | 文档、标签模板 | RAW TCP 网络打印机，或以原始方式使用的系统打印机 | `render` 出位图（模板跳过），`encode` 成指令，进 `transport` |
 | 文档 | IPP 网络打印机 | 打印机支持该格式时直接进 `transport`，否则先 `render` 成它支持的格式 |
+| 任意 | 其他电脑助手上的打印机 | 原请求原样转发给那台电脑的助手（`peer`，幂等键是本机任务 ID），由它渲染、编码和校准，本机只跟踪对方任务 |
 
 ## 硬性约束
 
@@ -105,7 +110,7 @@ relay/            云端中转的参考实现（M6 才建）
 - `submitted` 表示输出通道已接收，`printed` 表示已出纸。两者不能混用，界面和接口文案也要区分。拿不到出纸结果的通道（多数 RAW TCP 打印机）停在 `submitted`。
 - 客户端超时或断开后，尚未送出的任务必须取消。不能出现“告诉客户端失败，随后又打印出来”的情况。
 - 带相同幂等键的重复请求返回同一个任务，不重复出纸。
-- 所有接入通道（HTTP、蓝牙、中转）进入同一个任务模型、同一套授权和同一条队列，不能有绕过它们的旁路。
+- 所有接入通道（HTTP、蓝牙、中转、共享打印、虚拟网络打印机）进入同一个任务模型、同一套授权和同一条队列，不能有绕过它们的旁路。
 - 蓝牙接入的分块传输必须校验完整性。传输中断或校验失败的任务不进入队列。
 
 打印机配置：
@@ -118,11 +123,13 @@ relay/            云端中转的参考实现（M6 才建）
 
 - 浏览器请求按 `Origin` 判断来源。新来源必须由用户在桌面界面上确认后才进入白名单，授权可以撤销。不使用 `Access-Control-Allow-Origin: *`。探活接口例外：它回显请求的 `Origin`，以便 SDK 在授权前找到助手。
 - 需要授权的接口必须校验 `Host` 头，只接受回环地址和本机地址，防止 DNS 重绑定攻击。
+- 共享打印（AirPrint / Mopria）是例外：`/ipp/print/<打印机 ID>` 不用令牌和来源授权，用户在桌面界面上把某台打印机设为共享就是授权，且只在局域网访问开启时对已共享的打印机应答，其余一律回 IPP `client-error-not-found`。它的 `Host` 头只接受 IP 字面量、`localhost` 和 `*.local`（mDNS 名称），其余回 403。任务以 `shared` 来源进入同一条队列。
 - 蓝牙设备同样需要在桌面界面上确认后才能提交任务。
-- 经中转的任务内容端到端加密，密钥在配对时由助手和客户端直接约定。中转服务只转发密文。
+- 虚拟网络打印机（RAW 端口）只能由用户在管理界面添加，默认只监听 `127.0.0.1`；允许局域网的端口只在局域网访问开启时监听。收到的字节作为原始指令任务原样进入同一条队列，不能监听助手自己的 HTTP 端口。
+- 经中转的任务内容端到端加密，密钥在配对时由助手和客户端直接约定（ECDH P-256、HKDF-SHA256、AES-256-GCM），之后每台设备一把密钥，请求带时间戳和防重放 ID。中转服务只转发密文，不保存任何状态。
 - 非浏览器客户端使用访问令牌。令牌首次启动时随机生成，比较时用常数时间算法。
 - 管理操作（改设置、管理授权、重置令牌、开机启动、退出）在桌面版只走 Tauri IPC，不提供 HTTP 接口。唯一的例外是服务器版的 `/admin/api`：必须登录（Argon2id 密码、HttpOnly + SameSite=Strict 会话 Cookie），每个请求带 `X-Oneosx-Admin` 头，失败次数限速，永远不经蓝牙暴露。
-- 无需授权的接口只有探活，返回内容不包含主机名、网卡地址和打印机名。
+- 无需授权的接口只有探活（以及上面已共享打印机的 IPP 接口和它的图标 `/ipp/icon.png`），探活返回内容不包含主机名、网卡地址和打印机名。
 - 助手不替任务抓取远程地址。HTML 内容由任务直接携带。
 - 添加、修改、删除打印机是管理操作，只走 IPC（服务器版走登录后的管理接口）。任务不能携带目标地址，助手只连接配置里已有的打印机，否则网页可以借助手向局域网任意主机发数据。
 - 渲染任务 HTML 的 WebView 与界面的 WebView 隔离，不拥有任何 IPC 权限。
@@ -205,6 +212,7 @@ pnpm tauri build --no-bundle     # Windows 单文件 exe
 pnpm tauri build --target universal-apple-darwin --bundles app   # macOS 通用版 .app
 pnpm tauri build --bundles appimage                               # Linux AppImage
 cargo build --release --bin oneosx-print-server                   # 服务器版（先 pnpm --dir ui build）
+cargo build --release --bin oneosx-print-relay                    # 云端中转服务（先 pnpm --dir ui build）
 ONEOSX_TEST_HTML_RENDER=1 cargo test -p oneosx-print-agent-desktop --test html_render   # 真实 HTML 渲染，Linux 上套 xvfb-run -a
 ```
 

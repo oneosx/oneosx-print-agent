@@ -110,7 +110,7 @@ function PageContent({ page, onNavigate }: { page: Page; onNavigate: (page: Page
       {page === "overview" && <OverviewPage onNavigate={onNavigate} />}
       {page === "printers" && <PrintersPage />}
       {page === "jobs" && <JobsPage />}
-      {page === "access" && <AccessPage />}
+      {page === "access" && <AccessPage onNavigate={onNavigate} />}
       {page === "logs" && <LogsPage />}
       {page === "help" && <HelpPage onNavigate={onNavigate} />}
       {page === "settings" && <SettingsPage />}

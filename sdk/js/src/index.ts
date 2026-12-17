@@ -6,7 +6,9 @@
  * approve the page's origin. Pages with a fallback agent pass `endpoints` in
  * order of preference. Paired devices pass `baseUrl` and the token from
  * `pair()` instead. Phones without network access to the agent use
- * `pairBluetooth()` and `connectBluetooth()`.
+ * `pairBluetooth()` and `connectBluetooth()`. Phones and backends outside the
+ * agent's network pair with `pairRelay()` and pass the credentials to
+ * `connect({ relay })`, which reaches the agent through its cloud relay.
  */
 
 export {
@@ -32,6 +34,8 @@ export type {
   ReconnectOptions,
   SubscribeHandlers,
 } from "./client";
+export { parseRelayLink, pairRelay } from "./relay";
+export type { RelayCredentials, RelayLink, RelayPairOptions } from "./relay";
 export { connectBluetooth, pairBluetooth } from "./bluetooth";
 export type {
   BluetoothAgent,

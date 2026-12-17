@@ -74,7 +74,12 @@ export type AgentErrorCode =
   | "design_busy"
   | "admin_auth_failed"
   | "rate_limited"
-  | "setup_code_invalid";
+  | "setup_code_invalid"
+  | "relay_offline"
+  | "relay_timeout"
+  | "relay_not_configured"
+  | "request_expired"
+  | "peer_unauthorized";
 
 /** Mirrors `AgentError` in `crates/agent/src/error.rs`. */
 export interface AgentError {
@@ -347,8 +352,8 @@ export type SpoolerJobStatus =
 /** Mirrors `PrinterKind` in `crates/agent` (`Printer::kind`). */
 export type PrinterKind = "system" | "network";
 
-/** Mirrors `NetworkProtocol` in `crates/agent` (network printers). */
-export type NetworkProtocol = "raw" | "ipp" | "ipps";
+/** Mirrors `NetworkProtocol` in `crates/agent` (network printers). `agent`: a printer of another computer's agent. */
+export type NetworkProtocol = "raw" | "ipp" | "ipps" | "agent";
 
 /** Mirrors `Printer` in `crates/agent` (contract §2). */
 export interface Printer {
@@ -359,10 +364,60 @@ export interface Printer {
   isDefault: boolean;
   status: PrinterStatus;
   profile: PrinterProfile;
-  /** `host:port`, network printers only (IPC only, never over HTTP). */
+  /** `host:port`, network printers only (for `agent`: the other computer's agent). IPC only, never over HTTP. */
   address?: string;
   /** Network printers only. */
   protocol?: NetworkProtocol;
+  /** Shared on the LAN as an AirPrint / Mopria printer (active only while LAN access runs). IPC only; absent when false. */
+  shared?: boolean;
+}
+
+/** Mirrors `PeerPrinter` in `crates/agent`: a printer offered by another computer's agent. */
+export interface PeerPrinter {
+  /** The other agent's printer id. */
+  id: string;
+  name: string;
+  status: PrinterStatus;
+  /** Already added here. */
+  added: boolean;
+}
+
+/** Mirrors `PeerConnection` in `crates/agent`. */
+export interface PeerConnection {
+  /** Local peer id (`peer-` + 16 hex). */
+  peer: string;
+  /** `host:port` of the other agent. */
+  address: string;
+  printers: PeerPrinter[];
+}
+
+/** Mirrors `NewRawPort` in `crates/agent`. */
+export interface NewRawPort {
+  port: number;
+  /** Target printer id. */
+  printer: string;
+  /** `false`: 127.0.0.1 only; `true`: all interfaces while LAN access runs. */
+  lan: boolean;
+}
+
+/** Mirrors `RawPortState` in `crates/agent` (internally tagged `state`). */
+export type RawPortState =
+  | { state: "listening" }
+  /** A LAN port while LAN access is off. */
+  | { state: "inactive" }
+  | { state: "failed"; error: AgentError };
+
+/** Mirrors `RawPort` in `crates/agent`: a virtual RAW (port 9100 style) printer. */
+export interface RawPort {
+  /** `raw-` + 16 hex. */
+  id: string;
+  port: number;
+  /** Target printer id. */
+  printer: string;
+  /** `null` when the printer no longer exists. */
+  printerName: string | null;
+  lan: boolean;
+  status: RawPortState;
 }
 
 /** Mirrors `HiddenPrinter` in `crates/agent`: a system printer hidden from the agent. */
@@ -395,7 +450,8 @@ export interface DiscoveredPrinter {
   /** IPv4 address when known, else a host name. */
   host: string;
   port: number;
-  protocol: NetworkProtocol;
+  /** Discovery finds printers, never other agents. */
+  protocol: Exclude<NetworkProtocol, "agent">;
   /** IPP resource path with a leading `/` (TXT `rp`). */
   path?: string;
   /** Make and model (TXT `ty`). */
@@ -440,7 +496,11 @@ export type ContentType = "raw" | "text" | "label" | "pdf" | "image" | "html" | 
 export type Source =
   | { kind: "origin"; origin: string }
   | { kind: "device"; deviceId: string; deviceName: string }
-  | { kind: "local" };
+  | { kind: "local" }
+  /** AirPrint / Mopria client on the LAN. */
+  | { kind: "shared"; client: string }
+  /** Bytes received on a virtual RAW port. */
+  | { kind: "rawPort"; port: number; client: string };
 
 /** Mirrors `JobRecord` in `crates/agent` (contract §1). */
 export interface JobRecord {
@@ -774,6 +834,32 @@ export interface Device {
   id: string;
   name: string;
   pairedAt: string;
+  /** Paired over the cloud relay; absent when false. */
+  relay?: boolean;
+}
+
+/** Mirrors `RelayStatus` in `crates/agent` (internally tagged `state`). */
+export type RelayStatus =
+  | { state: "off" }
+  | { state: "connecting" }
+  | { state: "connected"; agentId: string }
+  /** Last connection error; it keeps retrying. */
+  | { state: "failed"; error: AgentError };
+
+/** Mirrors `RelayInfo` in `crates/agent`. */
+export interface RelayInfo {
+  /** Relay base URL, e.g. `https://relay.example.com`. */
+  url: string | null;
+  enabled: boolean;
+  status: RelayStatus;
+}
+
+/** Mirrors `RelayPairing` in `crates/agent`. */
+export interface RelayPairing {
+  /** `{base}/m/#relay={agentId}&code={code}&key={agentPub}`, also the QR content. */
+  link: string;
+  qrSvg: string;
+  expiresAt: string;
 }
 
 /** Mirrors `Pairing` in `crates/agent`. */
@@ -878,6 +964,8 @@ export type AgentEvent =
   | { type: "origins"; origins: ApprovedOrigin[] }
   | { type: "settings"; settings: AgentSettings }
   | { type: "bluetooth"; bluetooth: BluetoothStatus }
+  | { type: "relay"; relay: RelayInfo }
+  | { type: "rawPorts"; ports: RawPort[] }
   | { type: "update"; update: UpdateStatus }
   | { type: "designRequested"; request: DesignRequest }
   | { type: "designEnded"; id: string };
@@ -1057,6 +1145,55 @@ export function createPairing(): Promise<Pairing> {
 
 export async function revokeDevice(id: string): Promise<void> {
   await call<null>("revoke_device", { id });
+}
+
+/**
+ * Pairs with another computer's agent from the link of its pairing dialog
+ * (`http://<ip>:<port>/m/#pair=<code>`) and lists its printers.
+ */
+export function connectPeer(link: string): Promise<PeerConnection> {
+  return call("connect_peer", { link });
+}
+
+/** The printers of an already paired computer. */
+export function peerPrinters(peer: string): Promise<PeerConnection> {
+  return call("peer_printers", { peer });
+}
+
+/** Adds printers of a paired computer (protocol `agent`). */
+export function addPeerPrinters(peer: string, printers: string[]): Promise<Printer[]> {
+  return call("add_peer_printers", { peer, printers });
+}
+
+export function getRelay(): Promise<RelayInfo> {
+  return call("get_relay");
+}
+
+/** `url`: `https://host[:port][/path]`; `null` clears it. */
+export function setRelay(url: string | null, enabled: boolean): Promise<RelayInfo> {
+  return call("set_relay", { url, enabled });
+}
+
+/** Rejects with `relay_not_configured` unless the relay is connected. */
+export function createRelayPairing(): Promise<RelayPairing> {
+  return call("create_relay_pairing");
+}
+
+/** Shares a printer on the LAN as an AirPrint / Mopria printer, or stops. */
+export function setPrinterShared(id: string, shared: boolean): Promise<Printer> {
+  return call("set_printer_shared", { id, shared });
+}
+
+export function listRawPorts(): Promise<RawPort[]> {
+  return call("list_raw_ports");
+}
+
+export function addRawPort(port: NewRawPort): Promise<RawPort> {
+  return call("add_raw_port", { port });
+}
+
+export async function removeRawPort(id: string): Promise<void> {
+  await call<null>("remove_raw_port", { id });
 }
 
 export function getSettings(): Promise<Settings> {

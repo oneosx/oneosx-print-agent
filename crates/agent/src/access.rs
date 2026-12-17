@@ -59,6 +59,9 @@ pub struct Device {
     pub id: String,
     pub name: String,
     pub paired_at: String,
+    /// Paired over the cloud relay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,12 +100,33 @@ struct PendingPairing {
     expires: Instant,
 }
 
+/// A relay pairing link waiting for its pair envelope.
+struct PendingRelayPairing {
+    /// `pairingId` of the code.
+    id: String,
+    code: String,
+    /// The agent's ephemeral key of this pairing.
+    key: crate::relay::crypto::AgentKey,
+    expires: Instant,
+}
+
+impl std::fmt::Debug for PendingRelayPairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The code and the key are secrets.
+        f.debug_struct("PendingRelayPairing")
+            .field("id", &self.id)
+            .field("expires", &self.expires)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Volatile access state; approved origins and devices live in the config.
 #[derive(Debug, Default)]
 pub(crate) struct AccessState {
     pending: Vec<PendingRequest>,
     denials: HashMap<String, Instant>,
     pairings: Vec<PendingPairing>,
+    relay_pairings: Vec<PendingRelayPairing>,
 }
 
 /// `Host` must be an IP literal or `localhost`, optionally with a port, so a
@@ -220,7 +244,7 @@ fn normalize_device_name(name: Option<&str>) -> Result<String, AgentError> {
     Ok(name.to_owned())
 }
 
-fn qr_svg(url: &str) -> Result<String, AgentError> {
+pub(crate) fn qr_svg(url: &str) -> Result<String, AgentError> {
     let code = QrCode::new(url.as_bytes()).map_err(|err| {
         AgentError::new(ErrorCode::Internal, format!("cannot build QR code: {err}"))
     })?;
@@ -236,6 +260,7 @@ fn public_device(device: &StoredDevice) -> Device {
         id: device.id.clone(),
         name: device.name.clone(),
         paired_at: device.paired_at.clone(),
+        relay: device.relay_key.is_some(),
     }
 }
 
@@ -502,6 +527,7 @@ impl Inner {
             }
             Ok(())
         })?;
+        self.relay.forget_device(id);
         tracing::info!(device = %id, "device revoked");
         self.emit(Event::Devices {
             devices: self.devices(),
@@ -618,23 +644,102 @@ impl Inner {
             };
             access.pairings.remove(index);
         }
+        self.add_device(name, None)
+    }
+
+    /// Stores a newly paired device with a fresh token; `relay_key` for
+    /// devices paired over the relay. `name` must be normalized.
+    fn add_device(
+        &self,
+        name: String,
+        relay_key: Option<String>,
+    ) -> Result<(String, Device), AgentError> {
         let token = ids::device_token()?;
         let device = StoredDevice {
             id: ids::device_id()?,
             name,
             paired_at: clock::now(),
             token_sha256: ids::sha256_hex(token.as_bytes()),
+            relay_key,
         };
         let public = public_device(&device);
         self.update_config(|config| {
             config.devices.push(device);
             Ok(())
         })?;
-        tracing::info!(device = %public.id, name = %public.name, "device paired");
+        tracing::info!(device = %public.id, name = %public.name, relay = public.relay, "device paired");
         self.emit(Event::Devices {
             devices: self.devices(),
         });
         Ok((token, public))
+    }
+
+    /// Pairs a device over the relay (its pair envelope decrypted): like
+    /// [`Self::pair`] plus the device's relay key.
+    ///
+    /// Errors: `bad_request` (device name).
+    pub(crate) fn pair_relay_device(
+        &self,
+        device_name: Option<&str>,
+        relay_key: String,
+    ) -> Result<(String, Device), AgentError> {
+        let name = normalize_device_name(device_name)?;
+        self.add_device(name, Some(relay_key))
+    }
+
+    /// The relay key of a paired device, if it was paired over the relay.
+    pub(crate) fn relay_device_key(&self, id: &str) -> Option<String> {
+        lock(&self.config)
+            .devices
+            .iter()
+            .find(|device| device.id == id)
+            .and_then(|device| device.relay_key.clone())
+    }
+
+    /// A fresh relay pairing: its code, the agent's public key for it and
+    /// the RFC 3339 expiry. At most [`MAX_PAIRINGS`] stay outstanding.
+    pub(crate) fn issue_relay_pairing(&self) -> Result<(String, Vec<u8>, String), AgentError> {
+        let code = ids::pairing_code()?;
+        let key = crate::relay::crypto::AgentKey::generate()?;
+        let public = key.public().to_vec();
+        let expires_at = clock::rfc3339(SystemTime::now() + PAIRING_TTL);
+        let mut access = lock(&self.access);
+        let now = Instant::now();
+        access.relay_pairings.retain(|p| p.expires > now);
+        if access.relay_pairings.len() >= MAX_PAIRINGS {
+            access.relay_pairings.remove(0);
+        }
+        access.relay_pairings.push(PendingRelayPairing {
+            id: crate::relay::crypto::pairing_id(&code),
+            code: code.clone(),
+            key,
+            expires: now + PAIRING_TTL,
+        });
+        Ok((code, public, expires_at))
+    }
+
+    /// Removes the outstanding relay pairing `pairing_id` (single use) and
+    /// returns its code and key.
+    pub(crate) fn take_relay_pairing(
+        &self,
+        pairing_id: &str,
+    ) -> Option<(String, crate::relay::crypto::AgentKey)> {
+        let mut access = lock(&self.access);
+        let now = Instant::now();
+        access.relay_pairings.retain(|p| p.expires > now);
+        let mut index = None;
+        for (i, pairing) in access.relay_pairings.iter().enumerate() {
+            if bool::from(pairing.id.as_bytes().ct_eq(pairing_id.as_bytes())) {
+                index = Some(i);
+            }
+        }
+        let pairing = access.relay_pairings.remove(index?);
+        Some((pairing.code, pairing.key))
+    }
+
+    /// Forgets outstanding relay pairings (the relay stopped or moved).
+    pub(crate) fn clear_relay_pairings(&self) {
+        lock(&self.access).relay_pairings.clear();
     }
 
     /// Forgets outstanding pairing codes (LAN and Bluetooth access are off).

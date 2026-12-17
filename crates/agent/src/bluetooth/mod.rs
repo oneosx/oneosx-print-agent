@@ -17,11 +17,6 @@ use crate::error::{AgentError, ErrorCode};
     not(any(target_os = "macos", target_os = "linux", windows)),
     allow(dead_code)
 )]
-mod dispatch;
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", windows)),
-    allow(dead_code)
-)]
 mod frame;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -115,7 +110,10 @@ pub fn start(
         // The Linux peripheral runs its D-Bus connection on the runtime.
         #[cfg(target_os = "linux")]
         let spawner = runtime.clone();
-        let hub = session::Hub::new(runtime, dispatch::Dispatcher::new(router));
+        let hub = session::Hub::new(
+            runtime,
+            crate::tunnel::Dispatcher::new(router, &crate::tunnel::BLUETOOTH),
+        );
         on_status(BluetoothStatus::Starting);
         #[cfg(target_os = "linux")]
         let peripheral = platform::Peripheral::start(hub, &spawner, name, pairing, on_status)?;

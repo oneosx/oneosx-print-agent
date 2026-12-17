@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "スマホで QR コードを読み取る",
   pairRevoked: "許可が無効になりました。もう一度読み取ってください。",
   pairFailed: "ペアリングに失敗しました：{error}",
+  pairInvalid: "QR コードが無効です。もう一度読み取ってください。",
   resumePairing: "前回のペアリングを使用",
 
   connectFailedTitle: "プリントエージェントに接続できません",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "システムに合わせる（{language}）",
   unpair: "ペアリング解除",
   unpairConfirm: "解除すると、もう一度読み取りが必要です。解除しますか？",
+  viaRelay: "クラウド中継で接続中",
 
   statusConnecting: "接続中",
   statusLive: "接続済み",

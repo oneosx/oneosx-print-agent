@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "Scan the QR code",
   pairRevoked: "Access expired. Scan again.",
   pairFailed: "Pairing failed: {error}",
+  pairInvalid: "This QR code isn't valid. Scan again.",
   resumePairing: "Use previous pairing",
 
   connectFailedTitle: "Can't reach the agent",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "System ({language})",
   unpair: "Unpair",
   unpairConfirm: "You'll need to scan again to print. Unpair?",
+  viaRelay: "Connected via cloud relay",
 
   statusConnecting: "Connecting",
   statusLive: "Connected",

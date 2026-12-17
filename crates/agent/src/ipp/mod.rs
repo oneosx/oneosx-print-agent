@@ -6,11 +6,11 @@
 //! first use: [`probe`] reports the certificate fingerprint, later calls
 //! refuse any other certificate (`tls_pin_mismatch`).
 
-mod codec;
+pub(crate) mod codec;
 #[cfg(unix)]
 pub(crate) mod cups;
 mod http;
-mod printer;
+pub(crate) mod printer;
 mod pwg;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -20,7 +20,7 @@ use std::io::Cursor;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use self::codec::{Attribute, Group, Message, Value, group};
 use self::http::{Body, BodyWriter, Connection};
@@ -123,17 +123,18 @@ pub fn print_document(
     let (attributes, _, version) = printer_attributes(target)?;
     let plan = plan_document(&attributes, document, settings)?;
     tracing::debug!(format = plan.format(), "sending a document over IPP");
-    let request = print_job_request(target, version, document_name, plan.format(), plan.job);
-    let (response, pages) = match plan.payload {
+    let format = plan.format();
+    let request = print_job_request(target, version, document_name, format, plan.job);
+    let (response, pages) = retry_busy(|| match &plan.payload {
         Payload::Bytes { data, pages, .. } => {
-            let data: &[u8] = match &data {
+            let data: &[u8] = match data {
                 Data::Original => match document {
                     Document::Pdf(bytes) | Document::Image(bytes) => bytes,
                 },
                 Data::Converted(bytes) => bytes,
             };
             let (response, _) = exchange(target, http::PRINT_TIMEOUT, &request, Body::Bytes(data))?;
-            (response, pages)
+            Ok((response, *pages))
         }
         Payload::Raster {
             setup,
@@ -144,9 +145,9 @@ pub fn print_document(
                 writer.write(pwg::SYNC)?;
                 let mut index = 0;
                 let mut encoded = Vec::new();
-                pages = crate::raster::render_pages(document, &raster, &mut |page| {
+                pages = crate::raster::render_pages(document, raster, &mut |page| {
                     encoded.clear();
-                    pwg::encode_page(&setup, index, &page, &mut encoded);
+                    pwg::encode_page(setup, index, &page, &mut encoded);
                     index += 1;
                     writer.write(&encoded)
                 })?;
@@ -158,9 +159,9 @@ pub fn print_document(
                 &request,
                 Body::Stream(&mut produce),
             )?;
-            (response, Some(pages))
+            Ok((response, Some(pages)))
         }
-    };
+    })?;
     check_status(&response)?;
     Ok((job_id(&response)?, pages))
 }
@@ -181,7 +182,10 @@ fn print_bytes(
     let mut version = IPP_2_0;
     loop {
         let request = print_job_request(target, version, document_name, format, Vec::new());
-        let (response, _) = exchange(target, http::PRINT_TIMEOUT, &request, Body::Bytes(data))?;
+        let (response, ()) = retry_busy(|| {
+            let (response, _) = exchange(target, http::PRINT_TIMEOUT, &request, Body::Bytes(data))?;
+            Ok((response, ()))
+        })?;
         if response.code == STATUS_VERSION_NOT_SUPPORTED && version == IPP_2_0 {
             version = IPP_1_1;
             continue;
@@ -443,6 +447,47 @@ fn printer_attributes(target: &IppTarget) -> Result<Answer<PrinterAttributes>, A
         })?;
     check_status(&response)?;
     Ok((PrinterAttributes::from_message(&response), pin, version))
+}
+
+/// Answers of a printer that prints one job at a time (or is briefly
+/// unable to take one): service-unavailable, temporary-error, busy. The job
+/// was not accepted, so sending it again cannot print it twice.
+const BUSY_STATUSES: [u16; 3] = [0x0502, 0x0505, 0x0507];
+#[cfg(not(test))]
+const BUSY_FIRST_DELAY: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const BUSY_FIRST_DELAY: Duration = Duration::from_millis(10);
+#[cfg(not(test))]
+const BUSY_MAX_DELAY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const BUSY_MAX_DELAY: Duration = Duration::from_millis(40);
+/// How long a busy printer is retried before the job fails with its answer.
+#[cfg(not(test))]
+const BUSY_RETRY_LIMIT: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const BUSY_RETRY_LIMIT: Duration = Duration::from_millis(300);
+
+/// Runs a `Print-Job` exchange until the printer stops answering busy
+/// ([`BUSY_STATUSES`]), with backoff, for up to [`BUSY_RETRY_LIMIT`]; then
+/// returns the last answer. Blocking.
+fn retry_busy<T>(
+    mut send: impl FnMut() -> Result<(Message, T), AgentError>,
+) -> Result<(Message, T), AgentError> {
+    let started = Instant::now();
+    let mut delay = BUSY_FIRST_DELAY;
+    loop {
+        let (response, extra) = send()?;
+        if !BUSY_STATUSES.contains(&response.code) || started.elapsed() + delay > BUSY_RETRY_LIMIT {
+            return Ok((response, extra));
+        }
+        tracing::info!(
+            status = %status_name(response.code),
+            delay_ms = delay.as_millis(),
+            "the printer is busy; sending the job again"
+        );
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(BUSY_MAX_DELAY);
+    }
 }
 
 /// Successful status codes are 0x0000..=0x00FF.

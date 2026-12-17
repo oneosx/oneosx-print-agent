@@ -1,6 +1,7 @@
 import { encodeBase64 } from "./base64";
 import { API_VERSION, DEFAULT_PORTS, SERVICE_NAME } from "./constants";
 import { PrintAgentError, type ErrorCode } from "./errors";
+import { RelayTransport, type RelayCredentials } from "./relay";
 import { SseParser, type SseEvent } from "./sse";
 import type {
   Capabilities,
@@ -33,6 +34,11 @@ export interface ConnectOptions {
   timeoutMs?: number;
   /** Device token from `pair()`: requests use bearer auth and no authorize step runs. */
   token?: string;
+  /**
+   * Credentials from `pairRelay()`: reach the agent through its cloud relay, end-to-end encrypted.
+   * Exclusive with `baseUrl`, `endpoints` and `token`; probing options do not apply.
+   */
+  relay?: RelayCredentials;
   /**
    * Without a token, ask the agent to approve this page's origin (`POST /authorize`). The first
    * time this waits until the operator answers the desktop prompt (up to 120 s). Default true.
@@ -95,8 +101,8 @@ export interface DoneOptions {
 
 export interface Agent {
   /**
-   * The agent in use: its HTTP address, or `bluetooth:<device id>` for an agent reached over
-   * Bluetooth. Changes only in `reconnect()`.
+   * The agent in use: its HTTP address, `bluetooth:<device id>` for an agent reached over
+   * Bluetooth, or `relay:<agent id>` through a cloud relay. Changes only in `reconnect()`.
    */
   readonly endpoint: string;
   readonly version: string;
@@ -106,7 +112,7 @@ export interface Agent {
    * their job. Over Bluetooth, re-establishes the link to the same device.
    *
    * Nothing is ever resubmitted to another agent: a job that may have reached one agent printing
-   * again on another would print twice.
+   * again on another would print twice. Through a relay, re-reads the same agent's version.
    *
    * @throws {PrintAgentError} like `connect()`; the current agent then stays in use.
    */
@@ -125,14 +131,14 @@ export interface Agent {
   preview(request: PrintRequest, options?: PreviewOptions): Promise<Preview>;
   /**
    * Page 1 of a printed job as a PNG (longest side 320 px), when `record.thumbnail` is true. Not
-   * available over Bluetooth.
+   * available over Bluetooth or a relay.
    *
    * @throws {PrintAgentError} `output_unavailable` when none is kept; `job_not_found`.
    */
   jobThumbnail(id: string): Promise<Blob>;
   /**
    * The exact bytes sent to the printer (`record.output`): commands (`application/octet-stream`), a
-   * PDF or the image. Kept for the latest 20 jobs. Not available over Bluetooth.
+   * PDF or the image. Kept for the latest 20 jobs. Not available over Bluetooth or a relay.
    *
    * @throws {PrintAgentError} `output_unavailable` when none is kept; `job_not_found`.
    */
@@ -140,7 +146,7 @@ export interface Agent {
   /**
    * Opens the template designer on the agent's computer and resolves with the template once the
    * operator saves it. Waits as long as the operator works (up to 2 h). Only for web pages the
-   * operator authorized, not over Bluetooth or with a device token.
+   * operator authorized, not over Bluetooth, a relay or with a device token.
    *
    * @throws {PrintAgentError} `design_canceled` when the operator closes it without saving;
    * `design_busy` while another page is designing; `design_unavailable` on the server edition;
@@ -152,7 +158,7 @@ export interface Agent {
   job(id: string): Promise<Job>;
   /**
    * Live job and printer events over one shared connection. Returns the unsubscribe function.
-   * Bluetooth carries no events, so there it polls every 2 s while anyone subscribes.
+   * Bluetooth and relays carry no events, so there it polls every 2 s while anyone subscribes.
    */
   subscribe(handlers: SubscribeHandlers): () => void;
 }
@@ -172,7 +178,7 @@ export interface Job {
    * still print is never reported as failed. Network hiccups while waiting are retried.
    *
    * Follows the event stream while `subscribe()` is active, else polls every 500 ms (every 2 s
-   * over Bluetooth).
+   * over Bluetooth or a relay).
    */
   done(options?: DoneOptions): Promise<JobRecord>;
   /** Cancels a queued job; throws `job_not_cancelable` once it is being sent or finished. */
@@ -182,6 +188,8 @@ export interface Job {
 const POLL_INTERVAL_MS = 500;
 /** Bluetooth links are slow and shared; poll them gently. */
 export const BLUETOOTH_POLL_INTERVAL_MS = 2_000;
+/** Every relayed request is a round trip through the internet and counts against the relay's rate limit. */
+const RELAY_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_DONE_TIMEOUT_MS = 60_000;
 const RECONNECT_MIN_MS = 500;
 const RECONNECT_MAX_MS = 30_000;
@@ -196,10 +204,22 @@ const MAX_TIMER_MS = 2_147_483_647;
  * the agent binds the first free one. All addresses are checked at once, so a dead one costs at
  * most `timeoutMs`.
  *
+ * With `relay` it talks to the paired agent through its cloud relay instead.
+ *
  * @throws {PrintAgentError} `agent_not_found` when nothing answers as the agent; authorization
- * errors (`origin_denied`, `authorization_timeout`, …) from the authorize step.
+ * errors (`origin_denied`, `authorization_timeout`, …) from the authorize step; through a relay
+ * `relay_offline`, `relay_timeout`, `unauthorized` (device revoked) or `request_expired` (this
+ * device's clock is off by more than 5 minutes).
  */
 export async function connect(options: ConnectOptions = {}): Promise<Agent> {
+  if (options.relay !== undefined) {
+    if (options.baseUrl !== undefined || options.endpoints !== undefined || options.token !== undefined) {
+      throw new TypeError("Pass relay credentials without baseUrl, endpoints or token.");
+    }
+    options.signal?.throwIfAborted();
+    const transport = await RelayTransport.open(options.relay, options.fetch ?? globalThis.fetch.bind(globalThis));
+    return new RelayAgentClient(transport, await transport.version(options.signal));
+  }
   const locator = new Locator(options);
   const found = await locator.find(options.signal);
   const http = await locator.open(found.endpoint, options.signal);
@@ -435,7 +455,26 @@ export function isObject(value: unknown): value is Record<string, unknown> {
 function isRetryable(error: unknown): boolean {
   return (
     error instanceof PrintAgentError &&
-    (error.code === "network_error" || (error.status !== undefined && error.status >= 500))
+    (error.code === "network_error" ||
+      error.code === "relay_offline" ||
+      error.code === "relay_timeout" ||
+      (error.status !== undefined && error.status >= 500))
+  );
+}
+
+/**
+ * Client errors (revoked token, denied origin) that do not heal by retrying. A relay reports an
+ * agent that is not connected with 404 `relay_offline`, which heals once the agent is back.
+ */
+function isPermanent(error: PrintAgentError): boolean {
+  const status = error.status;
+  return (
+    status !== undefined &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 408 &&
+    status !== 429 &&
+    error.code !== "relay_offline"
   );
 }
 
@@ -605,12 +644,8 @@ class HttpAgentClient extends AgentClient<Http> {
     this.use(found.endpoint, found.version, http, new EventHub(http));
   }
 
-  async preview(request: PrintRequest, options: PreviewOptions = {}): Promise<Preview> {
-    const body = await toWireRequest(request);
-    // A preview never queues, so it has nothing to deduplicate.
-    delete body.idempotencyKey;
-    if (options.maxPages !== undefined) body.maxPages = options.maxPages;
-    return this.transport.json<Preview>("POST", "/preview", { body, signal: options.signal });
+  preview(request: PrintRequest, options: PreviewOptions = {}): Promise<Preview> {
+    return requestPreview(this.transport, request, options);
   }
 
   jobThumbnail(id: string): Promise<Blob> {
@@ -634,6 +669,52 @@ class HttpAgentClient extends AgentClient<Http> {
     });
     return result.template;
   }
+}
+
+/** The agent through its cloud relay; polls like Bluetooth because a relay carries no events. */
+class RelayAgentClient extends AgentClient<RelayTransport> {
+  constructor(transport: RelayTransport, version: string) {
+    super(`relay:${transport.agent}`, version, transport, new PollingHub(transport, RELAY_POLL_INTERVAL_MS));
+  }
+
+  /** Re-reads the agent's version; there is no other agent to choose. */
+  async reconnect(options: ReconnectOptions = {}): Promise<void> {
+    this.use(this.endpoint, await this.transport.version(options.signal));
+  }
+
+  preview(request: PrintRequest, options: PreviewOptions = {}): Promise<Preview> {
+    return requestPreview(this.transport, request, options);
+  }
+
+  jobThumbnail(): Promise<Blob> {
+    return notOverRelay("jobThumbnail");
+  }
+
+  jobOutput(): Promise<Blob> {
+    return notOverRelay("jobOutput");
+  }
+
+  design(): Promise<PrintTemplate> {
+    return notOverRelay("design");
+  }
+}
+
+/**
+ * Methods whose endpoints the agent does not serve through a relay (binary answers, or web pages
+ * only). Rejected here with the code the agent would answer, without sending anything.
+ */
+function notOverRelay(method: string): Promise<never> {
+  return Promise.reject(
+    new PrintAgentError("not_found", `${method}() is not available through the relay; connect on the local network.`),
+  );
+}
+
+async function requestPreview(transport: Transport, request: PrintRequest, options: PreviewOptions): Promise<Preview> {
+  const body = await toWireRequest(request);
+  // A preview never queues, so it has nothing to deduplicate.
+  delete body.idempotencyKey;
+  if (options.maxPages !== undefined) body.maxPages = options.maxPages;
+  return transport.json<Preview>("POST", "/preview", { body, signal: options.signal });
 }
 
 function jobPath(id: string): string {
@@ -725,9 +806,7 @@ class EventHub implements Events {
       if (signal.aborted) return;
       this.#setConnected(false);
       this.#emitError(error);
-      // Client errors (revoked token, denied origin) do not heal by retrying.
-      const status = error.status;
-      if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) return;
+      if (isPermanent(error)) return;
       if (!(await sleep(delay, signal))) return;
       delay = Math.min(delay * 2, RECONNECT_MAX_MS);
     }
@@ -818,7 +897,7 @@ class EventHub implements Events {
 
 /**
  * Polls `GET /printers` and `GET /jobs` while anyone subscribes, for transports without an event
- * stream (Bluetooth). Never `connected`, so `Job.done()` polls on its own.
+ * stream (Bluetooth, relays). Never `connected`, so `Job.done()` polls on its own.
  */
 export class PollingHub implements Events {
   readonly connected = false;
@@ -888,9 +967,7 @@ export class PollingHub implements Events {
             : new PrintAgentError("network_error", "The connection to the print agent dropped.", { cause: caught });
         printersSeen = null;
         this.#emit((handlers) => handlers.error?.(error));
-        // Client errors (revoked token) do not heal by retrying.
-        const status = error.status;
-        if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) return;
+        if (isPermanent(error)) return;
       }
       if (!(await sleep(this.pollIntervalMs, signal))) return;
     }

@@ -315,6 +315,7 @@ mod tests {
             },
             protocol,
             address: None,
+            shared: false,
         }
     }
 

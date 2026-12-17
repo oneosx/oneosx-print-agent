@@ -11,10 +11,10 @@ use tokio::sync::mpsc;
 use tokio::task::{self, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::dispatch::{self, Dispatcher};
 use super::frame::{Frames, Push, Reassembler};
 use crate::agent::lock;
 use crate::error::{AgentError, ErrorCode};
+use crate::tunnel::{self as dispatch, Dispatcher};
 
 /// Largest request message.
 pub(super) const MAX_REQUEST: usize = 2 * 1024 * 1024;
@@ -213,7 +213,10 @@ mod tests {
     impl Client {
         fn new(router: Router) -> Self {
             let (sent, frames) = mpsc::unbounded_channel();
-            let hub = Hub::new(Handle::current(), Dispatcher::new(router));
+            let hub = Hub::new(
+                Handle::current(),
+                Dispatcher::new(router, &dispatch::BLUETOOTH),
+            );
             let link = Arc::new(FakeLink {
                 frame_size: 23,
                 sent,
@@ -222,7 +225,11 @@ mod tests {
             Self {
                 hub,
                 frames,
-                responses: Reassembler::new(dispatch::MAX_RESPONSE, usize::MAX, IDLE_TIMEOUT),
+                responses: Reassembler::new(
+                    dispatch::BLUETOOTH.max_response,
+                    usize::MAX,
+                    IDLE_TIMEOUT,
+                ),
             }
         }
 

@@ -1,13 +1,14 @@
-import { KeyRound, LogOut } from "lucide-react";
-import { useId, useState, type ReactNode, type SubmitEvent } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { ArrowUpRight, KeyRound, LogOut } from "lucide-react";
+import { useId, useState, type MouseEvent, type ReactNode, type SubmitEvent } from "react";
 
-import { changeAdminPassword, logout, serverMode, type SettingsUpdate } from "../api";
+import { changeAdminPassword, logout, serverMode, type RelayInfo, type SettingsUpdate } from "../api";
 import { getStoredLanguage, setStoredLanguage, type Lang } from "../i18n";
 import { t } from "../i18n/desktop";
 import { useAction } from "./hooks";
 import { LANGUAGE_OPTIONS } from "./language";
 import { NewPasswordFields, PasswordInput, validateNewPassword } from "./password";
-import { bluetoothText, bluetoothTone } from "./status";
+import { bluetoothText, bluetoothTone, relayText, relayTone } from "./status";
 import { useStore } from "./store";
 import { THEME_OPTIONS, useThemePreference } from "./theme";
 import { useToast } from "./toast";
@@ -18,6 +19,7 @@ import {
   Dialog,
   ErrorMessage,
   Field,
+  INPUT_CLASS,
   LoadError,
   LoadingRegion,
   PageHeader,
@@ -97,6 +99,8 @@ export function SettingsPage() {
           )}
         </Card>
 
+        <RelayCard />
+
         {/* The app itself. The server has no autostart. */}
         {state.settings && (
           <Card className="divide-y divide-line">
@@ -122,6 +126,139 @@ export function SettingsPage() {
         <InfoCard />
       </div>
     </>
+  );
+}
+
+// Allowed by the desktop capability's opener scope (github.com/oneosx/*).
+const RELAY_DOCS = "https://github.com/oneosx/oneosx-print-agent/blob/main/docs/relay.md";
+
+/** Cloud relay: the agent connects out to it, so pages and phones on the internet can reach it. */
+function RelayCard() {
+  const { state } = useStore();
+  const titleId = useId();
+
+  return (
+    <Card>
+      {state.relayLoad.status === "error" && (
+        <div className="p-5">
+          <LoadError error={state.relayLoad.error} />
+        </div>
+      )}
+      {state.relayLoad.status === "loading" && (
+        <LoadingRegion>
+          <div className="flex flex-col gap-3 px-5 py-4">
+            <Skeleton className="h-4 w-28" />
+            <Skeleton className="h-3.5 w-80 max-w-full" />
+            <Skeleton className="h-9 w-full rounded-lg" />
+          </div>
+        </LoadingRegion>
+      )}
+      {state.relay && <RelayForm key={state.relay.url ?? ""} relay={state.relay} titleId={titleId} />}
+    </Card>
+  );
+}
+
+/** Keyed by the saved URL, so the field follows changes made elsewhere (another admin session). */
+function RelayForm({ relay, titleId }: { relay: RelayInfo; titleId: string }) {
+  const { actions } = useStore();
+  const notify = useToast();
+  const [url, setUrl] = useState(relay.url ?? "");
+  const [submitted, setSubmitted] = useState(false);
+  const save = useAction(actions.setRelay);
+  const descriptionId = useId();
+  const urlId = useId();
+  const urlErrorId = useId();
+
+  const trimmed = url.trim();
+  const changed = trimmed !== (relay.url ?? "");
+  const urlError = trimmed === "" || /^https?:\/\/[^\s/?#]+(\/[^\s?#]*)?$/i.test(trimmed) ? null : t("validationRelayUrl");
+  // Turning it on needs a saved address.
+  const canEnable = relay.url !== null || trimmed !== "";
+
+  const onSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSubmitted(true);
+    if (urlError || !changed) return;
+    // Clearing the address also turns the relay off.
+    void save.run(trimmed || null, trimmed !== "" && relay.enabled);
+  };
+
+  const openDocs = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (serverMode || event.button > 1) return;
+    event.preventDefault();
+    openUrl(event.currentTarget.href).catch((reason: unknown) => {
+      console.warn("cannot open link", reason);
+      notify(t("openLinkFailed"), "error");
+    });
+  };
+
+  return (
+    <div>
+      <Row titleId={titleId} title={t("relayTitle")} description={t("relayDescription")} descriptionId={descriptionId}>
+        <Switch
+          checked={relay.enabled}
+          disabled={save.busy || !canEnable || (submitted && urlError !== null)}
+          labelledBy={titleId}
+          describedBy={descriptionId}
+          onChange={(enabled) => {
+            setSubmitted(true);
+            if (urlError) return;
+            // Saves a typed address together with the switch.
+            void save.run(trimmed || relay.url, enabled);
+          }}
+        />
+      </Row>
+      <form noValidate onSubmit={onSubmit} className="-mt-1 flex flex-col gap-2 px-5 pb-4">
+        <label htmlFor={urlId} className="sr-only">
+          {t("relayUrl")}
+        </label>
+        <div className="flex gap-2">
+          <input
+            id={urlId}
+            className={`${INPUT_CLASS} font-mono`}
+            value={url}
+            placeholder="https://relay.example.com"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={submitted && urlError ? true : undefined}
+            aria-describedby={submitted && urlError ? urlErrorId : undefined}
+            onChange={(e) => {
+              setUrl(e.target.value);
+            }}
+          />
+          <Button type="submit" busy={save.busy && changed} disabled={!changed}>
+            {t("save")}
+          </Button>
+        </div>
+        {submitted && urlError && (
+          <p id={urlErrorId} className="text-xs leading-4 text-danger">
+            {urlError}
+          </p>
+        )}
+        <ErrorMessage error={save.error} detail />
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+          {relay.status.state !== "off" ? (
+            <p role="status" className="flex min-w-0 items-center gap-2 text-[13px] leading-5 text-fg-muted">
+              <StatusDot tone={relayTone(relay.status)} pulse={relay.status.state === "connecting"} />
+              <span className="min-w-0 break-words">{relayText(relay.status)}</span>
+            </p>
+          ) : (
+            <span />
+          )}
+          <a
+            href={RELAY_DOCS}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={openDocs}
+            onAuxClick={openDocs}
+            className="focus-ring inline-flex cursor-default items-center gap-1 rounded text-[13px] text-accent-text hover:underline"
+          >
+            {t("relayDocs")}
+            <ArrowUpRight className="size-3.5" aria-hidden />
+          </a>
+        </div>
+      </form>
+    </div>
   );
 }
 

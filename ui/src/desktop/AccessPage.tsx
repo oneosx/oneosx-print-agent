@@ -1,6 +1,8 @@
 import {
   Bluetooth,
   CircleCheck,
+  Cloud,
+  CloudOff,
   Globe,
   QrCode,
   RefreshCw,
@@ -11,15 +13,17 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
-import type { IpcError, Pairing } from "../api";
+import type { Device, IpcError, Pairing, RelayPairing } from "../api";
 import { serverMode, toIpcError } from "../api";
 import { t } from "../i18n/desktop";
 import { errorText } from "../i18n/errors";
+import type { Page } from "./App";
 import { CopyButton } from "./CopyButton";
 import { formatCountdown, formatDateTime } from "./format";
 import { useAction, useNow } from "./hooks";
 import { useStore, type Load } from "./store";
 import {
+  Badge,
   Button,
   Card,
   ConfirmDialog,
@@ -30,12 +34,13 @@ import {
   LoadingRegion,
   PageHeader,
   Section,
+  SegmentedControl,
   Skeleton,
 } from "./ui";
 
 type Confirm = { kind: "origin"; origin: string } | { kind: "device"; id: string; name: string } | null;
 
-export function AccessPage() {
+export function AccessPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const { state, actions } = useStore();
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [pairing, setPairing] = useState(false);
@@ -83,7 +88,14 @@ export function AccessPage() {
           emptyText={t("devicesEmptyText")}
           items={state.devices.map((device) => ({
             key: device.id,
-            title: device.name,
+            title: device.relay ? (
+              <span className="flex min-w-0 items-center gap-2">
+                <span className="truncate">{device.name}</span>
+                <Badge tone="info">{t("relayBadge")}</Badge>
+              </span>
+            ) : (
+              device.name
+            ),
             tooltip: device.name,
             meta: t("pairedAt", { time: formatDateTime(device.pairedAt) }),
             onRevoke: () => {
@@ -126,6 +138,10 @@ export function AccessPage() {
         <PairFlow
           onDone={() => {
             setPairing(false);
+          }}
+          onSettings={() => {
+            setPairing(false);
+            onNavigate("settings");
           }}
         />
       </Dialog>
@@ -203,8 +219,134 @@ type PairState =
   | { status: "ready"; pairing: Pairing; requestedAt: number }
   | { status: "error"; error: IpcError };
 
-/** Mounted only while the pairing dialog is open. */
-function PairFlow({ onDone }: { onDone: () => void }) {
+type PairTab = "local" | "relay";
+
+/** Mounted only while the pairing dialog is open: LAN / Bluetooth, or the cloud relay. */
+function PairFlow({ onDone, onSettings }: { onDone: () => void; onSettings: () => void }) {
+  const [tab, setTab] = useState<PairTab>("local");
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="flex justify-center">
+        <SegmentedControl
+          label={t("pairTitle")}
+          value={tab}
+          options={[
+            { value: "local", label: t("pairTabLocal"), icon: Wifi },
+            { value: "relay", label: t("pairTabRelay"), icon: Cloud },
+          ]}
+          onChange={setTab}
+        />
+      </div>
+      {tab === "local" ? (
+        <LocalPairFlow onDone={onDone} />
+      ) : (
+        <RelayPairFlow onDone={onDone} onSettings={onSettings} />
+      )}
+    </div>
+  );
+}
+
+function PairSuccess({ device, onAnother, onDone }: { device: Device; onAnother: () => void; onDone: () => void }) {
+  return (
+    <div className="flex flex-col items-center py-6 text-center">
+      <span className="mb-4 flex size-14 items-center justify-center rounded-full bg-success-soft ring-1 ring-success-line ring-inset">
+        <CircleCheck className="size-7 text-success" strokeWidth={1.8} aria-hidden />
+      </span>
+      <p role="status" className="text-base font-semibold text-fg">
+        {t("pairSuccess", { name: device.name })}
+      </p>
+      <div className="mt-6 flex gap-2">
+        <Button onClick={onAnother}>{t("pairAnother")}</Button>
+        <Button variant="primary" onClick={onDone}>
+          {t("done")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+type RelayPairState =
+  | { status: "creating" }
+  | { status: "ready"; pairing: RelayPairing; requestedAt: number }
+  | { status: "error"; error: IpcError };
+
+/** A relay pairing link: a phone scans it, a backend uses the copied link with the SDK. */
+function RelayPairFlow({ onDone, onSettings }: { onDone: () => void; onSettings: () => void }) {
+  const { state, actions } = useStore();
+  const connected = state.relay?.status.state === "connected";
+  const [generation, setGeneration] = useState(0);
+  const [pair, setPair] = useState<RelayPairState>({ status: "creating" });
+
+  useEffect(() => {
+    if (!connected) return;
+    let current = true;
+    const requestedAt = Date.now();
+    actions.createRelayPairing().then(
+      (pairing) => {
+        if (current) setPair({ status: "ready", pairing, requestedAt });
+      },
+      (reason: unknown) => {
+        if (current) setPair({ status: "error", error: toIpcError(reason) });
+      },
+    );
+    return () => {
+      current = false;
+      setPair({ status: "creating" });
+    };
+  }, [actions, connected, generation]);
+
+  const regenerate = () => {
+    setGeneration((g) => g + 1);
+  };
+
+  if (!connected) {
+    return (
+      <div className="flex flex-col gap-5">
+        <div className="flex gap-3 rounded-xl border border-line bg-well p-4 text-sm leading-5 text-fg">
+          <CloudOff className="mt-0.5 size-4 shrink-0 text-fg-subtle" aria-hidden />
+          <p className="min-w-0">{t("pairRelayOff")}</p>
+        </div>
+        <div className="flex justify-end gap-2">
+          <Button onClick={onDone}>{t("cancel")}</Button>
+          <Button variant="primary" data-autofocus onClick={onSettings}>
+            {t("goSettings")}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (pair.status === "creating") return <PairingSkeleton />;
+
+  if (pair.status === "error") {
+    return (
+      <div className="flex flex-col gap-5">
+        <ErrorMessage error={pair.error} detail />
+        <div className="flex justify-end gap-2">
+          <Button onClick={onDone}>{t("close")}</Button>
+          <Button variant="primary" icon={RefreshCw} onClick={regenerate}>
+            {t("pairNewCode")}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  const paired = state.devices.find((d) => Date.parse(d.pairedAt) >= pair.requestedAt);
+  if (paired) return <PairSuccess device={paired} onAnother={regenerate} onDone={onDone} />;
+
+  return (
+    <PairingQr
+      description={t("pairRelayDescription")}
+      link={pair.pairing.link}
+      qrSvg={pair.pairing.qrSvg}
+      expiresAt={pair.pairing.expiresAt}
+      onRegenerate={regenerate}
+    />
+  );
+}
+
+function LocalPairFlow({ onDone }: { onDone: () => void }) {
   const { state, actions } = useStore();
   const { settings, bluetooth } = state;
   const lanEnabled = settings?.lanEnabled === true;
@@ -310,26 +452,28 @@ function PairFlow({ onDone }: { onDone: () => void }) {
   }
 
   const paired = state.devices.find((d) => Date.parse(d.pairedAt) >= pair.requestedAt);
-  if (paired) {
-    return (
-      <div className="flex flex-col items-center py-6 text-center">
-        <span className="mb-4 flex size-14 items-center justify-center rounded-full bg-success-soft ring-1 ring-success-line ring-inset">
-          <CircleCheck className="size-7 text-success" strokeWidth={1.8} aria-hidden />
-        </span>
-        <p role="status" className="text-base font-semibold text-fg">
-          {t("pairSuccess", { name: paired.name })}
-        </p>
-        <div className="mt-6 flex gap-2">
-          <Button onClick={regenerate}>{t("pairAnother")}</Button>
-          <Button variant="primary" onClick={onDone}>
-            {t("done")}
-          </Button>
-        </div>
-      </div>
-    );
-  }
+  if (paired) return <PairSuccess device={paired} onAnother={regenerate} onDone={onDone} />;
 
-  return <PairingCode pairing={pair.pairing} onRegenerate={regenerate} />;
+  const { pairing } = pair;
+  return (
+    <PairingQr
+      description={
+        pairing.url ? (serverMode ? t("pairDescriptionServer") : t("pairDescription")) : t("pairDescriptionBluetooth")
+      }
+      link={pairingLink(pairing)}
+      qrSvg={pairing.qrSvg}
+      expiresAt={pairing.expiresAt}
+      onRegenerate={regenerate}
+    >
+      {pairing.bluetoothName && (
+        <p className="flex items-center gap-1.5 px-1 text-xs text-fg-muted">
+          <Bluetooth className="size-3.5 shrink-0 text-fg-subtle" aria-hidden />
+          {t("pairBluetoothName")}
+          <span className="font-mono text-fg select-all">{pairing.bluetoothName}</span>
+        </p>
+      )}
+    </PairingQr>
+  );
 }
 
 /** Same footprint as the QR view, so the dialog does not jump. */
@@ -354,19 +498,32 @@ function pairingLink(pairing: Pairing): string {
   return `oneosx-print://pair?${query.toString()}`;
 }
 
-function PairingCode({ pairing, onRegenerate }: { pairing: Pairing; onRegenerate: () => void }) {
+function PairingQr({
+  description,
+  link,
+  qrSvg,
+  expiresAt,
+  onRegenerate,
+  children,
+}: {
+  description: string;
+  /** What the QR code encodes; also copied. */
+  link: string;
+  qrSvg: string;
+  expiresAt: string;
+  onRegenerate: () => void;
+  /** Extra lines under the link. */
+  children?: ReactNode;
+}) {
   const now = useNow(1000);
-  const remaining = Date.parse(pairing.expiresAt) - now.getTime();
+  const remaining = Date.parse(expiresAt) - now.getTime();
   const expired = !(remaining > 0);
   // The SVG is rendered as an image, never injected as markup.
-  const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(pairing.qrSvg)}`;
-  const link = pairingLink(pairing);
+  const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
 
   return (
     <div className="flex flex-col items-center gap-4 [@media(max-height:560px)]:gap-3">
-      <p className="text-center text-sm leading-5 text-fg-muted">
-        {pairing.url ? (serverMode ? t("pairDescriptionServer") : t("pairDescription")) : t("pairDescriptionBluetooth")}
-      </p>
+      <p className="text-center text-sm leading-5 text-fg-muted">{description}</p>
       {/* QR codes need a light quiet zone in both themes. */}
       <div className="relative rounded-2xl border border-line bg-[#fdfdfe] p-3.5 elevation-card">
         <img
@@ -399,13 +556,7 @@ function PairingCode({ pairing, onRegenerate }: { pairing: Pairing; onRegenerate
           </p>
           {!expired && <CopyButton text={link} />}
         </div>
-        {pairing.bluetoothName && (
-          <p className="flex items-center gap-1.5 px-1 text-xs text-fg-muted">
-            <Bluetooth className="size-3.5 shrink-0 text-fg-subtle" aria-hidden />
-            {t("pairBluetoothName")}
-            <span className="font-mono text-fg select-all">{pairing.bluetoothName}</span>
-          </p>
-        )}
+        {children}
       </div>
     </div>
   );

@@ -4,7 +4,7 @@ import { use, useCallback, useState, type ReactNode } from "react";
 
 import { t } from "../i18n/mobile";
 import { PrintScreen } from "./PrintScreen";
-import { connectWithToken, errorMessage, forgetPairing, type Session } from "./session";
+import { connectStored, errorMessage, forgetPairing, type Session } from "./session";
 import { buttonPrimary, buttonSecondary } from "./styles";
 import { Banner, BrandMark, LanguageControl, ThemeControl } from "./ui";
 
@@ -16,7 +16,7 @@ export function App({ initial }: { initial: Promise<Session> }) {
 
   const retry = useCallback(() => {
     setRetrying(true);
-    void connectWithToken().then((next) => {
+    void connectStored().then((next) => {
       setOverride(next);
       setRetrying(false);
     });
@@ -41,7 +41,9 @@ export function App({ initial }: { initial: Promise<Session> }) {
               <Banner tone="danger">
                 {session.error.code === "unauthorized"
                   ? t("pairRevoked")
-                  : t("pairFailed", { error: errorMessage(session.error) })}
+                  : session.error.code === "bad_request"
+                    ? t("pairInvalid")
+                    : t("pairFailed", { error: errorMessage(session.error) })}
               </Banner>
             </div>
           )}
@@ -67,7 +69,7 @@ export function App({ initial }: { initial: Promise<Session> }) {
       return (
         <Screen footer={<ScreenControls />}>
           <span className="inline-flex size-16 items-center justify-center rounded-[20px] bg-danger-dot/10 text-danger ring-1 ring-danger-dot/20">
-            {session.error.code === "agent_not_found" || session.error.code === "network_error" ? (
+            {OFFLINE_CODES[session.error.code] ? (
               <WifiOff aria-hidden className="size-8" strokeWidth={1.75} />
             ) : (
               <CircleAlert aria-hidden className="size-8" strokeWidth={1.75} />
@@ -89,6 +91,14 @@ export function App({ initial }: { initial: Promise<Session> }) {
       );
   }
 }
+
+/** Errors meaning the agent (or its relay) is out of reach rather than refusing this phone. */
+const OFFLINE_CODES: Partial<Record<string, true>> = {
+  agent_not_found: true,
+  network_error: true,
+  relay_offline: true,
+  relay_timeout: true,
+};
 
 export function Loading({ pairing }: { pairing: boolean }) {
   return (

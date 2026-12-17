@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "Pindai kode QR",
   pairRevoked: "Akses kedaluwarsa. Pindai lagi.",
   pairFailed: "Gagal memasangkan: {error}",
+  pairInvalid: "Kode QR ini tidak valid. Pindai lagi.",
   resumePairing: "Pakai pemasangan sebelumnya",
 
   connectFailedTitle: "Tidak bisa menghubungi asisten",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "Ikuti sistem ({language})",
   unpair: "Lepas pasangan",
   unpairConfirm: "Setelah dilepas, Anda harus memindai lagi untuk mencetak. Lepas pasangan?",
+  viaRelay: "Terhubung lewat relay cloud",
 
   statusConnecting: "Menghubungkan",
   statusLive: "Terhubung",

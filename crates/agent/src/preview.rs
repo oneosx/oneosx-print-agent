@@ -8,7 +8,8 @@
 //!   the calibration (`exact: true`);
 //! - every other printer gets the pages as the driver would lay them out:
 //!   gray, or color when the job or the printer is color, at 150 dpi and at
-//!   most 4 megapixels per page (`exact: false`).
+//!   most 4 megapixels per page (`exact: false`);
+//! - printers of another computer's agent get that agent's preview.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -16,14 +17,15 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use image::ImageEncoder as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::agent::Inner;
 use crate::document::{self, PreparedDocument};
 use crate::error::{AgentError, ErrorCode};
 use crate::job::{self, JobContent, JobRequest};
 use crate::model::{ColorMode, Halftone, PrinterProfile};
-use crate::printers::{self, NetworkProtocol};
+use crate::peer::{self, Forward};
+use crate::printers::{self, NetworkProtocol, Target};
 use crate::raster::{self, Bitmap, MediaRender, PageRaster, RasterRequest, TargetPage};
 use crate::system::{Document, DocumentSettings};
 
@@ -38,7 +40,7 @@ const MAX_PREVIEW_PIXELS: u64 = 4_000_000;
 const THUMBNAIL_SIDE: u32 = 320;
 
 /// Page images of a job that was not printed.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
     pub pages: Vec<PreviewPage>,
@@ -52,7 +54,7 @@ pub struct Preview {
 }
 
 /// One preview page.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewPage {
     pub width_px: u32,
@@ -110,6 +112,20 @@ impl Inner {
             ));
         }
         let printer = self.resolve_printer(request.printer.as_deref())?;
+        if printer.protocol == Some(NetworkProtocol::Agent) {
+            let Some(Target::Agent(target)) = self.printer_target(&printer.id) else {
+                return Err(AgentError::new(
+                    ErrorCode::PrinterNotFound,
+                    "the printer was removed",
+                ));
+            };
+            let forward = Forward {
+                content: request.content,
+                copies: request.copies,
+                options: request.options,
+            };
+            return peer::preview(&target, &request.document_name, &forward, max_pages);
+        }
         let raw = printer.protocol == Some(NetworkProtocol::Raw);
         if raw && let Some(err) = printers::raw_document_error(&printer.profile) {
             return Err(err);

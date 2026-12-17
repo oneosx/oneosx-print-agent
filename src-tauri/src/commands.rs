@@ -14,8 +14,9 @@ use oneosx_print_agent::model::{Capabilities, UiLanguage, deserialize_nullable};
 use oneosx_print_agent::template::{BarcodeRequest, PrintTemplate};
 use oneosx_print_agent::{
     Agent, ApprovedOrigin, DesignRequest, Device, DiscoveredPrinter, HiddenPrinter, JobRecord,
-    JobRequest, NewNetworkPrinter, OriginRequest, Pairing, Printer, PrinterUpdate, Settings,
-    SettingsUpdate, Source, UpdateStatus,
+    JobRequest, NewNetworkPrinter, NewRawPort, OriginRequest, Pairing, PeerConnection, Printer,
+    PrinterUpdate, RawPort, RelayInfo, RelayPairing, Settings, SettingsUpdate, Source,
+    UpdateStatus,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _, State};
@@ -276,6 +277,62 @@ pub fn create_pairing(agent: State<'_, Agent>) -> Result<Pairing> {
 #[tauri::command]
 pub fn revoke_device(agent: State<'_, Agent>, id: String) -> Result<()> {
     agent.revoke_device(&id)
+}
+
+/// Pairs with another computer's agent from its pairing link.
+#[tauri::command]
+pub async fn connect_peer(agent: State<'_, Agent>, link: String) -> Result<PeerConnection> {
+    agent.connect_peer(link).await
+}
+
+#[tauri::command]
+pub async fn peer_printers(agent: State<'_, Agent>, peer: String) -> Result<PeerConnection> {
+    agent.peer_printers(peer).await
+}
+
+#[tauri::command]
+pub async fn add_peer_printers(
+    agent: State<'_, Agent>,
+    peer: String,
+    printers: Vec<String>,
+) -> Result<Vec<Printer>> {
+    agent.add_peer_printers(peer, printers).await
+}
+
+#[tauri::command]
+pub fn get_relay(agent: State<'_, Agent>) -> RelayInfo {
+    agent.relay()
+}
+
+#[tauri::command]
+pub fn set_relay(agent: State<'_, Agent>, url: Option<String>, enabled: bool) -> Result<RelayInfo> {
+    agent.set_relay(url, enabled)
+}
+
+/// `relay_not_configured` unless the relay is connected.
+#[tauri::command]
+pub fn create_relay_pairing(agent: State<'_, Agent>) -> Result<RelayPairing> {
+    agent.create_relay_pairing()
+}
+
+#[tauri::command]
+pub fn set_printer_shared(agent: State<'_, Agent>, id: String, shared: bool) -> Result<Printer> {
+    agent.set_printer_shared(&id, shared)
+}
+
+#[tauri::command]
+pub fn list_raw_ports(agent: State<'_, Agent>) -> Vec<RawPort> {
+    agent.raw_ports()
+}
+
+#[tauri::command]
+pub fn add_raw_port(agent: State<'_, Agent>, port: NewRawPort) -> Result<RawPort> {
+    agent.add_raw_port(port)
+}
+
+#[tauri::command]
+pub fn remove_raw_port(agent: State<'_, Agent>, id: String) -> Result<()> {
+    agent.remove_raw_port(&id)
 }
 
 /// Agent settings plus the shell-owned autostart flag.

@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "Escanea el código QR",
   pairRevoked: "El acceso caducó. Vuelve a escanear.",
   pairFailed: "Error al vincular: {error}",
+  pairInvalid: "Este código QR no es válido. Vuelve a escanear.",
   resumePairing: "Usar vinculación anterior",
 
   connectFailedTitle: "No se puede conectar con el asistente",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "Sistema ({language})",
   unpair: "Desvincular",
   unpairConfirm: "Tendrás que volver a escanear para imprimir. ¿Desvincular?",
+  viaRelay: "Conectado mediante relé en la nube",
 
   statusConnecting: "Conectando",
   statusLive: "Conectado",

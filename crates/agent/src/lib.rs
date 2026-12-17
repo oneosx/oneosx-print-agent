@@ -28,16 +28,21 @@ pub mod logging;
 pub mod model;
 mod net;
 mod pdf_post;
+mod peer;
 mod preview;
 mod printers;
 mod queue;
 pub mod raster;
+mod raw_port;
+mod relay;
 pub mod render;
 mod server;
+mod share;
 pub mod system;
 pub mod template;
 #[cfg(test)]
 mod testing;
+mod tunnel;
 mod update;
 
 pub use access::{ApprovedOrigin, Device, OriginRequest, Pairing};
@@ -52,10 +57,13 @@ pub use events::Event;
 pub use job::{
     ContentType, JobContent, JobRecord, JobRequest, JobState, OutputInfo, OutputKind, Source,
 };
+pub use peer::{PeerConnection, PeerPrinter};
 pub use preview::{Preview, PreviewPage};
 pub use printers::{
     HiddenPrinter, NetworkProtocol, NewNetworkPrinter, Printer, PrinterKind, PrinterUpdate,
 };
+pub use raw_port::{NewRawPort, RawPort, RawPortState};
+pub use relay::{RelayInfo, RelayPairing, RelayStatus};
 pub use server::DEFAULT_PORTS;
 pub use update::UpdateStatus;
 

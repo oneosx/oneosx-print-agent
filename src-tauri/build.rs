@@ -43,6 +43,16 @@ const COMMANDS: &[&str] = &[
     "print_calibration_page",
     "get_design_request",
     "finish_design",
+    "connect_peer",
+    "peer_printers",
+    "add_peer_printers",
+    "get_relay",
+    "set_relay",
+    "create_relay_pairing",
+    "set_printer_shared",
+    "list_raw_ports",
+    "add_raw_port",
+    "remove_raw_port",
 ];
 
 /// Merged into the bundle's `Contents/Info.plist` by the Tauri bundler and,

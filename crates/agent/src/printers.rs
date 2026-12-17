@@ -1,6 +1,6 @@
 //! Printer registry: system printers reported by the OS plus user-configured
-//! network printers (RAW TCP and IPP), profiles, capabilities, the default
-//! printer and status.
+//! network printers (RAW TCP, IPP and printers of other computers' agents),
+//! profiles, capabilities, the default printer and status.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -20,6 +20,7 @@ use crate::model::{
     PrinterStatus, StatusDetail,
 };
 use crate::net;
+use crate::peer::{self, AgentTarget, PeerConfig};
 use crate::system::{Document, DocumentSettings, SpoolerJob, SystemPrinter};
 
 pub(crate) const DEFAULT_RAW_PORT: u16 = 9100;
@@ -60,6 +61,10 @@ pub enum NetworkProtocol {
     /// IPP over HTTPS. The certificate seen when the printer was added is
     /// pinned; a different certificate fails with `tls_pin_mismatch`.
     Ipps,
+    /// A printer of another computer's agent (`peer.rs`): jobs are
+    /// forwarded unchanged and that agent renders, encodes and calibrates
+    /// them. Added with `Agent::add_peer_printers` only.
+    Agent,
 }
 
 impl NetworkProtocol {
@@ -67,6 +72,7 @@ impl NetworkProtocol {
         match self {
             Self::Raw => DEFAULT_RAW_PORT,
             Self::Ipp | Self::Ipps => DEFAULT_IPP_PORT,
+            Self::Agent => *crate::server::DEFAULT_PORTS.start(),
         }
     }
 
@@ -90,6 +96,10 @@ pub struct Printer {
     /// `host:port` of network printers. Only exposed over IPC, never HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// Shared on the LAN as an AirPrint / Mopria printer (`share`). Only
+    /// exposed over IPC, never HTTP; absent when false.
+    #[serde(default, skip_serializing_if = "crate::share::is_false")]
+    pub shared: bool,
 }
 
 /// A system printer the user hid from the agent. The OS keeps it.
@@ -169,6 +179,13 @@ pub(crate) struct NetworkPrinterConfig {
     pub tls_pin: Option<String>,
     #[serde(default)]
     pub profile: PrinterProfile,
+    /// `agent` only: the peer ([`PeerConfig::id`]); `host` and `port` are
+    /// that peer's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// `agent` only: the printer id on the peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_printer: Option<String>,
 }
 
 fn default_raw_port() -> u16 {
@@ -198,11 +215,30 @@ impl NetworkPrinterConfig {
         }
         let pin_valid = match self.protocol {
             NetworkProtocol::Ipps => self.tls_pin.as_deref().is_some_and(is_pin),
-            NetworkProtocol::Raw | NetworkProtocol::Ipp => self.tls_pin.is_none(),
+            NetworkProtocol::Raw | NetworkProtocol::Ipp | NetworkProtocol::Agent => {
+                self.tls_pin.is_none()
+            }
         };
         if !pin_valid {
             return Err(invalid_config(
                 "tlsPin must be a SHA-256 hex digest, for ipps printers only",
+            ));
+        }
+        let agent_valid = match self.protocol {
+            NetworkProtocol::Agent => {
+                self.peer.is_some()
+                    && self
+                        .remote_printer
+                        .as_deref()
+                        .is_some_and(peer::is_remote_id)
+            }
+            NetworkProtocol::Raw | NetworkProtocol::Ipp | NetworkProtocol::Ipps => {
+                self.peer.is_none() && self.remote_printer.is_none()
+            }
+        };
+        if !agent_valid {
+            return Err(invalid_config(
+                "peer and remotePrinter are required for agent printers, and only for them",
             ));
         }
         Ok(())
@@ -223,6 +259,17 @@ impl NetworkPrinterConfig {
             && self.protocol == other.protocol
             && self.path == other.path
             && self.tls_pin == other.tls_pin
+            && self.peer == other.peer
+            && self.remote_printer == other.remote_printer
+    }
+
+    /// Where jobs for an agent printer go; `None` for other printers and
+    /// when the peer is gone.
+    fn agent_target(&self, peers: &[PeerConfig]) -> Option<AgentTarget> {
+        let peer_id = self.peer.as_deref()?;
+        let remote = self.remote_printer.as_deref()?;
+        let peer = peers.iter().find(|p| p.id == peer_id)?;
+        Some(AgentTarget::new(peer, remote))
     }
 
     fn ipp_target(&self) -> IppTarget {
@@ -240,15 +287,16 @@ impl NetworkPrinterConfig {
         }
     }
 
-    fn target(&self) -> Target {
-        match self.protocol {
+    fn target(&self, peers: &[PeerConfig]) -> Option<Target> {
+        Some(match self.protocol {
             NetworkProtocol::Raw => Target::Raw {
                 host: self.host.clone(),
                 port: self.port,
                 profile: self.profile.clone(),
             },
             NetworkProtocol::Ipp | NetworkProtocol::Ipps => Target::Ipp(self.ipp_target()),
-        }
+            NetworkProtocol::Agent => Target::Agent(self.agent_target(peers)?),
+        })
     }
 }
 
@@ -286,6 +334,24 @@ fn not_found(id: &str) -> AgentError {
         ErrorCode::PrinterNotFound,
         format!("no printer with id {id:?}"),
     )
+}
+
+/// A printer name another agent reports, made acceptable here: control
+/// characters dropped, at most [`MAX_NAME_CHARS`], `fallback` when empty.
+pub(crate) fn display_name(name: &str, fallback: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
+    let trimmed: String = cleaned.trim().chars().take(MAX_NAME_CHARS).collect();
+    match normalize_name(&trimmed) {
+        Ok(name) => name,
+        Err(_) => fallback.chars().take(MAX_NAME_CHARS).collect(),
+    }
+}
+
+/// The profile shown for an agent printer: the peer's, when valid here.
+pub(crate) fn agent_profile(remote: Option<PrinterProfile>) -> PrinterProfile {
+    remote
+        .and_then(|profile| normalize_profile(profile).ok())
+        .unwrap_or_else(peer::fallback_profile)
 }
 
 fn normalize_name(name: &str) -> Result<String, AgentError> {
@@ -660,7 +726,8 @@ pub(crate) struct PrinterCache {
     /// Capabilities per system printer id, refreshed with the printer list.
     capabilities: HashMap<String, Capabilities>,
     network_status: HashMap<String, PrinterStatus>,
-    /// Capabilities of IPP printers from their last successful probe.
+    /// Capabilities of IPP and agent printers from their last successful
+    /// probe.
     ipp_capabilities: HashMap<String, Capabilities>,
     published: Option<Vec<Printer>>,
     listing_failed: bool,
@@ -686,6 +753,8 @@ pub(crate) enum Target {
         profile: PrinterProfile,
     },
     Ipp(IppTarget),
+    /// Another computer's agent: the job is forwarded unchanged.
+    Agent(AgentTarget),
 }
 
 #[derive(Debug, Clone)]
@@ -726,6 +795,7 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
         profile: config.profiles.get(&p.id).cloned().unwrap_or_default(),
         protocol: None,
         address: None,
+        shared: config.shared_printers.contains(&p.id),
     });
     let network = config.network_printers.iter().map(|p| Printer {
         id: p.id.clone(),
@@ -740,6 +810,7 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
         profile: p.profile.clone(),
         protocol: Some(p.protocol),
         address: Some(p.address()),
+        shared: config.shared_printers.contains(&p.id),
     });
     system.chain(network).collect()
 }
@@ -748,21 +819,35 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
 pub(crate) fn without_addresses(mut printers: Vec<Printer>) -> Vec<Printer> {
     for printer in &mut printers {
         printer.address = None;
+        printer.shared = false;
     }
     printers
 }
 
 /// Checks one network printer: a TCP connect for RAW, `Get-Printer-
-/// Attributes` for IPP (which also yields capabilities). Blocking.
+/// Attributes` for IPP (which also yields capabilities), the peer's printer
+/// list and capabilities for agent printers (which also yield the profile).
+/// Blocking.
 fn probe_network(
     ipp: &dyn IppClient,
     printer: &NetworkPrinterConfig,
-) -> (PrinterStatus, Option<Capabilities>) {
-    if !printer.protocol.is_ipp() {
-        return (net::probe(&printer.host, printer.port), None);
+    peers: &[PeerConfig],
+) -> (PrinterStatus, Option<Capabilities>, Option<PrinterProfile>) {
+    match printer.protocol {
+        NetworkProtocol::Raw => return (net::probe(&printer.host, printer.port), None, None),
+        NetworkProtocol::Agent => {
+            return match printer.agent_target(peers) {
+                Some(target) => {
+                    let probe = peer::probe(&target);
+                    (probe.status, probe.capabilities, probe.profile)
+                }
+                None => (PrinterStatus::unknown(), None, None),
+            };
+        }
+        NetworkProtocol::Ipp | NetworkProtocol::Ipps => {}
     }
     match ipp.probe(&printer.ipp_target()) {
-        Ok(info) => (info.status, Some(info.capabilities)),
+        Ok(info) => (info.status, Some(info.capabilities), None),
         Err(err) => {
             tracing::debug!(
                 printer = %printer.id,
@@ -770,7 +855,7 @@ fn probe_network(
                 error = %err.message,
                 "IPP printer probe failed"
             );
-            (ipp_failure_status(&err), None)
+            (ipp_failure_status(&err), None, None)
         }
     }
 }
@@ -816,7 +901,7 @@ impl Inner {
                 .network_printers
                 .iter()
                 .find(|p| p.id == id)
-                .map(NetworkPrinterConfig::target)
+                .and_then(|p| p.target(&config.peers))
         } else if config.hidden_printers.contains(id) {
             None
         } else {
@@ -911,26 +996,29 @@ impl Inner {
 
     /// Document capabilities of a printer. System printer capabilities come
     /// from the cache maintained with the printer list (a cache miss asks the
-    /// backend once); RAW printers derive them from the profile; IPP printers
-    /// report those of their last successful probe (every 30 s).
+    /// backend once); RAW printers derive them from the profile; IPP and
+    /// agent printers report those of their last successful probe (every
+    /// 30 s).
     ///
-    /// Errors: `printer_not_found`, `printer_offline` for an IPP printer not
-    /// reached since the agent started, or whatever the backend reports.
+    /// Errors: `printer_not_found`, `printer_offline` for an IPP or agent
+    /// printer not reached since the agent started, or whatever the backend
+    /// reports.
     pub(crate) fn capabilities(&self, id: &str) -> Result<Capabilities, AgentError> {
         let printer = self.find_printer(id)?;
         match (printer.kind, printer.protocol) {
-            (PrinterKind::Network, Some(NetworkProtocol::Ipp | NetworkProtocol::Ipps)) => {
-                lock(&self.printers)
-                    .ipp_capabilities
-                    .get(id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        AgentError::new(
-                            ErrorCode::PrinterOffline,
-                            "the printer has not answered yet; try again in a moment",
-                        )
-                    })
-            }
+            (
+                PrinterKind::Network,
+                Some(NetworkProtocol::Ipp | NetworkProtocol::Ipps | NetworkProtocol::Agent),
+            ) => lock(&self.printers)
+                .ipp_capabilities
+                .get(id)
+                .cloned()
+                .ok_or_else(|| {
+                    AgentError::new(
+                        ErrorCode::PrinterOffline,
+                        "the printer has not answered yet; try again in a moment",
+                    )
+                }),
             (PrinterKind::Network, _) => Ok(raw_capabilities(&printer.profile)),
             (PrinterKind::System, _) => {
                 if let Some(capabilities) = lock(&self.printers).capabilities.get(id).cloned() {
@@ -953,29 +1041,61 @@ impl Inner {
 
     /// Probes every network printer concurrently on blocking threads.
     pub(crate) async fn refresh_network(&self) {
-        let targets: Vec<NetworkPrinterConfig> = lock(&self.config).network_printers.clone();
+        let (targets, peers): (Vec<NetworkPrinterConfig>, Arc<[PeerConfig]>) = {
+            let config = lock(&self.config);
+            (
+                config.network_printers.clone(),
+                Arc::from(config.peers.as_slice()),
+            )
+        };
         let probes: Vec<_> = targets
             .into_iter()
             .map(|printer| {
                 let ipp = Arc::clone(&self.ipp);
+                let peers = Arc::clone(&peers);
                 let probed = printer.clone();
                 (
                     printer,
-                    tokio::task::spawn_blocking(move || probe_network(&*ipp, &probed)),
+                    tokio::task::spawn_blocking(move || probe_network(&*ipp, &probed, &peers)),
                 )
             })
             .collect();
         let mut results = Vec::with_capacity(probes.len());
         for (printer, probe) in probes {
-            let (status, capabilities) = probe
+            let (status, capabilities, profile) = probe
                 .await
-                .unwrap_or_else(|_| (PrinterStatus::unknown(), None));
-            results.push((printer, status, capabilities));
+                .unwrap_or_else(|_| (PrinterStatus::unknown(), None, None));
+            results.push((printer, status, capabilities, profile));
+        }
+        // Agent printers show the profile their peer reports.
+        let profiles: Vec<(String, PrinterProfile)> = results
+            .iter()
+            .filter_map(|(printer, _, _, profile)| {
+                let profile = agent_profile(Some(profile.clone()?));
+                (profile != printer.profile).then(|| (printer.id.clone(), profile))
+            })
+            .collect();
+        if !profiles.is_empty() {
+            let saved = self.update_config(|config| {
+                for (id, profile) in profiles {
+                    if let Some(printer) = config
+                        .network_printers
+                        .iter_mut()
+                        .find(|p| p.id == id && p.protocol == NetworkProtocol::Agent)
+                    {
+                        printer.profile = profile;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(err) = saved {
+                tracing::warn!(error = %err, "cannot save the profiles of agent printers");
+            }
         }
         {
             let config = lock(&self.config);
             let mut cache = lock(&self.printers);
-            for (probed, status, capabilities) in results {
+            for (probed, status, capabilities, _) in results {
                 // Ignore results for printers removed or re-addressed meanwhile.
                 let current = config
                     .network_printers
@@ -998,7 +1118,7 @@ impl Inner {
         self.publish_printers();
     }
 
-    fn probe_soon(self: &Arc<Self>) {
+    pub(crate) fn probe_soon(self: &Arc<Self>) {
         let inner = Arc::clone(self);
         self.runtime
             .spawn(async move { inner.refresh_network().await });
@@ -1035,6 +1155,20 @@ impl Inner {
         Ok(Some(info))
     }
 
+    /// Caches what the peer reported while an agent printer was added.
+    pub(crate) fn remember_agent_probe(
+        &self,
+        id: &str,
+        status: PrinterStatus,
+        capabilities: Option<Capabilities>,
+    ) {
+        let mut cache = lock(&self.printers);
+        cache.network_status.insert(id.to_owned(), status);
+        if let Some(capabilities) = capabilities {
+            cache.ipp_capabilities.insert(id.to_owned(), capabilities);
+        }
+    }
+
     /// Caches the probe made while adding or re-addressing a printer.
     fn remember_probe(&self, id: &str, info: &IppPrinterInfo) {
         let mut cache = lock(&self.printers);
@@ -1054,6 +1188,11 @@ impl Inner {
         new: NewNetworkPrinter,
     ) -> Result<Printer, AgentError> {
         let protocol = new.protocol.unwrap_or_default();
+        if protocol == NetworkProtocol::Agent {
+            return Err(invalid_config(
+                "printers of another computer are added by connecting to it",
+            ));
+        }
         let mut printer = NetworkPrinterConfig {
             id: String::new(),
             name: normalize_name(&new.name)?,
@@ -1063,6 +1202,8 @@ impl Inner {
             path: normalize_path(protocol, new.path.as_deref())?,
             tls_pin: None,
             profile: PrinterProfile::default(),
+            peer: None,
+            remote_printer: None,
         };
         let profile = new.profile.map(normalize_profile).transpose()?;
         let probed = self.check_connection(&mut printer)?;
@@ -1094,6 +1235,19 @@ impl Inner {
         id: &str,
         update: PrinterUpdate,
     ) -> Result<Printer, AgentError> {
+        let agent = lock(&self.config)
+            .network_printers
+            .iter()
+            .find(|p| p.id == id && p.protocol == NetworkProtocol::Agent)
+            .cloned();
+        if let Some(current) = agent {
+            return self.update_agent_printer(current, update);
+        }
+        if update.protocol == Some(NetworkProtocol::Agent) {
+            return Err(invalid_config(
+                "printers of another computer are added by connecting to it",
+            ));
+        }
         let name = update.name.as_deref().map(normalize_name).transpose()?;
         let profile = update.profile.clone().map(normalize_profile).transpose()?;
         if is_network_id(id) {
@@ -1179,24 +1333,117 @@ impl Inner {
         self.find_printer(id)
     }
 
+    /// Renames a printer of another computer, or moves its peer to a new
+    /// address (all printers of that peer follow) after checking the agent
+    /// there accepts the stored token. Profile and calibration are set on
+    /// the other computer. Blocking (network I/O).
+    fn update_agent_printer(
+        self: &Arc<Self>,
+        current: NetworkPrinterConfig,
+        update: PrinterUpdate,
+    ) -> Result<Printer, AgentError> {
+        let bad_request = |message: &str| AgentError::new(ErrorCode::BadRequest, message);
+        if update.profile.is_some() {
+            return Err(bad_request(
+                "the profile and calibration of a printer of another computer are set on that computer",
+            ));
+        }
+        if update
+            .protocol
+            .is_some_and(|protocol| protocol != NetworkProtocol::Agent)
+            || update.path.is_some()
+        {
+            return Err(bad_request(
+                "a printer of another computer is always reached through its agent",
+            ));
+        }
+        let name = update.name.as_deref().map(normalize_name).transpose()?;
+        let id = current.id.as_str();
+        let peer_id = current.peer.clone().unwrap_or_default();
+        let host = update
+            .host
+            .as_deref()
+            .map(normalize_host)
+            .transpose()?
+            .unwrap_or_else(|| current.host.clone());
+        let port = validate_port(update.port.unwrap_or(current.port))?;
+        let moved = host != current.host || port != current.port;
+        if moved {
+            let peer = self.peer(&peer_id)?;
+            self.check_peer_address(&peer, &host, port)?;
+        }
+        let moved_printers = self.update_config(|config| {
+            let printer = config
+                .network_printers
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or_else(|| not_found(id))?;
+            if let Some(name) = name {
+                printer.name = name;
+            }
+            let mut moved_printers = Vec::new();
+            if moved {
+                for peer in config.peers.iter_mut().filter(|p| p.id == peer_id) {
+                    peer.host.clone_from(&host);
+                    peer.port = port;
+                }
+                for printer in config
+                    .network_printers
+                    .iter_mut()
+                    .filter(|p| p.peer.as_deref() == Some(peer_id.as_str()))
+                {
+                    printer.host.clone_from(&host);
+                    printer.port = port;
+                    moved_printers.push(printer.id.clone());
+                }
+            }
+            Ok(moved_printers)
+        })?;
+        if moved {
+            let mut cache = lock(&self.printers);
+            for printer in &moved_printers {
+                cache.forget_network(printer);
+            }
+            drop(cache);
+            tracing::info!(peer = %peer_id, "peer re-addressed");
+            self.probe_soon();
+        }
+        self.publish_printers();
+        self.find_printer(id)
+    }
+
     /// Deletes a network printer, or hides a system printer from the agent
-    /// (the OS keeps it; [`Inner::restore_printer`] shows it again).
+    /// (the OS keeps it; [`Inner::restore_printer`] shows it again). The
+    /// last printer of a peer takes the peer (and its token) with it; the
+    /// other computer keeps this one as a paired device until revoked.
     pub(crate) fn remove_printer(&self, id: &str) -> Result<(), AgentError> {
         let network = is_network_id(id);
         if !network {
             self.find_printer(id)?;
         }
+        let mut forgotten_peer = None;
         let cleared_default = self.update_config(|config| {
             if network {
-                let before = config.network_printers.len();
-                config.network_printers.retain(|p| p.id != id);
-                if config.network_printers.len() == before {
-                    return Err(not_found(id));
+                let index = config
+                    .network_printers
+                    .iter()
+                    .position(|p| p.id == id)
+                    .ok_or_else(|| not_found(id))?;
+                let removed = config.network_printers.remove(index);
+                if let Some(peer) = removed.peer
+                    && !config
+                        .network_printers
+                        .iter()
+                        .any(|p| p.peer.as_ref() == Some(&peer))
+                {
+                    config.peers.retain(|p| p.id != peer);
+                    forgotten_peer = Some(peer);
                 }
             } else {
                 config.hidden_printers.insert(id.to_owned());
                 config.profiles.remove(id);
             }
+            config.shared_printers.remove(id);
             let cleared = config.default_printer.as_deref() == Some(id);
             if cleared {
                 config.default_printer = None;
@@ -1206,6 +1453,9 @@ impl Inner {
         if network {
             lock(&self.printers).forget_network(id);
             tracing::info!(printer = %id, "network printer removed");
+            if let Some(peer) = forgotten_peer {
+                tracing::info!(%peer, "peer forgotten with its last printer");
+            }
         } else {
             tracing::info!(printer = %id, "system printer hidden");
         }
@@ -1575,6 +1825,9 @@ mod tests {
             path: protocol.is_ipp().then(|| DEFAULT_IPP_PATH.to_owned()),
             tls_pin: (protocol == NetworkProtocol::Ipps).then(|| "ab".repeat(32)),
             profile: PrinterProfile::default(),
+            peer: (protocol == NetworkProtocol::Agent).then(|| "peer-0123456789abcdef".to_owned()),
+            remote_printer: (protocol == NetworkProtocol::Agent)
+                .then(|| "sys-0123456789ab".to_owned()),
         }
     }
 
@@ -1593,8 +1846,25 @@ mod tests {
             NetworkProtocol::Raw,
             NetworkProtocol::Ipp,
             NetworkProtocol::Ipps,
+            NetworkProtocol::Agent,
         ] {
             assert!(entry(protocol).validate().is_ok(), "{protocol:?}");
+        }
+        let mut agent_with_path = entry(NetworkProtocol::Agent);
+        agent_with_path.path = Some("/ipp/print".to_owned());
+        let mut agent_without_peer = entry(NetworkProtocol::Agent);
+        agent_without_peer.peer = None;
+        let mut agent_bad_remote = entry(NetworkProtocol::Agent);
+        agent_bad_remote.remote_printer = Some("../jobs".to_owned());
+        let mut raw_with_peer = entry(NetworkProtocol::Raw);
+        raw_with_peer.peer = Some("peer-0123456789abcdef".to_owned());
+        for bad in [
+            agent_with_path,
+            agent_without_peer,
+            agent_bad_remote,
+            raw_with_peer,
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
         }
         let mut raw_with_path = entry(NetworkProtocol::Raw);
         raw_with_path.path = Some("/ipp/print".to_owned());

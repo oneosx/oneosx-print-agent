@@ -60,6 +60,14 @@ pub enum Event {
     DesignEnded {
         id: String,
     },
+    /// The virtual RAW port list or a port's state changed.
+    RawPorts {
+        ports: Vec<crate::raw_port::RawPort>,
+    },
+    /// The cloud relay settings or connection state changed.
+    Relay {
+        relay: crate::relay::RelayInfo,
+    },
 }
 
 #[cfg(test)]

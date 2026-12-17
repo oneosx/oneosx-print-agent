@@ -25,6 +25,7 @@ use crate::job::{self, JobRecord, JobRequest, JobState, OutputInfo, OutputKind, 
 use crate::model::{Calibration, Halftone, PrinterProfile};
 use crate::net;
 use crate::pdf_post;
+use crate::peer::{self, AgentTarget, Forward};
 use crate::preview;
 use crate::printers::{self, IppClient, NetworkProtocol, Target};
 use crate::raster::{self, Bitmap, MediaRender, TargetPage};
@@ -70,6 +71,9 @@ enum Payload {
         pad_mm: f32,
         target: TargetPage,
     },
+    /// For a printer of another computer's agent: the request as it came,
+    /// forwarded unchanged.
+    Forward(Forward),
 }
 
 /// What a job sent to its printer: the bytes and their kind.
@@ -232,8 +236,19 @@ struct Dispatch {
     payload: Payload,
 }
 
-/// Reads where a submitted job is (OS spooler or IPP printer). Blocking.
-type JobStatePoll = Arc<dyn Fn() -> Result<SpoolerJob, AgentError> + Send + Sync>;
+/// Where a tracked job is.
+pub(crate) enum Tracked {
+    /// In an OS spooler, at an IPP printer or (mapped) at another agent.
+    Spooler(SpoolerJob),
+    /// The outcome can no longer be followed; the job stays `submitted`.
+    Untracked,
+    /// Ended without printing, with this error.
+    Failed(AgentError),
+}
+
+/// Reads where a submitted job is (OS spooler, IPP printer or another
+/// agent). Blocking.
+type JobStatePoll = Arc<dyn Fn() -> Result<Tracked, AgentError> + Send + Sync>;
 
 /// What sending a job produced.
 struct DeliveryOutcome {
@@ -306,8 +321,14 @@ impl Inner {
         let content_type = request.content.content_type();
         let is_document = request.content.is_document();
         // Encoding and document validation errors surface synchronously; no
-        // job is created.
-        let payload = if is_document {
+        // job is created. Agent printers leave both to the other agent.
+        let payload = if printer.protocol == Some(NetworkProtocol::Agent) {
+            Payload::Forward(Forward {
+                content: request.content,
+                copies: request.copies,
+                options: request.options,
+            })
+        } else if is_document {
             if printer.protocol == Some(NetworkProtocol::Raw)
                 && let Some(err) = printers::raw_document_error(&printer.profile)
             {
@@ -455,7 +476,7 @@ impl Inner {
                 document_name,
                 payload,
             } = dispatch;
-            let result = self.deliver(&printer_id, document_name, payload).await;
+            let result = self.deliver(&printer_id, &id, document_name, payload).await;
             match &result {
                 Ok(outcome) => tracing::info!(
                     job = %id,
@@ -515,6 +536,7 @@ impl Inner {
     async fn deliver(
         &self,
         printer_id: &str,
+        job_id: &str,
         document_name: String,
         payload: Payload,
     ) -> Result<DeliveryOutcome, AgentError> {
@@ -532,8 +554,10 @@ impl Inner {
         let system = Arc::clone(&self.system);
         let ipp = Arc::clone(&self.ipp);
         let html = self.html.clone();
+        let job_id = job_id.to_owned();
         // The payload moves to the blocking thread and is freed after sending.
         tokio::task::spawn_blocking(move || match target {
+            Target::Agent(target) => send_to_agent(target, &job_id, &document_name, payload),
             Target::System { name } => send_to_system(
                 system,
                 html.as_deref(),
@@ -649,10 +673,10 @@ impl Inner {
                 return;
             }
             let poll = Arc::clone(&poll);
-            let spooler = match tokio::task::spawn_blocking(move || poll()).await {
-                Ok(Ok(spooler)) => {
+            let tracked = match tokio::task::spawn_blocking(move || poll()).await {
+                Ok(Ok(tracked)) => {
                     errors = 0;
-                    spooler
+                    tracked
                 }
                 Ok(Err(err)) => {
                     errors += 1;
@@ -678,6 +702,22 @@ impl Inner {
                         return;
                     }
                     continue;
+                }
+            };
+            let spooler = match tracked {
+                Tracked::Spooler(spooler) => spooler,
+                Tracked::Untracked => {
+                    tracing::info!(job = %id, printer = %printer_name, "stopped tracking the job: outcome unknown");
+                    self.stop_tracking(&id);
+                    return;
+                }
+                Tracked::Failed(error) => {
+                    self.update_tracked(&id, |record| {
+                        record.tracking = false;
+                        record.spooler = None;
+                        update(record, JobState::Failed, Some(error));
+                    });
+                    return;
                 }
             };
             match spooler {
@@ -922,6 +962,39 @@ fn into_content(html: Option<&dyn HtmlRenderer>, payload: Payload) -> Result<Con
                 target,
             }
         }
+        Payload::Forward(_) => return Err(not_forwardable()),
+    })
+}
+
+/// A forwarded job met a printer that is not another agent's, or the
+/// reverse; protocol changes between the two are refused, so this means a
+/// bug.
+fn not_forwardable() -> AgentError {
+    AgentError::new(
+        ErrorCode::Internal,
+        "the job and its printer disagree about forwarding",
+    )
+}
+
+/// Another computer's agent: the request goes there unchanged (that agent
+/// renders, encodes and calibrates it) and the job there is followed.
+fn send_to_agent(
+    target: AgentTarget,
+    job_id: &str,
+    document_name: &str,
+    payload: Payload,
+) -> Result<DeliveryOutcome, AgentError> {
+    let Payload::Forward(forward) = payload else {
+        return Err(not_forwardable());
+    };
+    let remote_job = peer::submit(&target, job_id, document_name, &forward)?;
+    drop(forward);
+    Ok(DeliveryOutcome {
+        system_job_id: None,
+        pages: None,
+        poll: Some(Arc::new(move || peer::progress(&target, &remote_job))),
+        output: None,
+        thumbnail: None,
     })
 }
 
@@ -1025,8 +1098,9 @@ fn send_to_system(
             )
         }
     };
-    let poll = system_job_id
-        .map(|job_id| -> JobStatePoll { Arc::new(move || system.job_state(&name, job_id)) });
+    let poll = system_job_id.map(|job_id| -> JobStatePoll {
+        Arc::new(move || system.job_state(&name, job_id).map(Tracked::Spooler))
+    });
     Ok(DeliveryOutcome {
         system_job_id,
         pages,
@@ -1170,7 +1244,9 @@ fn send_to_ipp(
     Ok(DeliveryOutcome {
         system_job_id: Some(job_id),
         pages,
-        poll: Some(Arc::new(move || ipp.job_state(&target, job_id))),
+        poll: Some(Arc::new(move || {
+            ipp.job_state(&target, job_id).map(Tracked::Spooler)
+        })),
         output,
         thumbnail,
     })

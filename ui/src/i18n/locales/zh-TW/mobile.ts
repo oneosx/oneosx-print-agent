@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "用手機掃碼",
   pairRevoked: "授權已失效，請重新掃碼。",
   pairFailed: "配對失敗：{error}",
+  pairInvalid: "QR 碼無效，請重新掃碼。",
   resumePairing: "沿用配對",
 
   connectFailedTitle: "連不上列印助手",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "跟隨系統（{language}）",
   unpair: "解除配對",
   unpairConfirm: "解除後需重新掃碼，確定嗎？",
+  viaRelay: "經雲端中繼連線",
 
   statusConnecting: "正在連線",
   statusLive: "連線正常",

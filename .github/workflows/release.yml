@@ -300,9 +300,9 @@ jobs:
       - name: Build the AppImage
         run: pnpm tauri build --bundles appimage -- --locked
 
-      # Embeds ui/dist, built by the step above.
-      - name: Build the server
-        run: cargo build --release --locked --bin oneosx-print-server
+      # Both embed ui/dist, built by the step above.
+      - name: Build the server and the relay
+        run: cargo build --release --locked --bin oneosx-print-server --bin oneosx-print-relay
 
       - name: Stage
         env:
@@ -338,6 +338,14 @@ jobs:
           install -m 644 docs/server.md "$server/README.md"
           install -m 644 LICENSE "$server/"
           tar --owner=0 --group=0 --numeric-owner -czf "dist/$server.tar.gz" "$server"
+
+          relay="oneosx-print-relay-$VERSION-linux-$ARCH"
+          mkdir "$relay"
+          install -m 755 target/release/oneosx-print-relay "$relay/"
+          install -m 644 packaging/linux/oneosx-print-relay.service "$relay/"
+          install -m 644 docs/relay.md "$relay/README.md"
+          install -m 644 LICENSE "$relay/"
+          tar --owner=0 --group=0 --numeric-owner -czf "dist/$relay.tar.gz" "$relay"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -417,12 +425,14 @@ jobs:
           | Linux ARM64 | \`oneosx-print-agent-$VERSION-linux-arm64.AppImage\` |
           | 服务器（Linux x64，无界面） | \`oneosx-print-server-$VERSION-linux-x64.tar.gz\` |
           | 服务器（Linux ARM64，如树莓派） | \`oneosx-print-server-$VERSION-linux-arm64.tar.gz\` |
+          | 云端中转（Linux x64） | \`oneosx-print-relay-$VERSION-linux-x64.tar.gz\` |
+          | 云端中转（Linux ARM64） | \`oneosx-print-relay-$VERSION-linux-arm64.tar.gz\` |
 
           ## 签名
 
           - Windows：$windows_note
           - macOS：$macos_note
-          - Linux：AppImage 和服务器程序没有平台签名，请用下面的校验和与构建来源证明核对。
+          - Linux：AppImage、服务器和中转程序没有平台签名，请用下面的校验和与构建来源证明核对。
 
           ## 校验
 

@@ -43,6 +43,16 @@
     "allow-render-barcode",
     "allow-print-calibration-page",
     "allow-get-design-request",
-    "allow-finish-design"
+    "allow-finish-design",
+    "allow-connect-peer",
+    "allow-peer-printers",
+    "allow-add-peer-printers",
+    "allow-get-relay",
+    "allow-set-relay",
+    "allow-create-relay-pairing",
+    "allow-set-printer-shared",
+    "allow-list-raw-ports",
+    "allow-add-raw-port",
+    "allow-remove-raw-port"
   ]
 }

@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "QR-Code scannen",
   pairRevoked: "Zugriff abgelaufen. Erneut scannen.",
   pairFailed: "Koppeln fehlgeschlagen: {error}",
+  pairInvalid: "Dieser QR-Code ist ungültig. Bitte erneut scannen.",
   resumePairing: "Vorherige Kopplung nutzen",
 
   connectFailedTitle: "Druckassistent nicht erreichbar",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "System ({language})",
   unpair: "Entkoppeln",
   unpairConfirm: "Zum Drucken müssen Sie erneut scannen. Entkoppeln?",
+  viaRelay: "Über Cloud-Relay verbunden",
 
   statusConnecting: "Verbinde",
   statusLive: "Verbunden",

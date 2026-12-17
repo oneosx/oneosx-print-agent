@@ -76,10 +76,9 @@ impl Source {
             (Self::Device { device_id: a, .. }, Self::Device { device_id: b, .. }) => a == b,
             (Self::Local, Self::Local) => true,
             (Self::Shared { client: a }, Self::Shared { client: b }) => a == b,
-            (
-                Self::RawPort { port: a, client: c },
-                Self::RawPort { port: b, client: d },
-            ) => a == b && c == d,
+            (Self::RawPort { port: a, client: c }, Self::RawPort { port: b, client: d }) => {
+                a == b && c == d
+            }
             _ => false,
         }
     }

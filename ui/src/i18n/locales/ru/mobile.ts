@@ -14,6 +14,7 @@ const messages = {
   pairStep3: "Отсканируйте QR-код",
   pairRevoked: "Доступ истёк. Отсканируйте код снова.",
   pairFailed: "Не удалось привязать: {error}",
+  pairInvalid: "QR-код недействителен. Отсканируйте ещё раз.",
   resumePairing: "Использовать прежнюю привязку",
 
   connectFailedTitle: "Нет связи с помощником",
@@ -29,6 +30,7 @@ const messages = {
   languageSystem: "Как в системе ({language})",
   unpair: "Отвязать",
   unpairConfirm: "Чтобы снова печатать, придётся заново сканировать код. Отвязать?",
+  viaRelay: "Подключено через облачный ретранслятор",
 
   statusConnecting: "Подключение",
   statusLive: "Подключено",
