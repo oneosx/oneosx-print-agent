@@ -15,7 +15,30 @@ import { StoreProvider, useStore } from "./store";
 import { ToastProvider } from "./toast";
 import { ErrorMessage } from "./ui";
 
-export type Page = "overview" | "printers" | "jobs" | "access" | "logs" | "help" | "settings";
+const PAGES = ["overview", "printers", "jobs", "access", "logs", "help", "settings"] as const;
+export type Page = (typeof PAGES)[number];
+
+// Kept for the window's lifetime so a reload (e.g. after changing the
+// language) stays on the same page.
+const PAGE_KEY = "oneosx.page";
+
+function storedPage(): Page {
+  let stored: string | null = null;
+  try {
+    stored = sessionStorage.getItem(PAGE_KEY);
+  } catch {
+    // Storage unavailable: start on the overview.
+  }
+  return PAGES.find((page) => page === stored) ?? "overview";
+}
+
+function storePage(page: Page): void {
+  try {
+    sessionStorage.setItem(PAGE_KEY, page);
+  } catch {
+    // Not persisted; a reload starts on the overview.
+  }
+}
 
 export function App() {
   return (
@@ -28,7 +51,11 @@ export function App() {
 }
 
 function Shell() {
-  const [page, setPage] = useState<Page>("overview");
+  const [page, setPageState] = useState(storedPage);
+  const setPage = (next: Page) => {
+    setPageState(next);
+    storePage(next);
+  };
 
   return (
     <div className="relative flex h-full min-h-0 overflow-hidden">

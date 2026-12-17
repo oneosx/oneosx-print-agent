@@ -6,7 +6,7 @@ import { t } from "../i18n/mobile";
 import { PrintScreen } from "./PrintScreen";
 import { connectWithToken, errorMessage, forgetPairing, type Session } from "./session";
 import { buttonPrimary, buttonSecondary } from "./styles";
-import { Banner, BrandMark, ThemeControl } from "./ui";
+import { Banner, BrandMark, LanguageControl, ThemeControl } from "./ui";
 
 export function App({ initial }: { initial: Promise<Session> }) {
   const first = use(initial);
@@ -33,7 +33,7 @@ export function App({ initial }: { initial: Promise<Session> }) {
       return <PrintScreen agent={session.agent} deviceName={session.deviceName} onSignOut={signOut} />;
     case "unpaired":
       return (
-        <Screen footer={<ThemeControl />}>
+        <Screen footer={<ScreenControls />}>
           <BrandMark size="lg" />
           <h1 className="mt-5 text-[22px] font-semibold tracking-tight">{t("pairTitle")}</h1>
           {session.error && (
@@ -65,7 +65,7 @@ export function App({ initial }: { initial: Promise<Session> }) {
       );
     case "failed":
       return (
-        <Screen footer={<ThemeControl />}>
+        <Screen footer={<ScreenControls />}>
           <span className="inline-flex size-16 items-center justify-center rounded-[20px] bg-danger-dot/10 text-danger ring-1 ring-danger-dot/20">
             {session.error.code === "agent_not_found" || session.error.code === "network_error" ? (
               <WifiOff aria-hidden className="size-8" strokeWidth={1.75} />
@@ -99,6 +99,16 @@ export function Loading({ pairing }: { pairing: boolean }) {
         {pairing ? t("pairingNow") : t("loading")}
       </p>
     </Screen>
+  );
+}
+
+/** Theme and language, under the screens before the print screen. */
+function ScreenControls() {
+  return (
+    <div className="flex flex-col gap-2">
+      <ThemeControl />
+      <LanguageControl />
+    </div>
   );
 }
 

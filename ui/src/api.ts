@@ -5,6 +5,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+import type { Lang } from "./i18n";
+
 // ---------------------------------------------------------------------------
 // Errors
 
@@ -424,6 +426,8 @@ export interface AgentSettings {
   bluetoothEnabled: boolean;
   /** User-chosen default printer id; `null` falls back to the OS default. */
   defaultPrinter: string | null;
+  /** Mirrors `UiLanguage` in `crates/agent`; `null` follows the system. */
+  language: Lang | null;
 }
 
 /** Mirrors the settings returned by the `get_settings` / `update_settings` commands in `src-tauri`. */
@@ -437,6 +441,8 @@ export interface SettingsUpdate {
   lanEnabled?: boolean;
   bluetoothEnabled?: boolean;
   autostart?: boolean;
+  /** `null` follows the system; omitted leaves it unchanged. */
+  language?: Lang | null;
 }
 
 /** Mirrors the `get_overview` command result in `src-tauri`. */

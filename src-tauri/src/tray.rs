@@ -4,7 +4,7 @@
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Result};
+use tauri::{AppHandle, Manager, Result, Wry};
 
 use crate::i18n::{Lang, Text};
 
@@ -59,6 +59,30 @@ pub fn refresh_glyph(app: &AppHandle) {
     }
 }
 
+/// Menu items whose text follows the language setting.
+struct TrayMenu {
+    show: MenuItem<Wry>,
+    quit: MenuItem<Wry>,
+}
+
+/// Switches the tray texts to `lang`.
+pub fn set_language(app: &AppHandle, lang: Lang) {
+    let Some(menu) = app.try_state::<TrayMenu>() else {
+        return;
+    };
+    let result = menu
+        .show
+        .set_text(lang.text(Text::ShowWindow))
+        .and_then(|()| menu.quit.set_text(lang.text(Text::Quit)))
+        .and_then(|()| match app.tray_by_id(TRAY_ID) {
+            Some(tray) => tray.set_tooltip(Some(lang.text(Text::AppName))),
+            None => Ok(()),
+        });
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "cannot update tray texts");
+    }
+}
+
 pub fn create(app: &AppHandle, lang: Lang) -> Result<()> {
     let show = MenuItem::with_id(
         app,
@@ -97,5 +121,6 @@ pub fn create(app: &AppHandle, lang: Lang) -> Result<()> {
             }
         })
         .build(app)?;
+    app.manage(TrayMenu { show, quit });
     Ok(())
 }

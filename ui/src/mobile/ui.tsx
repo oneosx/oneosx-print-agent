@@ -1,12 +1,13 @@
 // Small presentational building blocks of the phone page.
 
 import { getThemePreference, setThemePreference, type ThemePreference } from "../theme";
-import { CircleAlert, Monitor, Moon, Sun, X, type LucideIcon } from "lucide-react";
+import { ChevronDown, CircleAlert, Languages, Monitor, Moon, Sun, X, type LucideIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import logoUrl from "../assets/logo.svg";
+import { getStoredLanguage, isLang, LANGUAGES, languageName, resolveLanguage, setStoredLanguage } from "../i18n";
 import { t } from "../i18n/mobile";
-import { segment, segmentTrack, toneBanner, type Tone } from "./styles";
+import { input, segment, segmentTrack, toneBanner, type Tone } from "./styles";
 
 /** App logo, the same artwork as the app icon. */
 export function BrandMark({ size = "md" }: { size?: "md" | "lg" }) {
@@ -73,6 +74,39 @@ const THEME_OPTIONS: readonly { value: ThemePreference; icon: LucideIcon; label:
     { value: "light", icon: Sun, label: "themeLight" },
     { value: "dark", icon: Moon, label: "themeDark" },
   ];
+
+/** Language select; the page reloads in the chosen language. */
+export function LanguageControl() {
+  return (
+    <div className="relative">
+      <Languages
+        aria-hidden
+        className="pointer-events-none absolute top-1/2 left-3.5 size-[18px] -translate-y-1/2 text-fg-subtle"
+      />
+      <select
+        aria-label={t("language")}
+        className={`${input} min-h-11 appearance-none pr-10 pl-10 text-[15px]`}
+        defaultValue={getStoredLanguage() ?? ""}
+        onChange={(event) => {
+          const value = event.target.value;
+          setStoredLanguage(isLang(value) ? value : null);
+          location.reload();
+        }}
+      >
+        <option value="">{t("languageSystem", { language: languageName(resolveLanguage(null)) })}</option>
+        {LANGUAGES.map(({ tag, name }) => (
+          <option key={tag} value={tag} lang={tag}>
+            {name}
+          </option>
+        ))}
+      </select>
+      <ChevronDown
+        aria-hidden
+        className="pointer-events-none absolute top-1/2 right-3.5 size-[18px] -translate-y-1/2 text-fg-subtle"
+      />
+    </div>
+  );
+}
 
 /** System / Light / Dark segmented control. */
 export function ThemeControl() {

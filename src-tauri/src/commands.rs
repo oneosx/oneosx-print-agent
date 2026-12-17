@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use oneosx_print_agent::error::{AgentError, ErrorCode};
 use oneosx_print_agent::model::{
-    Barcode, BarcodeKind, Capabilities, CommandLanguage, LabelTemplate,
+    Barcode, BarcodeKind, Capabilities, CommandLanguage, LabelTemplate, UiLanguage,
+    deserialize_nullable,
 };
 use oneosx_print_agent::{
     Agent, ApprovedOrigin, BluetoothStatus, Device, DiscoveredPrinter, JobContent, JobRecord,
@@ -13,7 +14,7 @@ use oneosx_print_agent::{
     SettingsUpdate,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager as _, State};
 use tauri_plugin_autostart::ManagerExt as _;
 
 use crate::i18n::{Lang, Text};
@@ -123,7 +124,8 @@ pub fn set_default_printer(agent: State<'_, Agent>, id: Option<String>) -> Resul
 /// 60x40 mm. Other printers get the document test page (`agent.test_page`),
 /// a one-page A4 PDF.
 #[tauri::command]
-pub fn test_print(agent: State<'_, Agent>, lang: State<'_, Lang>, id: String) -> Result<JobRecord> {
+pub fn test_print(agent: State<'_, Agent>, id: String) -> Result<JobRecord> {
+    let lang = Lang::detect(agent.settings().language);
     let printer = agent
         .printers()
         .into_iter()
@@ -238,6 +240,8 @@ pub struct DesktopSettings {
     bluetooth_enabled: bool,
     autostart: bool,
     default_printer: Option<String>,
+    /// `None` follows the system.
+    language: Option<UiLanguage>,
 }
 
 #[derive(Deserialize)]
@@ -246,6 +250,9 @@ pub struct DesktopSettingsUpdate {
     lan_enabled: Option<bool>,
     bluetooth_enabled: Option<bool>,
     autostart: Option<bool>,
+    /// Explicit `null` follows the system again; absent leaves it unchanged.
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    language: Option<Option<UiLanguage>>,
 }
 
 fn desktop_settings(app: &AppHandle, agent: &Agent) -> Result<DesktopSettings> {
@@ -255,6 +262,7 @@ fn desktop_settings(app: &AppHandle, agent: &Agent) -> Result<DesktopSettings> {
         bluetooth_enabled: settings.bluetooth_enabled,
         autostart: autostart_enabled(app)?,
         default_printer: settings.default_printer,
+        language: settings.language,
     })
 }
 
@@ -290,15 +298,34 @@ pub async fn update_settings(
         })?;
         tracing::info!(enabled = enable, "autostart changed");
     }
-    if update.lan_enabled.is_some() || update.bluetooth_enabled.is_some() {
-        agent
+    if update.lan_enabled.is_some()
+        || update.bluetooth_enabled.is_some()
+        || update.language.is_some()
+    {
+        let before = agent.settings().language;
+        let settings = agent
             .update_settings(SettingsUpdate {
                 lan_enabled: update.lan_enabled,
                 bluetooth_enabled: update.bluetooth_enabled,
+                language: update.language,
             })
             .await?;
+        if settings.language != before {
+            apply_language(&app, Lang::detect(settings.language));
+        }
     }
     desktop_settings(&app, &agent)
+}
+
+/// Native text follows a language change right away; the web UI reloads
+/// itself.
+fn apply_language(app: &AppHandle, lang: Lang) {
+    crate::tray::set_language(app, lang);
+    if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW)
+        && let Err(err) = window.set_title(lang.text(Text::AppName))
+    {
+        tracing::warn!(error = %err, "cannot update window title");
+    }
 }
 
 #[tauri::command]

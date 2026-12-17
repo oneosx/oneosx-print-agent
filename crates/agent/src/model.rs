@@ -1,7 +1,47 @@
 //! Serializable types shared across modules and exposed over HTTP and IPC.
 //! JSON uses camelCase field names and snake_case enum values.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Language of the desktop UI and the native shell. Serialized as its BCP 47
+/// tag (`ui/src/i18n/index.ts` `LANGUAGES`), unlike other enums.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "zh-TW")]
+    ZhTw,
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "ja")]
+    Ja,
+    #[serde(rename = "ko")]
+    Ko,
+    #[serde(rename = "es")]
+    Es,
+    #[serde(rename = "fr")]
+    Fr,
+    #[serde(rename = "de")]
+    De,
+    #[serde(rename = "pt-BR")]
+    PtBr,
+    #[serde(rename = "ru")]
+    Ru,
+    #[serde(rename = "vi")]
+    Vi,
+    #[serde(rename = "id")]
+    Id,
+}
+
+/// For `Option<Option<T>>` update fields with `#[serde(default)]`: an absent
+/// field stays `None` (unchanged), an explicit `null` becomes `Some(None)`.
+pub fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 
 /// Command language a printer understands when fed raw bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

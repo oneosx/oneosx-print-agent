@@ -1,6 +1,7 @@
 import { useId, type ReactNode } from "react";
 
 import type { SettingsUpdate } from "../api";
+import { isLang, LANGUAGES, languageName, resolveLanguage, type Lang } from "../i18n";
 import { t } from "../i18n/desktop";
 import { useAction } from "./hooks";
 import { bluetoothText, bluetoothTone } from "./status";
@@ -14,6 +15,7 @@ import {
   LoadingRegion,
   PageHeader,
   SegmentedControl,
+  Select,
   Skeleton,
   StatusDot,
   Switch,
@@ -29,10 +31,11 @@ export function SettingsPage() {
       <PageHeader title={t("pageSettings")} />
 
       <div className="flex flex-col gap-4">
-        <Card>
+        <Card className="divide-y divide-line">
           <Row titleId={appearanceId} title={t("appearanceTitle")}>
             <SegmentedControl label={t("appearanceTitle")} value={theme} options={THEME_OPTIONS} onChange={setTheme} />
           </Row>
+          <LanguageRow />
         </Card>
 
         <Card className="divide-y divide-line">
@@ -124,6 +127,41 @@ function Row({
         )}
       </div>
       {children}
+    </div>
+  );
+}
+
+/** The language applies on reload; the window comes back to this page. */
+function LanguageRow() {
+  const { state, actions } = useStore();
+  const save = useAction(async (language: Lang | null) => {
+    await actions.updateSettings({ language });
+    location.reload();
+  });
+  const titleId = useId();
+
+  return (
+    <div>
+      <Row titleId={titleId} title={t("languageLabel")}>
+        <Select
+          aria-labelledby={titleId}
+          className="w-56 max-w-full"
+          value={state.settings?.language ?? ""}
+          disabled={!state.settings || save.busy}
+          onChange={(event) => {
+            const value = event.target.value;
+            void save.run(isLang(value) ? value : null);
+          }}
+        >
+          <option value="">{t("languageSystem", { language: languageName(resolveLanguage(null)) })}</option>
+          {LANGUAGES.map(({ tag, name }) => (
+            <option key={tag} value={tag} lang={tag}>
+              {name}
+            </option>
+          ))}
+        </Select>
+      </Row>
+      <ErrorMessage error={save.error} detail className="-mt-1 px-5 pb-4" />
     </div>
   );
 }

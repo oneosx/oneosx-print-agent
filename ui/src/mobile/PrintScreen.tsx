@@ -8,7 +8,7 @@ import { PrinterPicker } from "./PrinterPicker";
 import { PrintForm } from "./PrintForm";
 import { isUnauthorized } from "./session";
 import { toneDot, type Tone } from "./styles";
-import { BrandMark, ThemeControl } from "./ui";
+import { BrandMark, LanguageControl, ThemeControl } from "./ui";
 
 const SELECTED_PRINTER_KEY = "oneosx.printAgent.printer";
 /** Jobs shown; the agent keeps more, but a phone only needs the recent ones. */
@@ -199,6 +199,8 @@ function HeaderMenu({ deviceName, onUnpair }: { deviceName: string | null; onUnp
           <div className="px-1 pb-2">
             <p className="px-1.5 pb-2 text-[13px] font-medium text-fg-subtle">{t("appearance")}</p>
             <ThemeControl />
+            <p className="px-1.5 pt-3 pb-2 text-[13px] font-medium text-fg-subtle">{t("language")}</p>
+            <LanguageControl />
           </div>
           <div className="mx-1 border-t border-line" />
           <button

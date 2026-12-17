@@ -36,7 +36,7 @@ crates/agent/     核心库：任务、队列、渲染、指令编码、输出�
 src-tauri/        桌面外壳：窗口、托盘、开机启动、单实例、IPC 命令、HTML 渲染
 ui/               前端：桌面界面和手机端页面
 sdk/js/           浏览器接入用的 JS SDK
-relay/            云端中转的参考实现（M4 才建）
+relay/            云端中转的参考实现（M6 才建）
 ```
 
 依赖方向只有一个：`src-tauri` 依赖 `crates/agent`，反过来不行。`crates/agent` 不依赖任何 GUI 库，必须能脱离外壳单独测试。HTML 转 PDF 需要 WebView，由 `crates/agent` 定义接口、`src-tauri` 实现。
@@ -136,7 +136,7 @@ relay/            云端中转的参考实现（M4 才建）
 
 ### 界面
 
-- 所有面向用户的文字走 i18n，同时提供 `zh-CN` 和 `en`。
+- 所有面向用户的文字走 i18n，12 种语言都要齐全，缺一条就是类型错误。新增文字先加到 `zh-CN`，再补齐其他语言。
 - 启动流程不能有阻塞式的询问。服务必须在进程启动后立即可用。
 - 关闭窗口是最小化到托盘，退出只在托盘菜单里。
 - 界面状态靠事件推送更新，不做“刷新”按钮。
@@ -216,7 +216,7 @@ pnpm tauri build --no-bundle     # 单文件可执行程序，不生成安装包
 - 标识符、代码注释和提交信息用英文；面向用户的文档用中文。
 - 英文品牌名一律小写 `oneosx`，产品英文名 `oneosx Print Agent`。中文品牌名是“混沌”，产品中文名“混沌打印助手”，中文界面和中文文档用中文名。代码标识符、包名和服务名（`oneosx-print-agent`）不变。
 - 前端和 SDK 开启 TypeScript 严格模式。界面和 Rust 之间的 IPC 类型集中在 `ui/src/api.ts`，每个类型注明对应的 Rust 定义。
-- 界面文字：桌面在 `ui/src/i18n/desktop.ts`，手机页在 `ui/src/i18n/mobile.ts`，错误码翻译在 `ui/src/i18n/errors.ts`；原生文字（托盘、对话框、窗口标题）在 `src-tauri/src/i18n.rs`。新增错误码必须同时加进 `crates/agent/src/error.rs`、`sdk/js/src/errors.ts` 和 `ui/src/i18n/errors.ts`。
+- 界面文字：每种语言一个目录 `ui/src/i18n/locales/<tag>/`，桌面在 `desktop.ts`，手机页在 `mobile.ts`，错误码翻译在 `errors.ts`。`zh-CN` 是源，它的键就是键集；其他语言用 `satisfies` 对应的 `*Messages` 类型，缺键或多键都是类型错误，所以加键要同时加进全部语言。`ui/src/i18n/index.ts` 是唯一决定语言的地方（跟随系统或手动选择；桌面存在配置的 `language` 里，手机页存在 `localStorage`），日期和数字格式都用它的 `lang`。原生文字（托盘、对话框、窗口标题）在 `src-tauri/src/i18n.rs`，同样覆盖全部语言。新增错误码必须同时加进 `crates/agent/src/error.rs`、`sdk/js/src/errors.ts` 和每种语言的 `locales/<tag>/errors.ts`。
 - 主题：`ui/src/theme.ts` 是唯一决定深浅色的地方（跟随系统或手动选择），样式用 class 方式的 `dark` 变体。浅色和深色都要逐页检查。
 - 只在 Rust 和 SDK 两边都出现的常量（服务名、端口范围），两边互相注明出处，改一边必须同时改另一边。
 - JS SDK 不带运行时依赖，不依赖任何前端框架。

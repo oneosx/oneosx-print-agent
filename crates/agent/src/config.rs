@@ -10,12 +10,12 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::access::{self, ApprovedOrigin};
 use crate::clock;
 use crate::error::{AgentError, ErrorCode};
-use crate::model::PrinterProfile;
+use crate::model::{PrinterProfile, UiLanguage};
 use crate::printers::{self, NetworkPrinterConfig};
 
 pub(crate) const CONFIG_VERSION: u32 = 1;
@@ -37,6 +37,13 @@ pub(crate) struct Config {
     /// User-chosen default printer id.
     #[serde(default)]
     pub default_printer: Option<String>,
+    /// UI and tray language; absent follows the system.
+    #[serde(
+        default,
+        deserialize_with = "lenient_language",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub language: Option<UiLanguage>,
     #[serde(default)]
     pub origins: Vec<ApprovedOrigin>,
     #[serde(default)]
@@ -56,6 +63,7 @@ impl Default for Config {
             bluetooth_enabled: false,
             install_id: None,
             default_printer: None,
+            language: None,
             origins: Vec::new(),
             devices: Vec::new(),
             network_printers: Vec::new(),
@@ -132,6 +140,20 @@ impl Config {
         });
         self
     }
+}
+
+/// A language this version does not know (e.g. written by a newer one, or
+/// hand-edited) follows the system instead of failing the whole file.
+fn lenient_language<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<UiLanguage>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        Option::<UiLanguage>::deserialize(&value).unwrap_or_else(|_| {
+            tracing::error!(%value, "ignoring unknown language in the configuration");
+            None
+        }),
+    )
 }
 
 fn keep(valid: bool, what: &str, id: &str) -> bool {
@@ -275,6 +297,7 @@ mod tests {
         });
         config.install_id = Some("0123456789abcdef0123456789abcdef".to_owned());
         config.bluetooth_enabled = true;
+        config.language = Some(UiLanguage::PtBr);
         config.network_printers.push(NetworkPrinterConfig {
             id: "net-0123456789ab".to_owned(),
             name: "Warehouse".to_owned(),
@@ -335,6 +358,34 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(raw["version"], 1);
+        assert!(raw.get("language").is_none(), "{raw}");
+
+        store.save(&config).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("config.json")).unwrap()).unwrap();
+        assert_eq!(raw["language"], "pt-BR");
+    }
+
+    #[test]
+    fn unknown_language_follows_the_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        for language in [r#""xx""#, "42", "null"] {
+            fs::write(
+                dir.path().join("config.json"),
+                format!(r#"{{"version":1,"lanEnabled":true,"language":{language}}}"#),
+            )
+            .unwrap();
+            let config = store.load().unwrap();
+            assert_eq!(config.language, None, "{language}");
+            assert!(config.lan_enabled, "{language}");
+        }
+        fs::write(
+            dir.path().join("config.json"),
+            br#"{"version":1,"language":"zh-TW"}"#,
+        )
+        .unwrap();
+        assert_eq!(store.load().unwrap().language, Some(UiLanguage::ZhTw));
     }
 
     #[cfg(unix)]

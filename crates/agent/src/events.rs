@@ -66,11 +66,12 @@ mod tests {
                 settings: Settings {
                     lan_enabled: true,
                     bluetooth_enabled: false,
-                    default_printer: None
+                    default_printer: None,
+                    language: Some(crate::model::UiLanguage::ZhCn),
                 }
             })
             .unwrap(),
-            json!({"type": "settings", "settings": {"lanEnabled": true, "bluetoothEnabled": false, "defaultPrinter": null}})
+            json!({"type": "settings", "settings": {"lanEnabled": true, "bluetoothEnabled": false, "defaultPrinter": null, "language": "zh-CN"}})
         );
         assert_eq!(
             serde_json::to_value(Event::Bluetooth {

@@ -30,7 +30,10 @@ const AUTOSTART_ARG: &str = "--autostart";
 const APP_IDENTIFIER: &str = "com.oneosx.printagent";
 
 fn main() {
-    let lang = Lang::detect();
+    // The configured language is known once the agent has loaded its
+    // configuration; dialogs before that follow the system.
+    #[cfg(windows)]
+    let lang = Lang::detect(None);
 
     #[cfg(windows)]
     if !win32::runtime_installed() {
@@ -56,7 +59,6 @@ fn main() {
             MacosLauncher::LaunchAgent,
             Some(vec![AUTOSTART_ARG]),
         ))
-        .manage(lang)
         .manage(log_tail.clone())
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -73,6 +75,7 @@ fn main() {
             })?;
             forward_agent_events(&handle, &agent);
             forward_logs(&handle, &log_tail);
+            let lang = Lang::detect(agent.settings().language);
             app.manage(agent);
 
             refresh_autostart_path(&handle);

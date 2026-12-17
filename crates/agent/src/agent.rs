@@ -20,7 +20,7 @@ use crate::error::{AgentError, ErrorCode};
 use crate::events::Event;
 use crate::ids;
 use crate::job::{JobContent, JobRecord, JobRequest, Source};
-use crate::model::Capabilities;
+use crate::model::{Capabilities, UiLanguage, deserialize_nullable};
 use crate::printers::{Ipp, IppClient, NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate};
 use crate::queue::JobStore;
 use crate::render::HtmlRenderer;
@@ -74,6 +74,8 @@ pub struct Settings {
     pub bluetooth_enabled: bool,
     /// User-chosen default printer id; `None` follows the OS default.
     pub default_printer: Option<String>,
+    /// Language of the desktop UI and the tray; `None` follows the system.
+    pub language: Option<UiLanguage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +86,13 @@ pub struct SettingsUpdate {
     /// `Some(true)` also retries a Bluetooth start that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bluetooth_enabled: Option<bool>,
+    /// `Some(None)` (JSON `null`) follows the system again.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub language: Option<Option<UiLanguage>>,
 }
 
 /// Where the agent keeps its data: `<exe dir>/data` when that directory
@@ -215,6 +224,7 @@ impl Inner {
             lan_enabled: config.lan_enabled,
             bluetooth_enabled: config.bluetooth_enabled,
             default_printer: config.default_printer.clone(),
+            language: config.language,
         }
     }
 
@@ -641,12 +651,17 @@ impl Agent {
         let before = inner.settings();
         let lan = u.lan_enabled.unwrap_or(before.lan_enabled);
         let bluetooth = u.bluetooth_enabled.unwrap_or(before.bluetooth_enabled);
-        if lan != before.lan_enabled || bluetooth != before.bluetooth_enabled {
+        let language = u.language.unwrap_or(before.language);
+        if lan != before.lan_enabled
+            || bluetooth != before.bluetooth_enabled
+            || language != before.language
+        {
             let worker = Arc::clone(inner);
             tokio::task::spawn_blocking(move || {
                 worker.update_config(|config| {
                     config.lan_enabled = lan;
                     config.bluetooth_enabled = bluetooth;
+                    config.language = language;
                     Ok(())
                 })
             })
@@ -658,6 +673,7 @@ impl Agent {
             tracing::info!(
                 lan_enabled = settings.lan_enabled,
                 bluetooth_enabled = settings.bluetooth_enabled,
+                language = ?settings.language,
                 "settings changed"
             );
             inner.emit(Event::Settings {
@@ -889,6 +905,57 @@ mod tests {
             t.agent.bluetooth() == advertising(&name, 0)
         })
         .await;
+    }
+
+    #[test]
+    fn settings_update_language_json() {
+        let parse = |json| serde_json::from_str::<SettingsUpdate>(json).unwrap();
+        assert_eq!(parse("{}").language, None);
+        assert_eq!(parse(r#"{"language":null}"#).language, Some(None));
+        assert_eq!(
+            parse(r#"{"language":"pt-BR"}"#).language,
+            Some(Some(UiLanguage::PtBr))
+        );
+        assert!(serde_json::from_str::<SettingsUpdate>(r#"{"language":"pt"}"#).is_err());
+        let clear = SettingsUpdate {
+            language: Some(None),
+            ..SettingsUpdate::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&clear).unwrap(),
+            serde_json::json!({"language": null})
+        );
+        assert_eq!(
+            serde_json::to_value(SettingsUpdate::default()).unwrap(),
+            serde_json::json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn language_is_persisted_and_cleared_by_null() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        assert_eq!(t.agent.settings().language, None);
+        let language = |language| SettingsUpdate {
+            language: Some(language),
+            ..SettingsUpdate::default()
+        };
+        let settings = t
+            .agent
+            .update_settings(language(Some(UiLanguage::Ja)))
+            .await
+            .unwrap();
+        assert_eq!(settings.language, Some(UiLanguage::Ja));
+        assert_eq!(lock(&t.agent.inner().config).language, Some(UiLanguage::Ja));
+        // Other updates leave it alone.
+        let settings = t
+            .agent
+            .update_settings(SettingsUpdate::default())
+            .await
+            .unwrap();
+        assert_eq!(settings.language, Some(UiLanguage::Ja));
+        let settings = t.agent.update_settings(language(None)).await.unwrap();
+        assert_eq!(settings.language, None);
+        assert_eq!(lock(&t.agent.inner().config).language, None);
     }
 
     #[tokio::test]

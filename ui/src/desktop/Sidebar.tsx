@@ -185,8 +185,11 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (page: P
                 expanded ? "" : "group-hover/brand:opacity-0 group-has-focus-visible/brand:opacity-0"
               }`}
             />
-            <Fade shown={expanded} className="text-sm font-semibold tracking-[-0.01em] text-fg">
-              {t("appName")}
+            {/* pr-10 keeps long translated names clear of the collapse button. */}
+            <Fade shown={expanded} className="min-w-0 pr-10 text-sm font-semibold tracking-[-0.01em] text-fg">
+              <span className="block truncate" title={t("appName")}>
+                {t("appName")}
+              </span>
             </Fade>
             <button
               type="button"
