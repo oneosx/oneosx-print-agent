@@ -96,7 +96,8 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          summary=$(grep -E -A6 "^---- .* stdout ----" test.log | head -120 || true)
+          # libtest failures, plus panics of the harness-less html_render test.
+          summary=$(grep -E -A6 "^---- .* stdout ----|panicked at|^html_render: FAILED" test.log | head -120 || true)
           [ -n "$summary" ] || exit 0
           echo "::error title=Test failures on ${{ runner.os }}::${summary//$'\n'/%0A}"
 
