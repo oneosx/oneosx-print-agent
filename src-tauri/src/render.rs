@@ -74,6 +74,7 @@ mod windows {
     #![allow(unsafe_code)]
 
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::time::{Duration, Instant};
@@ -547,15 +548,43 @@ mod windows {
         deadline: Instant,
     ) -> Result<(), AgentError> {
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        // Only the document's own navigation (the first one started after
+        // NavigateToString) decides the result: a redirect the document
+        // attempts is cancelled and completes as failed, which is fine.
+        let document_navigation = Arc::new(AtomicU64::new(NO_NAVIGATION));
         let mut token = 0i64;
-        // SAFETY: the handler is owned by the webview and runs on the pumped
+        // SAFETY: the handlers are owned by the webview and run on the pumped
         // message loop.
         unsafe {
+            let started = Arc::clone(&document_navigation);
+            webview
+                .add_NavigationStarting(
+                    &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut id = 0u64;
+                            args.NavigationId(&mut id)?;
+                            let _ = started.compare_exchange(
+                                NO_NAVIGATION,
+                                id,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|err| render_failed(format!("cannot watch WebView2 navigation: {err}")))?;
             webview
                 .add_NavigationCompleted(
                     &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                         let output = match args {
                             Some(args) => {
+                                let mut id = 0u64;
+                                args.NavigationId(&mut id)?;
+                                if id != document_navigation.load(Ordering::SeqCst) {
+                                    return Ok(());
+                                }
                                 let mut success = BOOL::default();
                                 match args.IsSuccess(&mut success) {
                                     Ok(()) if success.as_bool() => Ok(()),
