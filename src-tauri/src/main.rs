@@ -76,8 +76,9 @@ fn main() {
             app.manage(agent);
 
             refresh_autostart_path(&handle);
+            // Autostart begins in the menu bar only, without a Dock icon.
             #[cfg(target_os = "macos")]
-            macos::set_dock_icon();
+            macos::show_in_dock(&handle, !autostarted);
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 window.set_title(lang.text(Text::AppName))?;
                 if !autostarted {
@@ -95,6 +96,8 @@ fn main() {
                 if let Err(err) = window.hide() {
                     tracing::warn!(error = %err, "cannot hide window");
                 }
+                #[cfg(target_os = "macos")]
+                macos::show_in_dock(window.app_handle(), false);
             }
             // The taskbar may have switched between light and dark.
             WindowEvent::ThemeChanged(_) => tray::refresh_glyph(window.app_handle()),
@@ -204,6 +207,8 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
+    #[cfg(target_os = "macos")]
+    macos::show_in_dock(app, true);
     let shown = window
         .unminimize()
         .and_then(|()| window.show())
