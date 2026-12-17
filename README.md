@@ -311,4 +311,4 @@ pnpm tauri dev                     # 启动界面开发服务器和桌面程序
 
 ## 许可证
 
-[Apache License 2.0](LICENSE)，见 [NOTICE](NOTICE)。
+本项目（打印助手、桌面版、服务器版、界面）以 [GNU General Public License v3.0 or later](LICENSE) 发布；JS SDK（`sdk/js`）单独以 [Apache License 2.0](sdk/js/LICENSE) 发布，方便业务系统引入。

@@ -10,13 +10,14 @@ all-features = true
 unmaintained = "workspace"
 
 [licenses]
-# Everything here is compatible with shipping an Apache-2.0-licensed binary.
+# Everything here is compatible with shipping a GPL-3.0-or-later binary.
 allow = [
   "0BSD",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
   "BSD-3-Clause",
   "CC0-1.0",
+  "GPL-3.0-or-later",
   "ISC",
   "MIT",
   "MIT-0",
@@ -34,17 +35,17 @@ allow = ["CDLA-Permissive-2.0"]
 
 [[licenses.clarify]]
 crate = "oneosx-print-agent"
-expression = "Apache-2.0"
+expression = "GPL-3.0-or-later"
 license-files = []
 
 [[licenses.clarify]]
 crate = "oneosx-print-agent-desktop"
-expression = "Apache-2.0"
+expression = "GPL-3.0-or-later"
 license-files = []
 
 [[licenses.clarify]]
 crate = "oneosx-print-server"
-expression = "Apache-2.0"
+expression = "GPL-3.0-or-later"
 license-files = []
 
 [bans]

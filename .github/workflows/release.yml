@@ -336,7 +336,7 @@ jobs:
           install -m 755 target/release/oneosx-print-server "$server/"
           install -m 644 packaging/linux/oneosx-print-server.service "$server/"
           install -m 644 docs/server.md "$server/README.md"
-          install -m 644 LICENSE NOTICE "$server/"
+          install -m 644 LICENSE "$server/"
           tar --owner=0 --group=0 --numeric-owner -czf "dist/$server.tar.gz" "$server"
 
       - uses: actions/upload-artifact@v7
