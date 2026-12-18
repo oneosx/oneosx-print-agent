@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `oneosx-print-agent-<版本>-windows-x64.exe` | `windows-latest` | Windows 10 / 11 x64，单个 exe，静态链接 C 运行库 |
 | `oneosx-print-agent-<版本>-windows-arm64.exe` | `windows-11-arm` | Windows 11 ARM64，单个 exe |
-| `oneosx-print-agent-<版本>-macos-universal.zip` | `macos-latest` | 通用版 `.app`（Apple 芯片和 Intel），macOS 11 及以上 |
+| `oneosx-print-agent-<版本>-macos-universal.dmg` | `macos-latest` | 通用版磁盘映像（Apple 芯片和 Intel），macOS 11 及以上；打开后把 `.app` 拖进“应用程序” |
 | `oneosx-print-agent-<版本>-linux-x64.AppImage` | `ubuntu-22.04` | 单文件，内含 WebKitGTK；需要 glibc 2.35 及以上 |
 | `oneosx-print-agent-<版本>-linux-arm64.AppImage` | `ubuntu-22.04-arm` | 同上，ARM64 |
 | `oneosx-print-server-<版本>-linux-x64.tar.gz` | `ubuntu-22.04` | 无界面服务器：程序、systemd 服务文件、安装说明（[server.md](server.md)）、许可证 |
@@ -39,7 +39,7 @@ Linux 构建机固定为 Ubuntu 22.04，是为了让程序能在较老的发行�
 满足下面全部条件才发正式版，否则发预发布版（Pre-release），发布说明里写明哪部分未签名：
 
 - Windows 两个 exe 已签名（配置了下文的 Windows 签名）；
-- macOS 的 `.app` 已签名并经过 Apple 公证（配置了下文的 macOS 签名）；
+- macOS 的 `.app` 和 `.dmg` 已签名并经过 Apple 公证（配置了下文的 macOS 签名）；
 - 版本号不带 `-`（`0.2.0-beta.1` 这类始终是预发布版）。
 
 Linux 没有统一的平台签名机制，AppImage 和服务器程序靠校验和与构建来源证明核对。
@@ -51,7 +51,7 @@ Linux 没有统一的平台签名机制，AppImage 和服务器程序靠校验�
 | Version | 读版本号；由标签触发时检查标签和版本号一致 |
 | Windows x64 / arm64 | 各自在对应架构的机器上构建 exe |
 | Sign Windows | 配了 Windows 签名就给两个 exe 签名并检查签名，没配就原样传下去 |
-| macOS universal | 构建通用版 `.app`；配了 macOS 签名就签名、公证、装订公证票据，没配就临时签名（ad-hoc）；检查两种架构都在、签名有效，打成 zip |
+| macOS universal | 构建通用版 `.app` 和拖装 DMG；配了 macOS 签名就签名、公证并装订 `.app` 和 `.dmg`，没配就临时签名（ad-hoc）；检查两种架构、签名、DMG 里的“应用程序”链接和内容 |
 | Linux x64 / arm64 | 构建 AppImage 和服务器程序，打包服务器 tar.gz |
 | Checksums, provenance, release | 生成 `SHA256SUMS`、构建来源证明；由标签触发时创建 GitHub Release |
 
@@ -79,7 +79,12 @@ gh attestation verify oneosx-print-agent-0.2.0-linux-x64.AppImage --repo oneosx/
 签名：
 
 ```bash
-# macOS，解压后
+# macOS
+codesign --verify --verbose=2 oneosx-print-agent-0.2.0-macos-universal.dmg
+spctl --assess --type open --context context:primary-signature --verbose=4 oneosx-print-agent-0.2.0-macos-universal.dmg
+xcrun stapler validate oneosx-print-agent-0.2.0-macos-universal.dmg
+
+# 打开 DMG，拖出或打开其中的 .app 后
 codesign --verify --deep --strict --verbose=2 "oneosx Print Agent.app"
 spctl --assess --type execute --verbose=4 "oneosx Print Agent.app"   # 已公证时显示 source=Notarized Developer ID
 ```
@@ -110,7 +115,7 @@ gh variable set 名字 --env release --repo oneosx/oneosx-print-agent --body "�
 
 ### macOS：Developer ID 签名和公证
 
-没有签名和公证的 `.app` 从网上下载后，macOS 会拦着不让打开，用户要到“系统设置”里手动放行。配好下面 6 个 secret 后，工作流会用 Developer ID 证书签名、提交 Apple 公证并把公证票据装订进 `.app`，用户双击即可打开。
+没有签名和公证的 `.dmg` 和里面的 `.app` 从网上下载后，macOS 会拦着不让打开，用户要到“系统设置”里手动放行。配好下面 6 个 secret 后，工作流会用 Developer ID 证书签名、提交 Apple 公证并把公证票据装订进 `.app` 和 `.dmg`，用户打开 DMG、拖进“应用程序”即可打开。
 
 需要：一台 Mac、一个开启了双重认证的 Apple 账户。
 
@@ -138,7 +143,7 @@ gh variable set 名字 --env release --repo oneosx/oneosx-print-agent --body "�
    | `APPLE_ID` | Apple 账户邮箱 |
    | `APPLE_PASSWORD` | 第 7 步的 App 专用密码 |
 
-9. **试跑。** 按“出一个版本”第 2 步手动跑一次，macOS 任务的日志里应出现 `Notarizing` 和 `stapling`，“Verify and package”这一步通过。
+9. **试跑。** 按“出一个版本”第 2 步手动跑一次，macOS 任务的日志里应出现 `Notarizing` 和 `stapling`（`.app` 和 `.dmg` 都会公证并装订票据），“Verify and package”这一步通过。
 10. **收尾。** 删掉桌面上的 `.p12` 和终端里的剪贴板内容。证书和私钥仍在你 Mac 的钥匙串里，可以再导出。
 
 注意：
@@ -214,11 +219,11 @@ gh variable set 名字 --env release --repo oneosx/oneosx-print-agent --body "�
 pnpm install
 pnpm tauri build --no-bundle                                   # Windows：target/release/oneosx-print-agent.exe
 
-rustup target add aarch64-apple-darwin x86_64-apple-darwin      # macOS 通用版，只需一次
-pnpm tauri build --target universal-apple-darwin --bundles app  # target/universal-apple-darwin/release/bundle/macos/
+rustup target add aarch64-apple-darwin x86_64-apple-darwin            # macOS 通用版，只需一次
+pnpm tauri build --target universal-apple-darwin --bundles app,dmg     # target/universal-apple-darwin/release/bundle/{macos,dmg}/
 
 pnpm tauri build --bundles appimage                            # Linux：target/release/bundle/appimage/
 cargo build --release --bin oneosx-print-server                # 服务器：先有 ui/dist（上一条命令会构建它）
 ```
 
-macOS 本地构建默认临时签名（`tauri.conf.json` 里 `signingIdentity` 为 `-`）。在本机设置上面 macOS 那 6 个环境变量再构建，就会用 Developer ID 签名并公证。
+macOS 本地构建默认临时签名（`tauri.conf.json` 里 `signingIdentity` 为 `-`）。在本机设置上面 macOS 那 6 个环境变量再构建，就会用 Developer ID 签名并公证；工作流还会单独公证并装订最外层的 DMG。

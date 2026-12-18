@@ -209,7 +209,7 @@ pnpm --dir sdk/js build
 ```bash
 pnpm tauri dev                   # 开发模式，界面热更新
 pnpm tauri build --no-bundle     # Windows 单文件 exe
-pnpm tauri build --target universal-apple-darwin --bundles app   # macOS 通用版 .app
+pnpm tauri build --target universal-apple-darwin --bundles app,dmg  # macOS 通用版 .app 和 DMG
 pnpm tauri build --bundles appimage                               # Linux AppImage
 cargo build --release --bin oneosx-print-server                   # 服务器版（先 pnpm --dir ui build）
 cargo build --release --bin oneosx-print-relay                    # 云端中转服务（先 pnpm --dir ui build）

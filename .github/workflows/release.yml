@@ -239,23 +239,65 @@ jobs:
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
               APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
-          pnpm tauri build --target universal-apple-darwin --bundles app -- --locked
+          pnpm tauri build --target universal-apple-darwin --bundles app,dmg -- --locked
 
       - name: Verify and package
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           NOTARIZE: ${{ steps.config.outputs.notarized }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           app="target/universal-apple-darwin/release/bundle/macos/oneosx Print Agent.app"
           lipo "$app/Contents/MacOS/oneosx-print-agent" -verify_arch arm64 x86_64
           codesign --verify --deep --strict --verbose=2 "$app"
+
+          dmg_dir="target/universal-apple-darwin/release/bundle/dmg"
+          shopt -s nullglob
+          dmgs=("$dmg_dir"/*.dmg)
+          if [ "${#dmgs[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one DMG in $dmg_dir, found ${#dmgs[@]}"
+            exit 1
+          fi
+          dmg="${dmgs[0]}"
+
           if [ "$NOTARIZE" = true ]; then
+            codesign --verify --verbose=2 "$dmg"
             xcrun stapler validate "$app"
             spctl --assess --type execute --verbose=4 "$app"
+            # Tauri signs and notarizes the .app, then creates and signs the
+            # DMG without submitting it. Notarize and staple the outer DMG too.
+            if ! xcrun stapler validate "$dmg" >/dev/null 2>&1; then
+              xcrun notarytool submit "$dmg" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "$dmg"
+            fi
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
           fi
+
+          # Check the drag-to-Applications layout and the copy inside the image.
+          mount_dir="$(mktemp -d)"
+          cleanup() {
+            hdiutil detach "$mount_dir" >/dev/null 2>&1 || true
+            rmdir "$mount_dir" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg" >/dev/null
+          [ -L "$mount_dir/Applications" ]
+          [ -d "$mount_dir/oneosx Print Agent.app" ]
+          lipo "$mount_dir/oneosx Print Agent.app/Contents/MacOS/oneosx-print-agent" \
+            -verify_arch arm64 x86_64
+          codesign --verify --deep --strict --verbose=2 "$mount_dir/oneosx Print Agent.app"
+          cleanup
+          trap - EXIT
+
           mkdir dist
-          # ditto keeps the signature, the stapled ticket and the symlinks intact.
-          ditto -c -k --keepParent "$app" "dist/oneosx-print-agent-$VERSION-macos-universal.zip"
+          cp "$dmg" "dist/oneosx-print-agent-$VERSION-macos-universal.dmg"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -420,7 +462,7 @@ jobs:
           | --- | --- |
           | Windows 10 / 11 x64 | \`oneosx-print-agent-$VERSION-windows-x64.exe\` |
           | Windows 11 ARM64 | \`oneosx-print-agent-$VERSION-windows-arm64.exe\` |
-          | macOS 11 及以上（Apple 芯片和 Intel） | \`oneosx-print-agent-$VERSION-macos-universal.zip\` |
+          | macOS 11 及以上（Apple 芯片和 Intel） | \`oneosx-print-agent-$VERSION-macos-universal.dmg\` |
           | Linux x64 | \`oneosx-print-agent-$VERSION-linux-x64.AppImage\` |
           | Linux ARM64 | \`oneosx-print-agent-$VERSION-linux-arm64.AppImage\` |
           | 服务器（Linux x64，无界面） | \`oneosx-print-server-$VERSION-linux-x64.tar.gz\` |

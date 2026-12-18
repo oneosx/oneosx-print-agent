@@ -241,7 +241,7 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 | 系统 | 文件 | 用法 |
 | --- | --- | --- |
 | Windows x64 / ARM64 | `oneosx-print-agent-<版本>-windows-x64.exe` / `-windows-arm64.exe` | 放到任意文件夹，双击运行 |
-| macOS（Apple 芯片和 Intel） | `oneosx-print-agent-<版本>-macos-universal.zip` | 解压，把 `oneosx Print Agent.app` 拖进“应用程序”，双击打开 |
+| macOS（Apple 芯片和 Intel） | `oneosx-print-agent-<版本>-macos-universal.dmg` | 打开 DMG，把 `oneosx Print Agent.app` 拖进“应用程序”，推出 DMG 后双击打开 |
 | Linux x64 / ARM64 | `oneosx-print-agent-<版本>-linux-x64.AppImage` / `-linux-arm64.AppImage` | `chmod +x` 后双击或在终端运行 |
 | 服务器（Linux x64 / ARM64，无界面） | `oneosx-print-server-<版本>-linux-x64.tar.gz` / `-linux-arm64.tar.gz` | 见[服务器部署](docs/server.md) |
 | 云端中转（Linux x64 / ARM64） | `oneosx-print-relay-<版本>-linux-x64.tar.gz` / `-linux-arm64.tar.gz` | 见[云端中转](docs/relay.md) |
@@ -313,7 +313,7 @@ pnpm tauri dev                     # 启动界面开发服务器和桌面程序
 | 目标 | 命令 | 输出 |
 | --- | --- | --- |
 | Windows 单个 exe | `pnpm tauri build --no-bundle` | `target/release/` |
-| macOS 通用版 `.app` | `pnpm tauri build --target universal-apple-darwin --bundles app`（先 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`） | `target/universal-apple-darwin/release/bundle/macos/` |
+| macOS 通用版 `.app` 和 DMG | `pnpm tauri build --target universal-apple-darwin --bundles app,dmg`（先 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`） | `target/universal-apple-darwin/release/bundle/macos/`、`target/universal-apple-darwin/release/bundle/dmg/` |
 | Linux AppImage | `pnpm tauri build --bundles appimage` | `target/release/bundle/appimage/` |
 | 服务器 | `cargo build --release --bin oneosx-print-server`（先有 `ui/dist`） | `target/release/` |
 | 云端中转 | `cargo build --release --bin oneosx-print-relay`（先有 `ui/dist`） | `target/release/` |
