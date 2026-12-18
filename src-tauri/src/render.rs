@@ -510,10 +510,18 @@ mod windows {
         // SAFETY: all calls are valid on this thread; the handler's closures
         // are owned by the webview.
         unsafe {
-            webview
-                .AddWebResourceRequestedFilter(
+            // The legacy `AddWebResourceRequestedFilter` does not intercept
+            // iframe requests; the source-kinds overload covers every frame.
+            let webview22 = webview.cast::<ICoreWebView2_22>().map_err(|err| {
+                render_failed(format!(
+                    "WebView2 is too old to block frame requests: {err}"
+                ))
+            })?;
+            webview22
+                .AddWebResourceRequestedFilterWithRequestSourceKinds(
                     &HSTRING::from("*"),
                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
                 )
                 .map_err(|err| {
                     render_failed(format!("cannot add the WebView2 request filter: {err}"))
