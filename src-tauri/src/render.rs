@@ -82,7 +82,8 @@ mod windows {
     use oneosx_print_agent::render::{HtmlPage, sandbox_html};
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
-        AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+        CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
         NavigationStartingEventHandler, NewWindowRequestedEventHandler, PrintToPdfCompletedHandler,
@@ -305,6 +306,17 @@ mod windows {
         .map_err(|err| render_failed(format!("cannot size the WebView2: {err}")))?;
 
         configure_webview(&webview, &env)?;
+        // The WebResourceRequested filter gives the document empty responses
+        // for every external resource. Some requests (frame navigations,
+        // sockets) can still reach the network stack before the filter runs,
+        // so block every URL at the network layer as well.
+        call_cdp(&webview, "Network.enable", "{}", deadline)?;
+        call_cdp(
+            &webview,
+            "Network.setBlockedURLs",
+            r#"{"urls":["*"]}"#,
+            deadline,
+        )?;
         wait_for_load(&webview, html, deadline)?;
 
         let settings = unsafe {
@@ -572,6 +584,31 @@ mod windows {
         window.open = () => null;
         window.__oneosxRender = true;
     })();"#;
+
+    fn call_cdp(
+        webview: &ICoreWebView2,
+        method: &str,
+        params: &str,
+        deadline: Instant,
+    ) -> Result<String, AgentError> {
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let handler =
+            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+                let _ = tx.send(result.map(|()| json).map_err(|err| err.to_string()));
+                Ok(())
+            }));
+        // SAFETY: the method and parameters are valid UTF-16 strings and the
+        // callback is invoked on this thread's message loop.
+        unsafe {
+            webview.CallDevToolsProtocolMethod(
+                &HSTRING::from(method),
+                &HSTRING::from(params),
+                &handler,
+            )
+        }
+        .map_err(|err| render_failed(format!("cannot call {method}: {err}")))?;
+        wait(&rx, deadline, method)
+    }
 
     /// `"ready"` once our document, its subresources and its web fonts have
     /// loaded. `readyState` (not the `load` event) also covers a document
