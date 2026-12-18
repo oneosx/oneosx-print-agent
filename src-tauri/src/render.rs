@@ -73,17 +73,20 @@ mod windows {
     // FFI wrappers are the only place unsafe code is allowed (see AGENTS.md).
     #![allow(unsafe_code)]
 
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use oneosx_print_agent::error::AgentError;
     use oneosx_print_agent::render::{HtmlPage, sandbox_html};
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
-        AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-        CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
         NavigationStartingEventHandler, NewWindowRequestedEventHandler, PrintToPdfCompletedHandler,
@@ -101,6 +104,79 @@ mod windows {
     use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
     use super::{render_failed, valid_page};
+
+    /// A loopback proxy that answers every request with 403. WebView2 sends
+    /// all HTTP(S) traffic through it (including loopback, because the bypass
+    /// list removes the implicit loopback exception), so requests that skip
+    /// `WebResourceRequested`, such as frame navigations and speculative
+    /// connections, cannot reach their destination.
+    struct BlockingProxy {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl BlockingProxy {
+        fn start() -> Result<Self, AgentError> {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|err| {
+                render_failed(format!("cannot start the HTML render proxy: {err}"))
+            })?;
+            listener.set_nonblocking(true).map_err(|err| {
+                render_failed(format!("cannot configure the HTML render proxy: {err}"))
+            })?;
+            let port = listener
+                .local_addr()
+                .map_err(|err| {
+                    render_failed(format!("cannot read the HTML render proxy address: {err}"))
+                })?
+                .port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let thread = std::thread::Builder::new()
+                .name("oneosx-render-proxy".to_owned())
+                .spawn(move || {
+                    while !stop_thread.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                                let mut buffer = [0u8; 512];
+                                let _ = stream.read(&mut buffer);
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                let _ = stream.flush();
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .map_err(|err| {
+                    render_failed(format!("cannot launch the HTML render proxy: {err}"))
+                })?;
+            Ok(Self {
+                port,
+                stop,
+                thread: Some(thread),
+            })
+        }
+
+        fn port(&self) -> u16 {
+            self.port
+        }
+    }
+
+    impl Drop for BlockingProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
 
     /// Only the document itself (NavigateToString: `about:blank`, `data:` or
     /// no URI) may load; links, meta refreshes and script redirects are
@@ -286,8 +362,9 @@ mod windows {
         let px_height = mm_to_px(height_mm);
         let window = HiddenWindow::new(px_width, px_height)?;
         let deadline = deadline_after(timeout);
+        let proxy = BlockingProxy::start()?;
 
-        let env = create_environment(temp.path(), deadline)?;
+        let env = create_environment(temp.path(), proxy.port(), deadline)?;
         let controller = create_controller(&env, window.hwnd(), deadline)?;
         let controller = ControllerGuard(controller);
         // SAFETY: the controller is valid and on this thread.
@@ -306,17 +383,6 @@ mod windows {
         .map_err(|err| render_failed(format!("cannot size the WebView2: {err}")))?;
 
         configure_webview(&webview, &env)?;
-        // The WebResourceRequested filter gives the document empty responses
-        // for every external resource. Some requests (frame navigations,
-        // sockets) can still reach the network stack before the filter runs,
-        // so block every URL at the network layer as well.
-        call_cdp(&webview, "Network.enable", "{}", deadline)?;
-        call_cdp(
-            &webview,
-            "Network.setBlockedURLs",
-            r#"{"urls":["*"]}"#,
-            deadline,
-        )?;
         wait_for_load(&webview, html, deadline)?;
 
         let settings = unsafe {
@@ -390,6 +456,7 @@ mod windows {
 
     fn create_environment(
         dir: &Path,
+        proxy_port: u16,
         deadline: Instant,
     ) -> Result<ICoreWebView2Environment, AgentError> {
         let (tx, rx) = mpsc::channel::<Result<ICoreWebView2Environment, String>>();
@@ -408,12 +475,13 @@ mod windows {
         // SAFETY: the options object is not shared yet; this only writes its
         // browser argument string before it is passed to WebView2.
         unsafe {
-            options.set_additional_browser_arguments(
+            options.set_additional_browser_arguments(format!(
                 "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
                  --disable-background-networking --disable-component-update \
-                 --disable-sync --no-first-run --disable-extensions"
-                    .to_owned(),
-            );
+                 --disable-sync --no-first-run --disable-extensions \
+                 --proxy-server=http://127.0.0.1:{proxy_port} \
+                 --proxy-bypass-list=<-loopback>"
+            ));
         }
         // SAFETY: the option interfaces and callback stay alive for the
         // duration of the call; the user data folder path is NUL-terminated
@@ -584,31 +652,6 @@ mod windows {
         window.open = () => null;
         window.__oneosxRender = true;
     })();"#;
-
-    fn call_cdp(
-        webview: &ICoreWebView2,
-        method: &str,
-        params: &str,
-        deadline: Instant,
-    ) -> Result<String, AgentError> {
-        let (tx, rx) = mpsc::channel::<Result<String, String>>();
-        let handler =
-            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
-                let _ = tx.send(result.map(|()| json).map_err(|err| err.to_string()));
-                Ok(())
-            }));
-        // SAFETY: the method and parameters are valid UTF-16 strings and the
-        // callback is invoked on this thread's message loop.
-        unsafe {
-            webview.CallDevToolsProtocolMethod(
-                &HSTRING::from(method),
-                &HSTRING::from(params),
-                &handler,
-            )
-        }
-        .map_err(|err| render_failed(format!("cannot call {method}: {err}")))?;
-        wait(&rx, deadline, method)
-    }
 
     /// `"ready"` once our document, its subresources and its web fonts have
     /// loaded. `readyState` (not the `load` event) also covers a document
