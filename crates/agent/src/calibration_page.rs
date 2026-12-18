@@ -58,7 +58,9 @@ impl CalibrationPage {
     ) -> Result<Self, AgentError> {
         let profile = &printer.profile;
         let raw = printer.kind == PrinterKind::Network
-            && printer.protocol.is_none_or(|p| p == NetworkProtocol::Raw);
+            && printer
+                .protocol
+                .is_none_or(|p| matches!(p, NetworkProtocol::Raw | NetworkProtocol::Bluetooth));
         if raw {
             let media = match (printers::raw_document_error(profile), profile.media) {
                 (Some(err), _) => return Err(err),

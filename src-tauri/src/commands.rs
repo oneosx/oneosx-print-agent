@@ -13,10 +13,10 @@ use oneosx_print_agent::logging::{LogLine, LogTail};
 use oneosx_print_agent::model::{Capabilities, UiLanguage, deserialize_nullable};
 use oneosx_print_agent::template::{BarcodeRequest, PrintTemplate};
 use oneosx_print_agent::{
-    Agent, ApprovedOrigin, DesignRequest, Device, DiscoveredPrinter, HiddenPrinter, JobRecord,
-    JobRequest, NewNetworkPrinter, NewRawPort, OriginRequest, Pairing, PeerConnection, Printer,
-    PrinterUpdate, RawPort, RelayInfo, RelayPairing, Settings, SettingsUpdate, Source,
-    UpdateStatus,
+    Agent, ApprovedOrigin, BluetoothGattService, BluetoothPrinter, DesignRequest, Device,
+    DiscoveredPrinter, HiddenPrinter, JobRecord, JobRequest, NewBluetoothPrinter,
+    NewNetworkPrinter, NewRawPort, OriginRequest, Pairing, PeerConnection, Printer, PrinterUpdate,
+    RawPort, RelayInfo, RelayPairing, Settings, SettingsUpdate, Source, UpdateStatus,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _, State};
@@ -71,6 +71,30 @@ pub async fn discover_printers(
     seconds: Option<u64>,
 ) -> Result<Vec<DiscoveredPrinter>> {
     admin::discover_printers(&agent, seconds).await
+}
+
+#[tauri::command]
+pub async fn discover_bluetooth_printers(
+    agent: State<'_, Agent>,
+    seconds: Option<u64>,
+) -> Result<Vec<BluetoothPrinter>> {
+    admin::discover_bluetooth_printers(&agent, seconds).await
+}
+
+#[tauri::command]
+pub async fn bluetooth_gatt(
+    agent: State<'_, Agent>,
+    device_id: String,
+) -> Result<Vec<BluetoothGattService>> {
+    admin::bluetooth_gatt(&agent, device_id).await
+}
+
+#[tauri::command]
+pub async fn add_bluetooth_printer(
+    agent: State<'_, Agent>,
+    printer: NewBluetoothPrinter,
+) -> Result<Printer> {
+    admin::add_bluetooth_printer(&agent, printer).await
 }
 
 /// Deletes a network printer or hides a system printer.

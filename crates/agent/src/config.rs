@@ -16,7 +16,7 @@ use crate::access::{self, ApprovedOrigin};
 use crate::clock;
 use crate::error::{AgentError, ErrorCode};
 use crate::model::{PrinterProfile, UiLanguage};
-use crate::printers::{self, NetworkPrinterConfig};
+use crate::printers::{self, BluetoothPrinterConfig, NetworkPrinterConfig};
 
 pub(crate) const CONFIG_VERSION: u32 = 1;
 const FILE_NAME: &str = "config.json";
@@ -53,6 +53,9 @@ pub(crate) struct Config {
     pub devices: Vec<StoredDevice>,
     #[serde(default)]
     pub network_printers: Vec<NetworkPrinterConfig>,
+    /// User-configured BLE GATT printers; never scanned automatically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bluetooth_printers: Vec<BluetoothPrinterConfig>,
     /// Profile overrides of system printers, by printer id.
     #[serde(default)]
     pub profiles: BTreeMap<String, PrinterProfile>,
@@ -87,6 +90,7 @@ impl Default for Config {
             origins: Vec::new(),
             devices: Vec::new(),
             network_printers: Vec::new(),
+            bluetooth_printers: Vec::new(),
             profiles: BTreeMap::new(),
             hidden_printers: BTreeSet::new(),
             raw_ports: Vec::new(),
@@ -164,6 +168,13 @@ impl Config {
                 &printer.id,
             )
         });
+        let mut seen_bt = HashSet::new();
+        self.bluetooth_printers.retain(|printer| {
+            let valid = printers::is_bluetooth_printer_id(&printer.id)
+                && printer.validate().is_ok()
+                && seen_bt.insert(printer.id.clone());
+            keep(valid, "Bluetooth printer", &printer.id)
+        });
         self.profiles.retain(|id, profile| {
             keep(
                 printers::validate_profile(profile).is_ok(),
@@ -177,9 +188,11 @@ impl Config {
         crate::relay::sanitize(&mut self.relay, &mut self.devices);
         crate::peer::sanitize(&mut self.peers, &mut self.network_printers);
         let network_printers = &self.network_printers;
+        let bluetooth_printers = &self.bluetooth_printers;
         self.shared_printers.retain(|id| {
             let valid = printers::is_system_id(id)
-                || network_printers.iter().any(|printer| printer.id == *id);
+                || network_printers.iter().any(|printer| printer.id == *id)
+                || bluetooth_printers.iter().any(|printer| printer.id == *id);
             keep(valid, "shared printer", id)
         });
         self
@@ -524,6 +537,31 @@ mod tests {
         config.install_id = Some("not-hex".to_owned());
         store.save(&config).unwrap();
         assert_eq!(store.load().unwrap().install_id, None);
+    }
+
+    #[test]
+    fn bluetooth_printers_round_trip_and_drop_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        let mut config = Config::default();
+        config.bluetooth_printers.push(BluetoothPrinterConfig {
+            id: "bt-0123456789ab".to_owned(),
+            name: "Label BT".to_owned(),
+            device_id: "AA:BB:CC:DD:EE:FF".to_owned(),
+            service_uuid: "0000ffe0-0000-1000-8000-00805f9b34fb".to_owned(),
+            characteristic_uuid: "0000ffe1-0000-1000-8000-00805f9b34fb".to_owned(),
+            profile: PrinterProfile::default(),
+        });
+        store.save(&config).unwrap();
+        assert_eq!(
+            store.load().unwrap().bluetooth_printers,
+            config.bluetooth_printers
+        );
+
+        let mut invalid = config.clone();
+        invalid.bluetooth_printers[0].service_uuid = "not-a-uuid".to_owned();
+        store.save(&invalid).unwrap();
+        assert!(store.load().unwrap().bluetooth_printers.is_empty());
     }
 
     #[test]

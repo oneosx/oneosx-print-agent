@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::agent::{Inner, lock};
+use crate::bluetooth_printer::BluetoothPrinterClient;
 use crate::clock;
 use crate::document::{self, HtmlChrome, PreparedDocument};
 use crate::encode;
@@ -329,8 +330,10 @@ impl Inner {
                 options: request.options,
             })
         } else if is_document {
-            if printer.protocol == Some(NetworkProtocol::Raw)
-                && let Some(err) = printers::raw_document_error(&printer.profile)
+            if matches!(
+                printer.protocol,
+                Some(NetworkProtocol::Raw | NetworkProtocol::Bluetooth)
+            ) && let Some(err) = printers::raw_document_error(&printer.profile)
             {
                 return Err(err);
             }
@@ -343,8 +346,11 @@ impl Inner {
             }
             // RAW printers rasterize the HTML at the profile's resolution;
             // barcodes snap their modules to those dots.
-            let raster_dpi =
-                (printer.protocol == Some(NetworkProtocol::Raw)).then_some(printer.profile.dpi);
+            let raster_dpi = matches!(
+                printer.protocol,
+                Some(NetworkProtocol::Raw | NetworkProtocol::Bluetooth)
+            )
+            .then_some(printer.profile.dpi);
             match document::prepare(
                 request.content,
                 request.options,
@@ -553,6 +559,7 @@ impl Inner {
             .unwrap_or_default();
         let system = Arc::clone(&self.system);
         let ipp = Arc::clone(&self.ipp);
+        let ble = Arc::clone(&self.ble);
         let html = self.html.clone();
         let job_id = job_id.to_owned();
         // The payload moves to the blocking thread and is freed after sending.
@@ -578,6 +585,20 @@ impl Inner {
                 &document_name,
                 payload,
                 &calibration,
+            ),
+            Target::Bluetooth {
+                device_id,
+                service_uuid,
+                characteristic_uuid,
+                profile,
+            } => send_to_bluetooth(
+                ble,
+                html.as_deref(),
+                &device_id,
+                &service_uuid,
+                &characteristic_uuid,
+                &profile,
+                payload,
             ),
         })
         .await
@@ -1110,6 +1131,63 @@ fn send_to_system(
     })
 }
 
+/// Sends to a BLE GATT printer through its selected characteristic. The
+/// output is byte-for-byte the same command stream as a RAW printer.
+fn send_to_bluetooth(
+    ble: Arc<dyn BluetoothPrinterClient>,
+    html: Option<&dyn HtmlRenderer>,
+    device_id: &str,
+    service_uuid: &str,
+    characteristic_uuid: &str,
+    profile: &PrinterProfile,
+    payload: Payload,
+) -> Result<DeliveryOutcome, AgentError> {
+    match into_content(html, payload)? {
+        Content::Bytes(bytes) => {
+            ble.send(device_id, service_uuid, characteristic_uuid, &bytes)?;
+            Ok(DeliveryOutcome::untracked(
+                None,
+                Some(SentOutput {
+                    kind: OutputKind::Commands,
+                    bytes,
+                }),
+                None,
+            ))
+        }
+        Content::Document {
+            document,
+            settings,
+            halftone,
+            ..
+        } => {
+            let (bytes, pages, first) =
+                document_to_commands(&document, profile, &settings, halftone)?;
+            drop(document);
+            job::check_size(bytes.len())?;
+            ble.send(device_id, service_uuid, characteristic_uuid, &bytes)?;
+            let thumbnail = first.as_ref().and_then(|bitmap| {
+                preview::thumbnail_of_bitmap(bitmap)
+                    .map_err(|err| {
+                        tracing::debug!(
+                            code = ?err.code,
+                            error = %err.message,
+                            "no thumbnail for the job"
+                        );
+                    })
+                    .ok()
+            });
+            Ok(DeliveryOutcome::untracked(
+                Some(pages),
+                Some(SentOutput {
+                    kind: OutputKind::Commands,
+                    bytes,
+                }),
+                thumbnail,
+            ))
+        }
+    }
+}
+
 /// RAW TCP: documents are rasterized for the profile's media and encoded in
 /// its command language. The printer cannot report the outcome.
 fn send_to_raw(
@@ -1267,7 +1345,10 @@ mod tests {
         ColorMode, CommandLanguage, Duplex, Media, Orientation, PaperSize, PrintOptions,
         PrinterState, Scale, SpoolerJobStatus, StatusDetail,
     };
-    use crate::printers::{NewNetworkPrinter, Printer, PrinterUpdate};
+    use crate::printers::{
+        BluetoothGattCharacteristic, BluetoothGattService, BluetoothPrinter, NewBluetoothPrinter,
+        NewNetworkPrinter, Printer, PrinterUpdate,
+    };
     use crate::system::PaperChoice;
     use crate::testing::{FakeSystem, IppSent, TestAgent, eventually};
 
@@ -1308,6 +1389,114 @@ mod tests {
         })
         .await;
         inner.job(id).unwrap()
+    }
+
+    const BT_SERVICE: &str = "0000ffe0-0000-1000-8000-00805f9b34fb";
+    const BT_CHARACTERISTIC: &str = "0000ffe1-0000-1000-8000-00805f9b34fb";
+
+    fn bluetooth_request() -> NewBluetoothPrinter {
+        NewBluetoothPrinter {
+            name: "Label BT".to_owned(),
+            device_id: "AA:BB:CC:DD:EE:FF".to_owned(),
+            service_uuid: BT_SERVICE.to_owned(),
+            characteristic_uuid: BT_CHARACTERISTIC.to_owned(),
+            profile: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn bluetooth_printers_use_the_selected_gatt_characteristic() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        t.ble.devices(vec![BluetoothPrinter {
+            device_id: "AA:BB:CC:DD:EE:FF".to_owned(),
+            name: "Label BT".to_owned(),
+        }]);
+        t.ble.services(
+            "AA:BB:CC:DD:EE:FF",
+            vec![BluetoothGattService {
+                uuid: BT_SERVICE.to_owned(),
+                characteristics: vec![BluetoothGattCharacteristic {
+                    uuid: BT_CHARACTERISTIC.to_owned(),
+                    write: true,
+                }],
+            }],
+        );
+        let found = t
+            .agent
+            .discover_bluetooth_printers(Duration::from_secs(4))
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Label BT");
+        let gatt = t.agent.bluetooth_gatt("AA:BB:CC:DD:EE:FF").await.unwrap();
+        assert_eq!(gatt[0].uuid, BT_SERVICE);
+        assert!(gatt[0].characteristics[0].write);
+        assert_eq!(
+            t.agent
+                .discover_bluetooth_printers(Duration::from_secs(0))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+
+        let printer = t
+            .agent
+            .add_bluetooth_printer(bluetooth_request())
+            .await
+            .unwrap();
+        assert_eq!(printer.kind, printers::PrinterKind::Network);
+        assert_eq!(printer.protocol, Some(NetworkProtocol::Bluetooth));
+        assert_eq!(printer.address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(
+            t.agent
+                .add_bluetooth_printer(bluetooth_request())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidPrinterConfig
+        );
+        let mut bad = bluetooth_request();
+        bad.service_uuid = "not-a-uuid".to_owned();
+        assert_eq!(
+            t.agent.add_bluetooth_printer(bad).await.unwrap_err().code,
+            ErrorCode::InvalidPrinterConfig
+        );
+
+        let request = JobRequest {
+            printer: Some(printer.id.clone()),
+            ..raw(b"SIZE 60 mm,40 mm\r\nPRINT 1,1\r\n")
+        };
+        let record = t.agent.submit(request, Source::Local).unwrap();
+        let done = wait_state(&t, &record.id, JobState::Submitted).await;
+        assert_eq!(done.pages, None);
+        let sent = t.ble.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(sent[0].1, BT_SERVICE);
+        assert_eq!(sent[0].2, BT_CHARACTERISTIC);
+        assert_eq!(sent[0].3, b"SIZE 60 mm,40 mm\r\nPRINT 1,1\r\n");
+
+        t.agent.remove_printer(&printer.id).unwrap();
+        assert!(t.agent.printers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_bluetooth_probe_is_not_saved() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        t.ble.fail_with(Some(AgentError::new(
+            ErrorCode::ConnectFailed,
+            "unreachable",
+        )));
+        assert_eq!(
+            t.agent
+                .add_bluetooth_printer(bluetooth_request())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ConnectFailed
+        );
+        assert!(t.agent.printers().is_empty());
     }
 
     #[tokio::test]
@@ -1880,6 +2069,40 @@ mod tests {
             );
         }
         assert!(t.agent.jobs().is_empty());
+    }
+
+    /// Needs the raster slice (`raster::document_to_commands`).
+    #[tokio::test]
+    async fn bluetooth_printers_receive_rasterized_documents() {
+        let t = TestAgent::start(FakeSystem::new(&[])).await;
+        let printer = t
+            .agent
+            .add_bluetooth_printer(NewBluetoothPrinter {
+                profile: Some(PrinterProfile {
+                    media: media(60.0, Some(40.0)),
+                    ..PrinterProfile::default()
+                }),
+                ..bluetooth_request()
+            })
+            .await
+            .unwrap();
+        let options = PrintOptions {
+            scale: Some(Scale::Fit),
+            halftone: Some(Halftone::Dither),
+            ..Default::default()
+        };
+        let record = t
+            .agent
+            .submit(document_to(&printer, Some(options)), Source::Local)
+            .unwrap();
+        let done = wait_state(&t, &record.id, JobState::Submitted).await;
+        assert_eq!(done.pages, Some(1));
+        assert!(!done.tracking);
+        let sent = t.ble.sent();
+        assert_eq!(sent.len(), 1);
+        let bytes = &sent[0].3;
+        assert!(bytes.starts_with(b"SIZE 60"), "{:?}", &bytes[..20]);
+        assert!(bytes.windows(7).any(|window| window == b"BITMAP "));
     }
 
     /// Needs the raster slice (`raster::document_to_commands`).

@@ -4,8 +4,8 @@
 
 ## 当前状态
 
-- M1–M6 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入，全平台和服务器版，模板、设计器和校准，助手之间转发、云端中转、AirPrint / Mopria 共享、虚拟网络打印机）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机、蓝牙设备、iPhone / 安卓和两台电脑之间验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
-- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧，经 `tunnel` 转进 HTTP 路由）、`tunnel`（蓝牙和中转共用的请求分发：按通道限定可达接口和响应大小）、`relay`（云端中转客户端：WebSocket 连出、端到端加密、中转配对）、`peer`（其他电脑上的助手：配对、转发任务、跟踪对方任务）、`raw_port`（虚拟网络打印机：RAW 端口监听）、`share`（共享为 AirPrint / Mopria 打印机：IPP 服务端、URF 和 PWG 位图解码、mDNS 广播）、`system`（Windows 上是 winspool 和 Windows.Data.Pdf 渲染，macOS、Linux 上通过 IPP 直连本机 CUPS）、`render`（HTML 转 PDF 的接口、`sandbox_html`）、`admin`（桌面 IPC 命令和服务器管理接口共用的命令层）、`logging`（日志初始化和界面用的日志尾巴）、`http`、`server`、`config`、`events`。`crates/server` 是无界面服务器版（`oneosx-print-server`）：管理接口、登录、无头 Chromium 渲染 HTML、内嵌界面资源。`relay/` 是可自行部署的云端中转服务（`oneosx-print-relay`）：无状态转发密文信封、限流、内嵌手机页。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
+- M1–M7 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入、BLE GATT 蓝牙打印机，全平台和服务器版，模板、设计器和校准，助手之间转发、云端中转、AirPrint / Mopria 共享、虚拟网络打印机）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机、蓝牙设备和蓝牙打印机、iPhone / 安卓和两台电脑之间验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
+- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧，经 `tunnel` 转进 HTTP 路由）、`bluetooth_printer`（BLE GATT 中心角色：发现、列出 GATT 特征、探测和分包写入）、`tunnel`（蓝牙和中转共用的请求分发：按通道限定可达接口和响应大小）、`relay`（云端中转客户端：WebSocket 连出、端到端加密、中转配对）、`peer`（其他电脑上的助手：配对、转发任务、跟踪对方任务）、`raw_port`（虚拟网络打印机：RAW 端口监听）、`share`（共享为 AirPrint / Mopria 打印机：IPP 服务端、URF 和 PWG 位图解码、mDNS 广播）、`system`（Windows 上是 winspool 和 Windows.Data.Pdf 渲染，macOS、Linux 上通过 IPP 直连本机 CUPS）、`render`（HTML 转 PDF 的接口、`sandbox_html`）、`admin`（桌面 IPC 命令和服务器管理接口共用的命令层）、`logging`（日志初始化和界面用的日志尾巴）、`http`、`server`、`config`、`events`。`crates/server` 是无界面服务器版（`oneosx-print-server`）：管理接口、登录、无头 Chromium 渲染 HTML、内嵌界面资源。`relay/` 是可自行部署的云端中转服务（`oneosx-print-relay`）：无状态转发密文信封、限流、内嵌手机页。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
 - 下面的目录结构是目标形态，表里的模块按里程碑逐个建，没建的模块不要先建空壳。代码和本文件有出入时以代码为准，并在同一个 PR 里更新本文件。
 - 技术选型已确定：桌面外壳用 Tauri 2，界面用 React。要换选型，先改 README 和本文件，再动代码。
 - 项目没有历史包袱。不需要兼容雏形的端口、接口路径或任何旧客户端。
@@ -53,7 +53,7 @@ relay/            云端中转服务（oneosx-print-relay），可自行部署
 | `render` | HTML 转 PDF 的接口和 `sandbox_html`（实现在 `src-tauri/src/render.rs` 和 `crates/server`） |
 | `raster` | PDF 和图片到打印机分辨率的位图（`hayro`），给 RAW 和 IPP 打印机用；系统打印机由 `system` 后端渲染 |
 | `encode` | 标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL 字节 |
-| `transport` | 输出通道：系统打印队列（`system`：winspool 或 CUPS）、RAW TCP（`net`）、IPP（`ipp`） |
+| `transport` | 输出通道：系统打印队列（`system`：winspool 或 CUPS）、RAW TCP（`net`）、IPP（`ipp`）、BLE GATT（`bluetooth_printer`） |
 | `discovery` | 局域网打印机发现（mDNS） |
 | `http` | 网络接入：axum 路由、来源授权、令牌、跨域、事件推送 |
 | `bluetooth` | 蓝牙接入：助手作为外设提供服务，分帧接收请求，经 `tunnel` 转进和 HTTP 相同的路由 |
@@ -69,7 +69,7 @@ relay/            云端中转服务（oneosx-print-relay），可自行部署
 | --- | --- | --- |
 | 原始指令 | 任意 | 直接进 `transport` |
 | 文档（PDF、图片、HTML） | 有驱动的系统打印机 | HTML 经 `render` 转成 PDF，后端渲染并输出到驱动，随后跟踪系统打印队列到 `printed` |
-| 文档、标签模板 | RAW TCP 网络打印机，或以原始方式使用的系统打印机 | `render` 出位图（模板跳过），`encode` 成指令，进 `transport` |
+| 文档、标签模板 | RAW TCP 或 BLE GATT 蓝牙打印机，或以原始方式使用的系统打印机 | `render` 出位图（模板跳过），`encode` 成指令，进 `transport` |
 | 文档 | IPP 网络打印机 | 打印机支持该格式时直接进 `transport`，否则先 `render` 成它支持的格式 |
 | 任意 | 其他电脑助手上的打印机 | 原请求原样转发给那台电脑的助手（`peer`，幂等键是本机任务 ID），由它渲染、编码和校准，本机只跟踪对方任务 |
 

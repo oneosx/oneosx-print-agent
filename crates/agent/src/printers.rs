@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +66,8 @@ pub enum NetworkProtocol {
     /// forwarded unchanged and that agent renders, encodes and calibrates
     /// them. Added with `Agent::add_peer_printers` only.
     Agent,
+    /// A user-configured BLE GATT printer. Bluetooth Classic/SPP is not supported.
+    Bluetooth,
 }
 
 impl NetworkProtocol {
@@ -73,6 +76,7 @@ impl NetworkProtocol {
             Self::Raw => DEFAULT_RAW_PORT,
             Self::Ipp | Self::Ipps => DEFAULT_IPP_PORT,
             Self::Agent => *crate::server::DEFAULT_PORTS.start(),
+            Self::Bluetooth => 0,
         }
     }
 
@@ -130,6 +134,116 @@ pub struct NewNetworkPrinter {
     /// and the printer's resolution for IPP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<PrinterProfile>,
+}
+
+/// A discovered BLE peripheral. `device_id` is an opaque platform identifier;
+/// callers must pass it back unchanged and must not treat it as a network address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BluetoothPrinter {
+    pub device_id: String,
+    pub name: String,
+}
+
+/// A writable GATT characteristic offered by a selected BLE device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BluetoothGattCharacteristic {
+    pub uuid: String,
+    pub write: bool,
+}
+
+/// A GATT service and its characteristics on a selected BLE device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BluetoothGattService {
+    pub uuid: String,
+    pub characteristics: Vec<BluetoothGattCharacteristic>,
+}
+
+/// BLE GATT printer connection data, saved only after the user selects and validates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BluetoothPrinterConfig {
+    pub id: String,
+    pub name: String,
+    pub device_id: String,
+    pub service_uuid: String,
+    pub characteristic_uuid: String,
+    #[serde(default)]
+    pub profile: PrinterProfile,
+}
+
+impl BluetoothPrinterConfig {
+    pub(crate) fn validate(&self) -> Result<(), AgentError> {
+        if normalize_name(&self.name)? != self.name {
+            return Err(invalid_config("Bluetooth printer name is not normalized"));
+        }
+        if self.id.len() != 15 || !self.id.starts_with("bt-") || !is_id_hex(&self.id[3..]) {
+            return Err(invalid_config("Bluetooth printer id is invalid"));
+        }
+        if self.device_id.is_empty()
+            || self.device_id.len() > 128
+            || !self.device_id.is_ascii()
+            || self.device_id.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(invalid_config("Bluetooth device id is invalid"));
+        }
+        if normalize_gatt_uuid(&self.service_uuid).as_deref() != Some(self.service_uuid.as_str())
+            || normalize_gatt_uuid(&self.characteristic_uuid).as_deref()
+                != Some(self.characteristic_uuid.as_str())
+        {
+            return Err(invalid_config("Bluetooth GATT UUID is invalid"));
+        }
+        if normalize_profile(self.profile.clone())? != self.profile {
+            return Err(invalid_config(
+                "Bluetooth printer profile is not normalized",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A user-created BLE GATT printer configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewBluetoothPrinter {
+    pub name: String,
+    pub device_id: String,
+    pub service_uuid: String,
+    pub characteristic_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PrinterProfile>,
+}
+
+fn normalize_device_id(device_id: &str) -> Result<String, AgentError> {
+    let device_id = device_id.trim();
+    if device_id.is_empty()
+        || device_id.len() > 128
+        || !device_id.is_ascii()
+        || device_id.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(invalid_config("deviceId is invalid"));
+    }
+    Ok(device_id.to_owned())
+}
+
+fn normalize_gatt_uuid(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    let bytes = value.as_bytes();
+    (bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        }))
+    .then_some(value)
+}
+
+pub(crate) fn is_bluetooth_printer_id(id: &str) -> bool {
+    id.strip_prefix("bt-").is_some_and(is_id_hex)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +309,11 @@ fn default_raw_port() -> u16 {
 impl NetworkPrinterConfig {
     /// Whether the entry is in the canonical form the agent writes.
     pub(crate) fn validate(&self) -> Result<(), AgentError> {
+        if self.protocol == NetworkProtocol::Bluetooth {
+            return Err(invalid_config(
+                "Bluetooth printers have their own configuration entry",
+            ));
+        }
         let canonical = (
             normalize_name(&self.name)?,
             normalize_host(&self.host)?,
@@ -215,9 +334,10 @@ impl NetworkPrinterConfig {
         }
         let pin_valid = match self.protocol {
             NetworkProtocol::Ipps => self.tls_pin.as_deref().is_some_and(is_pin),
-            NetworkProtocol::Raw | NetworkProtocol::Ipp | NetworkProtocol::Agent => {
-                self.tls_pin.is_none()
-            }
+            NetworkProtocol::Raw
+            | NetworkProtocol::Ipp
+            | NetworkProtocol::Agent
+            | NetworkProtocol::Bluetooth => self.tls_pin.is_none(),
         };
         if !pin_valid {
             return Err(invalid_config(
@@ -232,9 +352,10 @@ impl NetworkPrinterConfig {
                         .as_deref()
                         .is_some_and(peer::is_remote_id)
             }
-            NetworkProtocol::Raw | NetworkProtocol::Ipp | NetworkProtocol::Ipps => {
-                self.peer.is_none() && self.remote_printer.is_none()
-            }
+            NetworkProtocol::Raw
+            | NetworkProtocol::Ipp
+            | NetworkProtocol::Ipps
+            | NetworkProtocol::Bluetooth => self.peer.is_none() && self.remote_printer.is_none(),
         };
         if !agent_valid {
             return Err(invalid_config(
@@ -296,6 +417,7 @@ impl NetworkPrinterConfig {
             },
             NetworkProtocol::Ipp | NetworkProtocol::Ipps => Target::Ipp(self.ipp_target()),
             NetworkProtocol::Agent => Target::Agent(self.agent_target(peers)?),
+            NetworkProtocol::Bluetooth => return None,
         })
     }
 }
@@ -755,6 +877,13 @@ pub(crate) enum Target {
     Ipp(IppTarget),
     /// Another computer's agent: the job is forwarded unchanged.
     Agent(AgentTarget),
+    /// A BLE GATT printer; `profile` drives rasterization of documents.
+    Bluetooth {
+        device_id: String,
+        service_uuid: String,
+        characteristic_uuid: String,
+        profile: PrinterProfile,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -773,6 +902,7 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
     let exists = |id: &str| {
         cache.system.iter().filter(visible).any(|p| p.id == id)
             || config.network_printers.iter().any(|p| p.id == id)
+            || config.bluetooth_printers.iter().any(|p| p.id == id)
     };
     let default_id = config
         .default_printer
@@ -812,7 +942,22 @@ fn compose(config: &Config, cache: &PrinterCache) -> Vec<Printer> {
         address: Some(p.address()),
         shared: config.shared_printers.contains(&p.id),
     });
-    system.chain(network).collect()
+    let bluetooth = config.bluetooth_printers.iter().map(|p| Printer {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        kind: PrinterKind::Network,
+        is_default: default_id == Some(p.id.as_str()),
+        status: cache
+            .network_status
+            .get(&p.id)
+            .cloned()
+            .unwrap_or_else(PrinterStatus::unknown),
+        profile: p.profile.clone(),
+        protocol: Some(NetworkProtocol::Bluetooth),
+        address: Some(p.device_id.clone()),
+        shared: config.shared_printers.contains(&p.id),
+    });
+    system.chain(network).chain(bluetooth).collect()
 }
 
 /// The HTTP view of printers: never reveals network addresses.
@@ -835,6 +980,7 @@ fn probe_network(
 ) -> (PrinterStatus, Option<Capabilities>, Option<PrinterProfile>) {
     match printer.protocol {
         NetworkProtocol::Raw => return (net::probe(&printer.host, printer.port), None, None),
+        NetworkProtocol::Bluetooth => return (PrinterStatus::unknown(), None, None),
         NetworkProtocol::Agent => {
             return match printer.agent_target(peers) {
                 Some(target) => {
@@ -902,6 +1048,17 @@ impl Inner {
                 .iter()
                 .find(|p| p.id == id)
                 .and_then(|p| p.target(&config.peers))
+        } else if is_bluetooth_printer_id(id) {
+            config
+                .bluetooth_printers
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| Target::Bluetooth {
+                    device_id: p.device_id.clone(),
+                    service_uuid: p.service_uuid.clone(),
+                    characteristic_uuid: p.characteristic_uuid.clone(),
+                    profile: p.profile.clone(),
+                })
         } else if config.hidden_printers.contains(id) {
             None
         } else {
@@ -1193,6 +1350,11 @@ impl Inner {
                 "printers of another computer are added by connecting to it",
             ));
         }
+        if protocol == NetworkProtocol::Bluetooth {
+            return Err(invalid_config(
+                "Bluetooth printers are added with add_bluetooth_printer",
+            ));
+        }
         let mut printer = NetworkPrinterConfig {
             id: String::new(),
             name: normalize_name(&new.name)?,
@@ -1227,6 +1389,118 @@ impl Inner {
         self.find_printer(&id)
     }
 
+    /// One-shot BLE scan. Never adds anything. Bounded to 1..=15 seconds.
+    pub(crate) fn discover_bluetooth_printers(
+        &self,
+        duration: Duration,
+    ) -> Result<Vec<BluetoothPrinter>, AgentError> {
+        if !(1..=15).contains(&duration.as_secs()) || duration.subsec_nanos() != 0 {
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "discovery takes 1 to 15 seconds",
+            ));
+        }
+        self.ble.discover(duration)
+    }
+
+    /// Connects to a selected BLE device and lists its GATT services and
+    /// characteristics. Blocking; call from a blocking thread.
+    pub(crate) fn bluetooth_gatt(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<BluetoothGattService>, AgentError> {
+        let device_id = normalize_device_id(device_id)?;
+        self.ble.gatt(&device_id)
+    }
+
+    /// Probes and saves a selected BLE GATT printer. The connection is
+    /// validated before anything is persisted. Blocking; call from a blocking
+    /// thread.
+    pub(crate) fn add_bluetooth_printer(
+        self: &Arc<Self>,
+        new: NewBluetoothPrinter,
+    ) -> Result<Printer, AgentError> {
+        let name = normalize_name(&new.name)?;
+        let device_id = normalize_device_id(&new.device_id)?;
+        let service_uuid = normalize_gatt_uuid(&new.service_uuid)
+            .ok_or_else(|| invalid_config("serviceUuid must be a 36-character UUID"))?;
+        let characteristic_uuid = normalize_gatt_uuid(&new.characteristic_uuid)
+            .ok_or_else(|| invalid_config("characteristicUuid must be a 36-character UUID"))?;
+        let profile = normalize_profile(new.profile.unwrap_or_default())?;
+        if lock(&self.config).bluetooth_printers.iter().any(|p| {
+            p.device_id == device_id
+                && p.service_uuid == service_uuid
+                && p.characteristic_uuid == characteristic_uuid
+        }) {
+            return Err(invalid_config(
+                "this Bluetooth printer has already been added",
+            ));
+        }
+        self.ble
+            .probe(&device_id, &service_uuid, &characteristic_uuid)?;
+        let id = ids::bluetooth_printer_id()?;
+        let printer = BluetoothPrinterConfig {
+            id: id.clone(),
+            name,
+            device_id,
+            service_uuid,
+            characteristic_uuid,
+            profile,
+        };
+        printer.validate()?;
+        self.update_config(|config| {
+            config.bluetooth_printers.push(printer);
+            Ok(())
+        })?;
+        lock(&self.printers).network_status.insert(
+            id.clone(),
+            PrinterStatus {
+                state: PrinterState::Ready,
+                details: Vec::new(),
+                spooler_jobs: None,
+            },
+        );
+        tracing::info!(printer = %id, "Bluetooth printer added");
+        self.publish_printers();
+        self.find_printer(&id)
+    }
+
+    /// Renames a Bluetooth printer or changes its profile. Connection fields
+    /// are changed only by removing and adding it again.
+    fn update_bluetooth_printer(
+        &self,
+        id: &str,
+        update: PrinterUpdate,
+    ) -> Result<Printer, AgentError> {
+        if update.host.is_some()
+            || update.port.is_some()
+            || update.protocol.is_some()
+            || update.path.is_some()
+        {
+            return Err(invalid_config(
+                "the connection of a Bluetooth printer is changed by removing and adding it",
+            ));
+        }
+        let name = update.name.as_deref().map(normalize_name).transpose()?;
+        let profile = update.profile.clone().map(normalize_profile).transpose()?;
+        self.update_config(|config| {
+            let printer = config
+                .bluetooth_printers
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or_else(|| not_found(id))?;
+            if let Some(name) = &name {
+                printer.name.clone_from(name);
+            }
+            if let Some(profile) = &profile {
+                printer.profile.clone_from(profile);
+            }
+            Ok(())
+        })?;
+        self.publish_printers();
+        self.find_printer(id)
+    }
+
     /// Renames, re-profiles or re-addresses a printer. Changing the
     /// connection of an IPP printer contacts it first. Blocking (network
     /// I/O); call from a blocking thread.
@@ -1235,6 +1509,9 @@ impl Inner {
         id: &str,
         update: PrinterUpdate,
     ) -> Result<Printer, AgentError> {
+        if is_bluetooth_printer_id(id) {
+            return self.update_bluetooth_printer(id, update);
+        }
         let agent = lock(&self.config)
             .network_printers
             .iter()
@@ -1246,6 +1523,11 @@ impl Inner {
         if update.protocol == Some(NetworkProtocol::Agent) {
             return Err(invalid_config(
                 "printers of another computer are added by connecting to it",
+            ));
+        }
+        if update.protocol == Some(NetworkProtocol::Bluetooth) {
+            return Err(invalid_config(
+                "Bluetooth printers are added with add_bluetooth_printer",
             ));
         }
         let name = update.name.as_deref().map(normalize_name).transpose()?;
@@ -1412,13 +1694,14 @@ impl Inner {
         self.find_printer(id)
     }
 
-    /// Deletes a network printer, or hides a system printer from the agent
+    /// Deletes a configured network or Bluetooth printer, or hides a system printer from the agent
     /// (the OS keeps it; [`Inner::restore_printer`] shows it again). The
     /// last printer of a peer takes the peer (and its token) with it; the
     /// other computer keeps this one as a paired device until revoked.
     pub(crate) fn remove_printer(&self, id: &str) -> Result<(), AgentError> {
         let network = is_network_id(id);
-        if !network {
+        let bluetooth = is_bluetooth_printer_id(id);
+        if !network && !bluetooth {
             self.find_printer(id)?;
         }
         let mut forgotten_peer = None;
@@ -1439,6 +1722,13 @@ impl Inner {
                     config.peers.retain(|p| p.id != peer);
                     forgotten_peer = Some(peer);
                 }
+            } else if bluetooth {
+                let index = config
+                    .bluetooth_printers
+                    .iter()
+                    .position(|p| p.id == id)
+                    .ok_or_else(|| not_found(id))?;
+                config.bluetooth_printers.remove(index);
             } else {
                 config.hidden_printers.insert(id.to_owned());
                 config.profiles.remove(id);
@@ -1450,9 +1740,9 @@ impl Inner {
             }
             Ok(cleared)
         })?;
-        if network {
+        if network || bluetooth {
             lock(&self.printers).forget_network(id);
-            tracing::info!(printer = %id, "network printer removed");
+            tracing::info!(printer = %id, "configured printer removed");
             if let Some(peer) = forgotten_peer {
                 tracing::info!(%peer, "peer forgotten with its last printer");
             }

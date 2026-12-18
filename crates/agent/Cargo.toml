@@ -78,6 +78,11 @@ windows = { version = "0.62", features = [
 ] }
 windows-future = "0.3"
 
+# BLE central role for configured Bluetooth printers on macOS and Windows.
+# Linux uses BlueZ directly over the zbus dependency above.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+btleplug = "0.13.6"
+
 [dev-dependencies]
 http-body-util = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

@@ -353,7 +353,33 @@ export type SpoolerJobStatus =
 export type PrinterKind = "system" | "network";
 
 /** Mirrors `NetworkProtocol` in `crates/agent` (network printers). `agent`: a printer of another computer's agent. */
-export type NetworkProtocol = "raw" | "ipp" | "ipps" | "agent";
+export type NetworkProtocol = "raw" | "ipp" | "ipps" | "agent" | "bluetooth";
+
+/** Explicitly discovered BLE device; Classic/SPP devices are unsupported. */
+export interface BluetoothPrinter {
+  deviceId: string;
+  name: string;
+}
+
+/** Discovered GATT service and characteristics on a selected BLE device. */
+export interface BluetoothGattService {
+  uuid: string;
+  characteristics: BluetoothGattCharacteristic[];
+}
+
+export interface BluetoothGattCharacteristic {
+  uuid: string;
+  write: boolean;
+}
+
+/** Explicit BLE GATT printer selection and print profile. */
+export interface NewBluetoothPrinter {
+  name: string;
+  deviceId: string;
+  serviceUuid: string;
+  characteristicUuid: string;
+  profile: PrinterProfile;
+}
 
 /** Mirrors `Printer` in `crates/agent` (contract §2). */
 export interface Printer {
@@ -450,8 +476,8 @@ export interface DiscoveredPrinter {
   /** IPv4 address when known, else a host name. */
   host: string;
   port: number;
-  /** Discovery finds printers, never other agents. */
-  protocol: Exclude<NetworkProtocol, "agent">;
+  /** Discovery finds network printers; never agents or Bluetooth devices. */
+  protocol: Exclude<NetworkProtocol, "agent" | "bluetooth">;
   /** IPP resource path with a leading `/` (TXT `rp`). */
   path?: string;
   /** Make and model (TXT `ty`). */
@@ -998,6 +1024,20 @@ export function addNetworkPrinter(printer: NewNetworkPrinter): Promise<Printer> 
 /** Browses the LAN (mDNS) for `seconds` (default 4, 1..=15). Never adds anything. */
 export function discoverPrinters(seconds?: number): Promise<DiscoveredPrinter[]> {
   return call("discover_printers", seconds === undefined ? {} : { seconds });
+}
+
+/** One-shot BLE GATT discovery only (1..=15 seconds); Classic/SPP is unsupported. */
+export function discoverBluetoothPrinters(seconds?: number): Promise<BluetoothPrinter[]> {
+  return call("discover_bluetooth_printers", seconds === undefined ? {} : { seconds });
+}
+
+/** Lists available GATT characteristics for the explicitly selected device. */
+export function bluetoothGatt(deviceId: string): Promise<BluetoothGattService[]> {
+  return call("bluetooth_gatt", { deviceId });
+}
+
+export function addBluetoothPrinter(printer: NewBluetoothPrinter): Promise<Printer> {
+  return call("add_bluetooth_printer", { printer });
 }
 
 export function updatePrinter(id: string, update: PrinterUpdate): Promise<Printer> {

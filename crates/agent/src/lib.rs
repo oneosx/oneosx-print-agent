@@ -11,6 +11,7 @@ mod access;
 pub mod admin;
 mod agent;
 pub mod bluetooth;
+mod bluetooth_printer;
 mod calibration_page;
 mod clock;
 mod config;
@@ -60,7 +61,8 @@ pub use job::{
 pub use peer::{PeerConnection, PeerPrinter};
 pub use preview::{Preview, PreviewPage};
 pub use printers::{
-    HiddenPrinter, NetworkProtocol, NewNetworkPrinter, Printer, PrinterKind, PrinterUpdate,
+    BluetoothGattCharacteristic, BluetoothGattService, BluetoothPrinter, HiddenPrinter,
+    NetworkProtocol, NewBluetoothPrinter, NewNetworkPrinter, Printer, PrinterKind, PrinterUpdate,
 };
 pub use raw_port::{NewRawPort, RawPort, RawPortState};
 pub use relay::{RelayInfo, RelayPairing, RelayStatus};

@@ -12,10 +12,11 @@ use crate::agent::{
     Agent, AgentOptions, Backends, BluetoothStarter, StaticAssets, StatusSink, lock,
 };
 use crate::bluetooth::BluetoothStatus;
+use crate::bluetooth_printer::BluetoothPrinterClient;
 use crate::error::{AgentError, ErrorCode};
 use crate::ipp::{IppPrinterInfo, IppTarget};
 use crate::model::{Capabilities, Paper, PrinterState, PrinterStatus};
-use crate::printers::IppClient;
+use crate::printers::{BluetoothGattService, BluetoothPrinter, IppClient};
 use crate::render::{HtmlPage, HtmlRenderer};
 use crate::system::{
     Document, DocumentOutcome, DocumentSettings, SpoolerJob, SystemPrinter, SystemPrinters,
@@ -389,6 +390,91 @@ impl IppClient for FakeIpp {
 }
 
 #[derive(Default)]
+struct FakeBleState {
+    devices: Vec<BluetoothPrinter>,
+    services: std::collections::HashMap<String, Vec<BluetoothGattService>>,
+    sends: Vec<(String, String, String, Vec<u8>)>,
+    failure: Option<AgentError>,
+}
+
+/// BLE printer client without a radio: discovery, GATT listing and writes are
+/// scripted and recorded.
+#[derive(Default)]
+pub(crate) struct FakeBle {
+    state: Mutex<FakeBleState>,
+}
+
+impl FakeBle {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn devices(&self, devices: Vec<BluetoothPrinter>) {
+        lock(&self.state).devices = devices;
+    }
+
+    pub(crate) fn services(&self, device_id: &str, services: Vec<BluetoothGattService>) {
+        lock(&self.state)
+            .services
+            .insert(device_id.to_owned(), services);
+    }
+
+    pub(crate) fn fail_with(&self, error: Option<AgentError>) {
+        lock(&self.state).failure = error;
+    }
+
+    pub(crate) fn sent(&self) -> Vec<(String, String, String, Vec<u8>)> {
+        lock(&self.state).sends.clone()
+    }
+}
+
+impl BluetoothPrinterClient for FakeBle {
+    fn discover(&self, _duration: Duration) -> Result<Vec<BluetoothPrinter>, AgentError> {
+        Ok(lock(&self.state).devices.clone())
+    }
+
+    fn gatt(&self, device_id: &str) -> Result<Vec<BluetoothGattService>, AgentError> {
+        Ok(lock(&self.state)
+            .services
+            .get(device_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn probe(
+        &self,
+        _device_id: &str,
+        _service_uuid: &str,
+        _characteristic_uuid: &str,
+    ) -> Result<(), AgentError> {
+        if let Some(error) = lock(&self.state).failure.clone() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn send(
+        &self,
+        device_id: &str,
+        service_uuid: &str,
+        characteristic_uuid: &str,
+        bytes: &[u8],
+    ) -> Result<(), AgentError> {
+        let mut state = lock(&self.state);
+        if let Some(error) = state.failure.clone() {
+            return Err(error);
+        }
+        state.sends.push((
+            device_id.to_owned(),
+            service_uuid.to_owned(),
+            characteristic_uuid.to_owned(),
+            bytes.to_vec(),
+        ));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 struct FakeBluetoothState {
     failure: Option<AgentError>,
     router: Option<axum::Router>,
@@ -569,6 +655,7 @@ pub(crate) struct TestAgent {
     pub fake: Arc<FakeSystem>,
     pub ipp: Arc<FakeIpp>,
     pub bluetooth: Arc<FakeBluetooth>,
+    pub ble: Arc<FakeBle>,
     pub releases: Arc<FakeReleases>,
     pub dir: tempfile::TempDir,
     /// Keeps routers built by [`TestAgent::router`] from shutting down.
@@ -600,6 +687,7 @@ impl TestAgent {
     ) -> Self {
         let ipp = FakeIpp::new();
         let bluetooth = FakeBluetooth::new();
+        let ble = FakeBle::new();
         let releases = FakeReleases::new();
         let agent = Agent::start_with(
             AgentOptions {
@@ -614,6 +702,7 @@ impl TestAgent {
             Backends {
                 ipp: Arc::clone(&ipp) as Arc<dyn IppClient>,
                 bluetooth: bluetooth.starter(),
+                ble: Arc::clone(&ble) as Arc<dyn BluetoothPrinterClient>,
                 releases: releases.source(),
             },
         )
@@ -624,6 +713,7 @@ impl TestAgent {
             fake,
             ipp,
             bluetooth,
+            ble,
             releases,
             dir,
             shutdown: watch::channel(false).0,

@@ -4,7 +4,7 @@ Lightweight Rust desktop print agent: browsers and phones push jobs over the net
 
 **混沌打印助手**是一个轻量的桌面打印助手：浏览器、手机和其他设备通过网络或蓝牙把打印任务推给它，它静默打到标签机、面单机或普通 A4 打印机上，不弹系统打印对话框。打印机可以装在本机，也可以是局域网里的网络打印机。
 
-> **状态：开发早期。** M1–M5 的功能已经实现：Windows、macOS、Linux 桌面版和无界面服务器版；网页、手机（局域网或蓝牙）推送原始指令、标签、PDF、图片、HTML 和结构化模板任务，打到系统打印机（Windows 打印队列或 CUPS）、RAW TCP 或 IPP 网络打印机；每台打印机可校准，带可视化模板设计器和打印预览。还没有在真实 Windows 电脑、打印机和蓝牙手机上验收，也还没有正式版本。进度见[路线图](#路线图)。
+> **状态：开发早期。** M1–M7 的功能已经实现：Windows、macOS、Linux 桌面版和无界面服务器版；网页、手机（局域网或蓝牙）推送原始指令、标签、PDF、图片、HTML 和结构化模板任务，打到系统打印机（Windows 打印队列或 CUPS）、RAW TCP、IPP 或 BLE GATT 蓝牙打印机，并支持 AirPrint / Mopria 共享、云端中转和助手之间转发；每台打印机可校准，带可视化模板设计器和打印预览。还没有在真实 Windows 电脑、打印机和蓝牙设备上验收，也还没有正式版本。进度见[路线图](#路线图)。
 
 ## 能做什么
 
@@ -12,7 +12,7 @@ Lightweight Rust desktop print agent: browsers and phones push jobs over the net
 | --- | --- |
 | 谁发起 | 网页业务系统（通过 JS SDK）；手机和其他设备（通过局域网或蓝牙）；其他助手和云端中转 |
 | 打什么 | 标签和面单（TSPL、ZPL、ESC/POS、CPCL 原始指令，或结构化模板）；文档（PDF、图片、HTML），纸张从标签到 A4 |
-| 打到哪 | 本机系统里已装驱动的打印机；在助手里添加的网络打印机（RAW TCP、IPP），本机不需要装驱动 |
+| 打到哪 | 本机系统里已装驱动的打印机；在助手里添加的网络打印机（RAW TCP、IPP 或 BLE GATT 蓝牙打印机），本机不需要装驱动 |
 
 ## 设计目标
 
@@ -64,6 +64,7 @@ flowchart LR
 - **系统打印机**：自动列出，不需要配置。用不上的可以在助手里删除：只是从助手里隐藏，系统里仍保留，随时可以恢复。
 - **网络打印机**：在界面里填地址、端口和协议添加，或从局域网发现的结果里选。不需要在本机系统里安装，也不需要驱动。
 - **其他电脑上的打印机**：粘贴另一台电脑助手的配对链接，勾选它的打印机即可。任务原样转给那台电脑的助手，由它按自己的打印机设置出纸，出纸结果同步回来。
+- **蓝牙打印机**：BLE GATT 打印机可在“设备 → 添加设备 → 蓝牙打印机”里手动发现，选择服务和可写特征后添加。只支持 BLE GATT，经典蓝牙 SPP 不支持；详情和限制见 [BLE GATT 打印机](docs/ble-printer.md)。
 
 每台打印机都有固定的 ID，可以设置别名、指令集、分辨率和默认纸张。提交任务时用 ID 指定打印机。
 
@@ -196,7 +197,8 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 
 ### M7 更多设备
 
-- [ ] 蓝牙打印机
+- [x] 蓝牙打印机：BLE GATT 手动发现、选择服务和可写特征、探测后保存；走同一条任务队列，按设备支持的指令集输出。经典蓝牙 SPP 不支持（见 [BLE GATT 打印机](docs/ble-printer.md)）
+- [ ] 在真实 BLE 打印机上验收
 
 ## HTTP API（草案）
 
@@ -258,6 +260,7 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 - 走系统打印机时，打印机已添加到系统（Windows 装好驱动；macOS、Linux 在 CUPS 里有打印队列），并能在系统里打印测试页。
 - 发送原始指令时，打印机处于对应的指令模式。
 - 蓝牙接入需要电脑的蓝牙适配器支持外设模式；Linux 需要 BlueZ 5.62 及以上（Ubuntu 22.04、Debian 12、Raspberry Pi OS Bookworm 自带），见[蓝牙接入](docs/bluetooth.md)。
+- 蓝牙打印机需要电脑的蓝牙适配器支持 BLE 中心角色；苹果电脑需要系统允许使用蓝牙。Linux 同样需要 BlueZ 5.62 及以上，见 [BLE GATT 打印机](docs/ble-printer.md)。
 
 数据目录默认在当前用户的配置目录：Windows 为 `%APPDATA%\com.oneosx.printagent`，macOS 为 `~/Library/Application Support/com.oneosx.printagent`，Linux 为 `~/.config/com.oneosx.printagent`。可执行文件旁边有 `data` 文件夹时改用它，便于整体拷到 U 盘随身使用。目录里有配置 `config.json` 和按天滚动的日志 `logs/`（保留 7 天）。
 
@@ -268,7 +271,7 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 - 界面：TypeScript、React、Vite、Tailwind CSS
 - 文档渲染：Windows 系统打印机上由 Windows.Data.Pdf 渲染 PDF，经 GDI 输出到驱动；macOS、Linux 上交给 CUPS；网络打印机上由 `hayro`（纯 Rust）按打印机分辨率把 PDF 渲染成位图；图片用 `image` 解码；HTML 先转成 PDF：桌面版用系统 WebView（WebView2、WKWebView、WebKitGTK），服务器版用无头 Chromium
 - 网络打印机：RAW TCP；IPP 客户端自己实现，IPPS 用 `rustls`；设备发现用 `mdns-sd`
-- 蓝牙：macOS 用 CoreBluetooth，Windows 用 WinRT 的 GATT 服务端，Linux 通过 D-Bus（`zbus`）使用 BlueZ
+- 蓝牙：接入（手机推任务）在 macOS 用 CoreBluetooth，Windows 用 WinRT 的 GATT 服务端，Linux 通过 D-Bus（`zbus`）使用 BlueZ；蓝牙打印机（BLE GATT 中心角色）在 macOS、Windows 用 `btleplug`，Linux 直接通过 `zbus` 使用 BlueZ
 - 系统打印：Windows 通过 `windows` crate 调用 winspool 和 GDI；macOS、Linux 用同一个 IPP 客户端直连本机 CUPS，不依赖 libcups
 - 服务器版：同一个核心库，加管理接口（Argon2id 密码、会话 Cookie）和内嵌的同一套界面
 - 浏览器接入：TypeScript 编写的 JS SDK
@@ -282,7 +285,7 @@ HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一�
 - App 和其他设备使用访问令牌。令牌首次启动时自动生成，请只分享给需要打印的设备。
 - 修改设置、管理授权、重置令牌、退出程序等操作在桌面版只能在本机界面完成，不提供网络接口；服务器版只能在登录后的管理界面完成。
 - 助手不会按任务里给出的地址去抓取远程内容。
-- 助手只连接在本机界面里添加过的打印机，任务不能指定任意网络地址。
+- 助手只连接在本机界面里添加过的打印机，任务不能指定任意网络地址。蓝牙打印机只能在本机管理界面添加，任务不能指定蓝牙设备标识或 GATT 特征；BLE 发现只在用户点击时进行，不后台扫描。
 - IPPS 打印机首次添加时记住证书指纹，之后证书变了就拒绝连接，需要在界面里重新确认。
 - 蓝牙请求一律按无来源处理，必须带配对得到的令牌；请求通道要求加密链路。
 - 经云端中转的任务内容端到端加密：配对时手机或后端直接扫描、复制助手屏幕上的一次性密钥，中转服务无法插入中间；之后每台设备有独立密钥，请求带时间戳并防重放。中转服务只能看到密文和助手 ID。手机打开的配对页面由中转服务提供，请只用自己信任的中转服务。

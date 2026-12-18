@@ -126,7 +126,10 @@ impl Inner {
             };
             return peer::preview(&target, &request.document_name, &forward, max_pages);
         }
-        let raw = printer.protocol == Some(NetworkProtocol::Raw);
+        let raw = matches!(
+            printer.protocol,
+            Some(NetworkProtocol::Raw | NetworkProtocol::Bluetooth)
+        );
         if raw && let Some(err) = printers::raw_document_error(&printer.profile) {
             return Err(err);
         }

@@ -16,7 +16,8 @@ use oneosx_print_agent::admin;
 use oneosx_print_agent::error::{AgentError, ErrorCode};
 use oneosx_print_agent::template::{BarcodeRequest, PrintTemplate};
 use oneosx_print_agent::{
-    JobRequest, NewNetworkPrinter, NewRawPort, PrinterUpdate, SettingsUpdate, Source,
+    JobRequest, NewBluetoothPrinter, NewNetworkPrinter, NewRawPort, PrinterUpdate, SettingsUpdate,
+    Source,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -42,6 +43,22 @@ struct OptionalId {
 #[derive(Deserialize)]
 struct AddPrinter {
     printer: NewNetworkPrinter,
+}
+
+#[derive(Deserialize)]
+struct AddBluetoothPrinter {
+    printer: NewBluetoothPrinter,
+}
+
+#[derive(Deserialize)]
+struct BluetoothDiscovery {
+    seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BluetoothDeviceId {
+    device_id: String,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +178,18 @@ pub async fn invoke(
         "discover_printers" => {
             let Discover { seconds } = parse(args)?;
             json(admin::discover_printers(agent, seconds).await?)
+        }
+        "discover_bluetooth_printers" => {
+            let BluetoothDiscovery { seconds } = parse(args)?;
+            json(admin::discover_bluetooth_printers(agent, seconds).await?)
+        }
+        "bluetooth_gatt" => {
+            let BluetoothDeviceId { device_id } = parse(args)?;
+            json(admin::bluetooth_gatt(agent, device_id).await?)
+        }
+        "add_bluetooth_printer" => {
+            let AddBluetoothPrinter { printer } = parse(args)?;
+            json(admin::add_bluetooth_printer(agent, printer).await?)
         }
         "update_printer" => {
             let UpdatePrinter { id, update } = parse(args)?;

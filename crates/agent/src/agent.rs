@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::access::{AccessState, ApprovedOrigin, Device, OriginRequest, Pairing};
 use crate::bluetooth::{BluetoothPairing, BluetoothStatus};
+use crate::bluetooth_printer::{BluetoothPrinterBackend, BluetoothPrinterClient};
 use crate::config::{Config, ConfigStore};
 use crate::discovery::{self, DiscoveredPrinter};
 use crate::error::{AgentError, ErrorCode};
@@ -23,7 +24,8 @@ use crate::job::{JobContent, JobRecord, JobRequest, OutputInfo, Source};
 use crate::model::{Capabilities, UiLanguage, deserialize_nullable};
 use crate::preview::Preview;
 use crate::printers::{
-    HiddenPrinter, Ipp, IppClient, NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate,
+    BluetoothGattService, BluetoothPrinter, HiddenPrinter, Ipp, IppClient, NewBluetoothPrinter,
+    NewNetworkPrinter, Printer, PrinterCache, PrinterUpdate,
 };
 use crate::queue::JobStore;
 use crate::render::HtmlRenderer;
@@ -168,6 +170,7 @@ pub(crate) type BluetoothStarter = Arc<
 pub(crate) struct Backends {
     pub ipp: Arc<dyn IppClient>,
     pub bluetooth: BluetoothStarter,
+    pub ble: Arc<dyn BluetoothPrinterClient>,
     pub releases: ManifestSource,
 }
 
@@ -181,6 +184,7 @@ impl Backends {
                 crate::bluetooth::start(router, runtime, name, pairing, on_status)
                     .map(|service| Box::new(service) as Box<dyn Send>)
             }),
+            ble: Arc::new(BluetoothPrinterBackend),
             releases: Arc::new(update::fetch_manifest),
         }
     }
@@ -211,6 +215,7 @@ pub(crate) struct Inner {
     pub(crate) runtime: Handle,
     pub(crate) system: Arc<dyn SystemPrinters>,
     pub(crate) ipp: Arc<dyn IppClient>,
+    pub(crate) ble: Arc<dyn BluetoothPrinterClient>,
     bluetooth_starter: BluetoothStarter,
     pub(crate) bluetooth: Mutex<BluetoothState>,
     /// Serializes Bluetooth starts and stops.
@@ -562,6 +567,7 @@ impl Agent {
             runtime: Handle::current(),
             system: Arc::from(system),
             ipp: backends.ipp,
+            ble: backends.ble,
             bluetooth_starter: backends.bluetooth,
             bluetooth: Mutex::new(BluetoothState {
                 status: if bluetooth {
@@ -643,6 +649,41 @@ impl Agent {
         self.inner.add_network_printer(p)
     }
 
+    /// One-shot BLE scan (`duration` 1..=15 s). Nothing is added or saved.
+    pub async fn discover_bluetooth_printers(
+        &self,
+        duration: Duration,
+    ) -> Result<Vec<BluetoothPrinter>, AgentError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.discover_bluetooth_printers(duration))
+            .await
+            .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))?
+    }
+
+    /// Connects to a selected BLE device and lists its GATT services and
+    /// characteristics.
+    pub async fn bluetooth_gatt(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<BluetoothGattService>, AgentError> {
+        let inner = Arc::clone(&self.inner);
+        let device_id = device_id.to_owned();
+        tokio::task::spawn_blocking(move || inner.bluetooth_gatt(&device_id))
+            .await
+            .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))?
+    }
+
+    /// Validates and saves a selected BLE GATT printer.
+    pub async fn add_bluetooth_printer(
+        &self,
+        p: NewBluetoothPrinter,
+    ) -> Result<Printer, AgentError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.add_bluetooth_printer(p))
+            .await
+            .map_err(|err| AgentError::new(ErrorCode::Internal, err.to_string()))?
+    }
+
     /// Renames, re-profiles or re-addresses a printer; see
     /// [`PrinterUpdate`]. Blocks while an IPP printer is contacted; call
     /// from a blocking thread.
@@ -672,7 +713,7 @@ impl Agent {
         Ok(discovery::merge(found, &config.network_printers))
     }
 
-    /// Deletes a network printer. A system printer cannot be deleted by
+    /// Deletes a configured network or Bluetooth printer. A system printer cannot be deleted by
     /// the agent, so it is hidden instead: left out of every printer list
     /// and refused for jobs until [`Agent::restore_printer`]; the OS keeps
     /// it. Clears the default printer and a system printer's profile

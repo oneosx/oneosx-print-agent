@@ -12,7 +12,10 @@ use crate::discovery::DiscoveredPrinter;
 use crate::error::{AgentError, ErrorCode};
 use crate::job::{JobContent, JobRecord, JobRequest, OutputKind, Source};
 use crate::model::{Barcode, BarcodeKind, Capabilities, CommandLanguage, LabelTemplate};
-use crate::printers::{NewNetworkPrinter, Printer, PrinterUpdate};
+use crate::printers::{
+    BluetoothGattService, BluetoothPrinter, NewBluetoothPrinter, NewNetworkPrinter, Printer,
+    PrinterUpdate,
+};
 use crate::{Agent, ServiceStatus, UpdateStatus};
 
 type Result<T, E = AgentError> = std::result::Result<T, E>;
@@ -169,6 +172,33 @@ pub async fn discover_printers(
         ));
     }
     agent.discover_printers(Duration::from_secs(seconds)).await
+}
+
+/// One-shot BLE GATT discovery. Bluetooth Classic/SPP printers are unsupported.
+pub async fn discover_bluetooth_printers(
+    agent: &Agent,
+    seconds: Option<u64>,
+) -> Result<Vec<BluetoothPrinter>> {
+    let seconds = seconds.unwrap_or(DISCOVERY_DEFAULT_SECONDS);
+    if !DISCOVERY_SECONDS.contains(&seconds) {
+        return Err(AgentError::new(
+            ErrorCode::BadRequest,
+            format!("seconds must be within 1..=15, got {seconds}"),
+        ));
+    }
+    agent
+        .discover_bluetooth_printers(Duration::from_secs(seconds))
+        .await
+}
+
+/// Lists GATT characteristics for the explicitly selected BLE device.
+pub async fn bluetooth_gatt(agent: &Agent, device_id: String) -> Result<Vec<BluetoothGattService>> {
+    agent.bluetooth_gatt(&device_id).await
+}
+
+/// Probes the selected BLE GATT characteristic before adding it.
+pub async fn add_bluetooth_printer(agent: &Agent, printer: NewBluetoothPrinter) -> Result<Printer> {
+    agent.add_bluetooth_printer(printer).await
 }
 
 /// Runs a blocking agent call on the blocking pool.

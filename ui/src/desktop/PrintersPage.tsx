@@ -1,4 +1,5 @@
 import {
+  Bluetooth as BluetoothIcon,
   ChevronDown,
   Crosshair,
   EyeOff,
@@ -18,10 +19,15 @@ import {
 import { useEffect, useId, useRef, useState, type SubmitEvent } from "react";
 
 import {
+  addBluetoothPrinter,
+  bluetoothGatt,
+  discoverBluetoothPrinters,
   discoverPrinters,
   getCapabilities,
   hiddenPrinters,
   toIpcError,
+  type BluetoothGattService,
+  type BluetoothPrinter,
   type Capabilities,
   type CommandLanguage,
   type DiscoveredPrinter,
@@ -29,6 +35,7 @@ import {
   type IpcError,
   type Media,
   type NetworkProtocol,
+  type NewBluetoothPrinter,
   type PeerConnection,
   type Printer,
   type PrinterProfile,
@@ -63,10 +70,11 @@ const LANGUAGES: readonly CommandLanguage[] = ["tspl", "zpl", "escpos", "cpcl", 
 const ENCODINGS: readonly string[] = ["gbk", "gb18030", "utf-8", "big5", "shift_jis", "euc-kr", "windows-1252"];
 const DEFAULT_PROFILE: PrinterProfile = { language: "tspl", dpi: 203, encoding: "gbk" };
 /** Protocols of printers added by address; `agent` printers come from another computer's agent. */
-type DirectProtocol = Exclude<NetworkProtocol, "agent">;
+type DirectProtocol = Exclude<NetworkProtocol, "agent" | "bluetooth">;
+type PrinterProtocol = Exclude<NetworkProtocol, "agent">;
 const PROTOCOLS: readonly DirectProtocol[] = ["raw", "ipp", "ipps"];
 /** Mirrors the agent's defaults for `NewNetworkPrinter.port` and `.path`. */
-const DEFAULT_PORTS: Record<DirectProtocol, number> = { raw: 9100, ipp: 631, ipps: 631 };
+const DEFAULT_PORTS: Record<Exclude<DirectProtocol, "bluetooth">, number> = { raw: 9100, ipp: 631, ipps: 631 };
 const DEFAULT_IPP_PATH = "/ipp/print";
 /** Label template gap default (`LabelTemplate.gapMm`). */
 const DEFAULT_GAP_MM = 3;
@@ -338,14 +346,15 @@ function PrinterCard({
   const protocol = printerProtocol(printer);
   // A printer of another computer's agent: that agent renders and calibrates.
   const remote = protocol === "agent";
-  const Icon = remote ? Laptop : printer.kind === "network" ? Network : PrinterIcon;
+  const bluetooth = protocol === "bluetooth";
+  const Icon = remote ? Laptop : bluetooth ? BluetoothIcon : printer.kind === "network" ? Network : PrinterIcon;
   // IPP printers print documents themselves; their profile only matters once
   // a command language is set.
   const showProfile = !remote && (!(protocol === "ipp" || protocol === "ipps") || profile.language !== "none");
   const meta = remote
     ? [t("kindAgent")]
     : [
-        printer.kind === "network" ? t("kindNetwork") : t("kindSystem"),
+        bluetooth ? t("kindBluetooth") : printer.kind === "network" ? t("kindNetwork") : t("kindSystem"),
         ...(protocol ? [t(`protocol.${protocol}`)] : []),
       ];
   const shared = printer.shared === true;
@@ -479,20 +488,22 @@ function PrinterCard({
               </Button>
             )
           )}
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={Share2}
-            busy={share.busy}
-            aria-pressed={shared}
-            title={t("shareHint")}
-            onClick={() => {
-              resetErrors();
-              void share.run(printer.id, !shared);
-            }}
-          >
-            {shared ? t("unshare") : t("share")}
-          </Button>
+          {!bluetooth && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={Share2}
+              busy={share.busy}
+              aria-pressed={shared}
+              title={t("shareHint")}
+              onClick={() => {
+                resetErrors();
+                void share.run(printer.id, !shared);
+              }}
+            >
+              {shared ? t("unshare") : t("share")}
+            </Button>
+          )}
           <Button size="sm" variant="ghost" icon={Pencil} onClick={onEdit}>
             {t("edit")}
           </Button>
@@ -636,6 +647,7 @@ function PrinterDialog({
   onClose: () => void;
 }) {
   const remote = printer !== null && printerProtocol(printer) === "agent";
+  const bluetooth = printer !== null && printerProtocol(printer) === "bluetooth";
   const description = !printer
     ? t("printerDialogAddDescription")
     : remote
@@ -653,8 +665,12 @@ function PrinterDialog({
     >
       {printer && remote ? (
         <RenameForm printer={printer} onDone={onClose} />
-      ) : (
+      ) : printer && bluetooth ? (
+        <BluetoothEditForm printer={printer} onDone={onClose} onCancel={onClose} />
+      ) : printer ? (
         <PrinterForm printer={printer} onDone={onClose} onCancel={onClose} />
+      ) : (
+        <AddPrinterFlow onDone={onClose} onCancel={onClose} />
       )}
     </Dialog>
   );
@@ -892,6 +908,487 @@ function splitAddress(address: string): { host: string; port: string } {
   };
 }
 
+function AddPrinterFlow({ onDone, onCancel }: { onDone: () => void; onCancel: () => void }) {
+  const [mode, setMode] = useState<"network" | "bluetooth">("network");
+  return (
+    <div className="flex flex-col gap-3">
+      <SegmentedControl
+        label={t("addPrinter")}
+        value={mode}
+        options={[
+          { value: "network", label: t("addNetworkPrinterMode") },
+          { value: "bluetooth", label: t("kindBluetooth") },
+        ]}
+        onChange={setMode}
+      />
+      {mode === "network" ? (
+        <PrinterForm printer={null} onDone={onDone} onCancel={onCancel} />
+      ) : (
+        <BluetoothPrinterForm onDone={onDone} onCancel={onCancel} />
+      )}
+    </div>
+  );
+}
+
+interface BluetoothProfileDraft {
+  language: CommandLanguage;
+  dpi: string;
+  encoding: string;
+  mediaKind: MediaKind;
+  mediaWidth: string;
+  mediaHeight: string;
+  mediaGap: string;
+}
+
+type BluetoothProfileErrors = {
+  dpi?: string;
+  encoding?: string;
+  mediaWidth?: string;
+  mediaHeight?: string;
+  mediaGap?: string;
+};
+
+function profileDraft(profile: PrinterProfile): BluetoothProfileDraft {
+  return {
+    language: profile.language,
+    dpi: String(profile.dpi),
+    encoding: profile.encoding,
+    mediaKind: mediaKindOf(profile.media),
+    mediaWidth: profile.media ? formatMm(profile.media.widthMm) : "",
+    mediaHeight: profile.media?.heightMm === undefined ? "" : formatMm(profile.media.heightMm),
+    mediaGap: formatMm(profile.media?.gapMm ?? DEFAULT_GAP_MM),
+  };
+}
+
+function draftMedia(draft: BluetoothProfileDraft): Media | undefined {
+  if (draft.mediaKind === "none") return undefined;
+  const widthMm = parseDecimal(draft.mediaWidth, ...MEDIA_WIDTH_MM);
+  if (widthMm === null) return undefined;
+  if (draft.mediaKind === "roll") return { widthMm, gapMm: 0 };
+  const heightMm = parseDecimal(draft.mediaHeight, ...MEDIA_HEIGHT_MM);
+  if (heightMm === null) return undefined;
+  const gapMm = parseDecimal(draft.mediaGap, ...MEDIA_GAP_MM);
+  if (gapMm === null) return undefined;
+  return { widthMm, heightMm, gapMm };
+}
+
+function draftErrors(draft: BluetoothProfileDraft): BluetoothProfileErrors {
+  const errors: BluetoothProfileErrors = {};
+  if (parseInteger(draft.dpi, 100, 600) === null) errors.dpi = t("validationDpi");
+  if (!draft.encoding.trim()) errors.encoding = t("validationRequired");
+  if (draft.mediaKind !== "none") {
+    if (parseDecimal(draft.mediaWidth, ...MEDIA_WIDTH_MM) === null) errors.mediaWidth = t("validationMediaWidth");
+    if (draft.mediaKind === "label") {
+      if (parseDecimal(draft.mediaHeight, ...MEDIA_HEIGHT_MM) === null) errors.mediaHeight = t("validationMediaHeight");
+      if (parseDecimal(draft.mediaGap, ...MEDIA_GAP_MM) === null) errors.mediaGap = t("validationMediaGap");
+    }
+  }
+  return errors;
+}
+
+function profileFromDraft(draft: BluetoothProfileDraft, original: PrinterProfile): PrinterProfile {
+  const media = draftMedia(draft);
+  return {
+    language: draft.language,
+    dpi: parseInteger(draft.dpi, 100, 600) ?? original.dpi,
+    encoding: draft.encoding.trim().toLowerCase(),
+    ...(media ? { media } : {}),
+    ...(original.calibration ? { calibration: original.calibration } : {}),
+  };
+}
+
+function BluetoothProfileFields({
+  draft,
+  onChange,
+  errors,
+}: {
+  draft: BluetoothProfileDraft;
+  onChange: (draft: BluetoothProfileDraft) => void;
+  errors: BluetoothProfileErrors;
+}) {
+  const encodingListId = useId();
+  const profileId = useId();
+  const mediaId = useId();
+  const update = (change: Partial<BluetoothProfileDraft>) => {
+    onChange({ ...draft, ...change });
+  };
+  return (
+    <fieldset aria-labelledby={profileId} className="flex flex-col gap-3 rounded-xl border border-line bg-well p-4">
+      <div>
+        <h3 id={profileId} className="text-[13px] font-semibold text-fg">
+          {t("printerProfile")}
+        </h3>
+        <p className="mt-0.5 text-xs text-fg-subtle">{t("profileHint")}</p>
+      </div>
+      <Field label={t("profileLanguage")}>
+        {(control) => (
+          <Select
+            {...control}
+            value={draft.language}
+            options={LANGUAGES.map((language) => ({ value: language, label: t(`language.${language}`) }))}
+            onChange={(language) => {
+              update({ language });
+            }}
+          />
+        )}
+      </Field>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label={t("profileDpi")} error={errors.dpi ?? null}>
+          {(control) => (
+            <input
+              {...control}
+              className={`${INPUT_CLASS} font-mono tabular-nums`}
+              value={draft.dpi}
+              inputMode="numeric"
+              onChange={(e) => {
+                update({ dpi: e.target.value });
+              }}
+            />
+          )}
+        </Field>
+        <Field label={t("profileEncoding")} error={errors.encoding ?? null}>
+          {(control) => (
+            <>
+              <input
+                {...control}
+                className={`${INPUT_CLASS} font-mono`}
+                value={draft.encoding}
+                list={encodingListId}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => {
+                  update({ encoding: e.target.value });
+                }}
+              />
+              <datalist id={encodingListId}>
+                {ENCODINGS.map((label) => (
+                  <option key={label} value={label} />
+                ))}
+              </datalist>
+            </>
+          )}
+        </Field>
+      </div>
+      <div role="group" aria-labelledby={mediaId} className="flex flex-col gap-3 border-t border-line pt-3">
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+          <div className="min-w-0">
+            <h4 id={mediaId} className="text-[13px] font-semibold text-fg">
+              {t("mediaTitle")}
+            </h4>
+            <p className="mt-0.5 text-xs text-fg-subtle">{t("mediaHint")}</p>
+          </div>
+          <SegmentedControl
+            label={t("mediaKind")}
+            value={draft.mediaKind}
+            options={MEDIA_KINDS.map((kind) => ({ value: kind, label: t(`mediaKind.${kind}`) }))}
+            onChange={(kind) => {
+              update({ mediaKind: kind });
+            }}
+          />
+        </div>
+        {draft.mediaKind !== "none" && (
+          <div className="grid grid-cols-3 gap-3">
+            <Field label={t("mediaWidth")} error={errors.mediaWidth ?? null}>
+              {(control) => (
+                <input
+                  {...control}
+                  className={`${INPUT_CLASS} font-mono tabular-nums`}
+                  value={draft.mediaWidth}
+                  placeholder={draft.mediaKind === "roll" ? "72" : "100"}
+                  inputMode="decimal"
+                  onChange={(e) => {
+                    update({ mediaWidth: e.target.value });
+                  }}
+                />
+              )}
+            </Field>
+            {draft.mediaKind === "label" && (
+              <>
+                <Field label={t("mediaHeight")} error={errors.mediaHeight ?? null}>
+                  {(control) => (
+                    <input
+                      {...control}
+                      className={`${INPUT_CLASS} font-mono tabular-nums`}
+                      value={draft.mediaHeight}
+                      placeholder="150"
+                      inputMode="decimal"
+                      onChange={(e) => {
+                        update({ mediaHeight: e.target.value });
+                      }}
+                    />
+                  )}
+                </Field>
+                <Field label={t("mediaGap")} error={errors.mediaGap ?? null}>
+                  {(control) => (
+                    <input
+                      {...control}
+                      className={`${INPUT_CLASS} font-mono tabular-nums`}
+                      value={draft.mediaGap}
+                      inputMode="decimal"
+                      onChange={(e) => {
+                        update({ mediaGap: e.target.value });
+                      }}
+                    />
+                  )}
+                </Field>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </fieldset>
+  );
+}
+
+function BluetoothPrinterForm({ onDone, onCancel }: { onDone: () => void; onCancel: () => void }) {
+  const [devices, setDevices] = useState<BluetoothPrinter[]>([]);
+  const [scanned, setScanned] = useState(false);
+  const [deviceId, setDeviceId] = useState("");
+  const [services, setServices] = useState<BluetoothGattService[]>([]);
+  const [serviceUuid, setServiceUuid] = useState("");
+  const [characteristicUuid, setCharacteristicUuid] = useState("");
+  const [name, setName] = useState("");
+  const [draft, setDraft] = useState<BluetoothProfileDraft>(() => profileDraft(DEFAULT_PROFILE));
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<IpcError | null>(null);
+  const [submitted, setSubmitted] = useState(false);
+  const scan = useAction(async () => {
+    const found = await discoverBluetoothPrinters(4);
+    setScanned(true);
+    setDevices(found);
+    setDeviceId("");
+    setServices([]);
+    setServiceUuid("");
+    setCharacteristicUuid("");
+  });
+  const selectDevice = async (id: string) => {
+    setDeviceId(id);
+    setServices([]);
+    setServiceUuid("");
+    setCharacteristicUuid("");
+    setLoadError(null);
+    const found = devices.find((item) => item.deviceId === id);
+    setName(found?.name ?? "");
+    if (!id) return;
+    setLoading(true);
+    try {
+      setServices(await bluetoothGatt(id));
+    } catch (reason) {
+      setLoadError(toIpcError(reason));
+    } finally {
+      setLoading(false);
+    }
+  };
+  const characteristics =
+    services
+      .find((service) => service.uuid === serviceUuid)
+      ?.characteristics.filter((item) => item.write) ?? [];
+  const save = useAction(async () => {
+    const request: NewBluetoothPrinter = {
+      name: name.trim(),
+      deviceId,
+      serviceUuid,
+      characteristicUuid,
+      profile: profileFromDraft(draft, DEFAULT_PROFILE),
+    };
+    await addBluetoothPrinter(request);
+  });
+  const errors = draftErrors(draft);
+  const ready = Boolean(deviceId && name.trim() && serviceUuid && characteristicUuid);
+  const valid = ready && Object.keys(errors).length === 0;
+  const shown: BluetoothProfileErrors = submitted ? errors : {};
+
+  return (
+    <form
+      noValidate
+      className="flex flex-col gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setSubmitted(true);
+        if (valid) {
+          void save.run().then((ok) => {
+            if (ok) onDone();
+          });
+        }
+      }}
+    >
+      <p className="text-xs leading-5 text-fg-subtle">{t("bluetoothPrinterHint")}</p>
+      <Button
+        type="button"
+        icon={Radar}
+        busy={scan.busy || loading}
+        onClick={() => {
+          void scan.run();
+        }}
+      >
+        {devices.length ? t("bluetoothDiscoverAgain") : t("bluetoothDiscover")}
+      </Button>
+      <ErrorMessage error={scan.error ?? loadError} detail />
+      {scanned && devices.length === 0 && !scan.busy && (
+        <p role="status" className="rounded-xl border border-line bg-well px-4 py-3 text-xs text-fg-muted">
+          {t("bluetoothEmpty")}
+        </p>
+      )}
+      {devices.length > 0 && (
+        <Field label={t("bluetoothDevice")}>
+          {(control) => (
+            <Select
+              {...control}
+              value={deviceId}
+              options={[
+                { value: "", label: t("bluetoothScanRequired") },
+                ...devices.map((device) => ({ value: device.deviceId, label: device.name })),
+              ]}
+              onChange={(id) => {
+                void selectDevice(id);
+              }}
+            />
+          )}
+        </Field>
+      )}
+      {deviceId && services.length > 0 && (
+        <>
+          <Field label={t("bluetoothService")}>
+            {(control) => (
+              <Select
+                {...control}
+                value={serviceUuid}
+                options={[
+                  { value: "", label: t("bluetoothGattRequired") },
+                  ...services.map((service) => ({ value: service.uuid, label: service.uuid })),
+                ]}
+                onChange={(uuid) => {
+                  setServiceUuid(uuid);
+                  setCharacteristicUuid("");
+                }}
+              />
+            )}
+          </Field>
+          <Field label={t("bluetoothCharacteristic")} error={submitted && !characteristicUuid ? t("bluetoothGattRequired") : null}>
+            {(control) => (
+              <Select
+                {...control}
+                value={characteristicUuid}
+                options={[
+                  { value: "", label: t("bluetoothGattRequired") },
+                  ...characteristics.map((characteristic) => ({
+                    value: characteristic.uuid,
+                    label: characteristic.uuid,
+                  })),
+                ]}
+                onChange={setCharacteristicUuid}
+              />
+            )}
+          </Field>
+        </>
+      )}
+      {deviceId && services.length === 0 && !loading && (
+        <p role="status" className="text-xs text-fg-muted">
+          {t("bluetoothGattRequired")}
+        </p>
+      )}
+      {deviceId && (
+        <>
+          <Field label={t("bluetoothDeviceName")} error={submitted && !name.trim() ? t("validationRequired") : null}>
+            {(control) => (
+              <input
+                {...control}
+                className={INPUT_CLASS}
+                value={name}
+                maxLength={64}
+                autoComplete="off"
+                onChange={(e) => {
+                  setName(e.target.value);
+                }}
+              />
+            )}
+          </Field>
+          <BluetoothProfileFields draft={draft} onChange={setDraft} errors={shown} />
+        </>
+      )}
+      <ErrorMessage error={save.error} detail />
+      <div className="sticky -bottom-6 -mx-6 -mb-6 mt-1 flex justify-end gap-2 border-t border-line bg-well px-6 py-3.5">
+        <Button type="button" onClick={onCancel} disabled={save.busy}>
+          {t("cancel")}
+        </Button>
+        <Button type="submit" variant="primary" busy={save.busy} disabled={!ready}>
+          {t("add")}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function BluetoothEditForm({
+  printer,
+  onDone,
+  onCancel,
+}: {
+  printer: Printer;
+  onDone: () => void;
+  onCancel: () => void;
+}) {
+  const { actions } = useStore();
+  const [name, setName] = useState(printer.name);
+  const [draft, setDraft] = useState<BluetoothProfileDraft>(() => profileDraft(printer.profile));
+  const [submitted, setSubmitted] = useState(false);
+  const save = useAction(async () => {
+    await actions.updatePrinter(printer.id, {
+      name: name.trim(),
+      profile: profileFromDraft(draft, printer.profile),
+    });
+  });
+  const errors = draftErrors(draft);
+  const valid = Boolean(name.trim()) && Object.keys(errors).length === 0;
+  const shown: BluetoothProfileErrors = submitted ? errors : {};
+
+  return (
+    <form
+      noValidate
+      className="flex flex-col gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setSubmitted(true);
+        if (valid) {
+          void save.run().then((ok) => {
+            if (ok) onDone();
+          });
+        }
+      }}
+    >
+      <p className="text-xs leading-5 text-fg-muted">
+        {t("bluetoothDevice")}
+        {": "}
+        <span className="font-mono">{printer.address}</span>
+      </p>
+      <Field label={t("bluetoothDeviceName")} error={submitted && !name.trim() ? t("validationRequired") : null}>
+        {(control) => (
+          <input
+            {...control}
+            className={INPUT_CLASS}
+            value={name}
+            maxLength={64}
+            autoComplete="off"
+            onChange={(e) => {
+              setName(e.target.value);
+            }}
+          />
+        )}
+      </Field>
+      <BluetoothProfileFields draft={draft} onChange={setDraft} errors={shown} />
+      <ErrorMessage error={save.error} detail />
+      <div className="sticky -bottom-6 -mx-6 -mb-6 mt-1 flex justify-end gap-2 border-t border-line bg-well px-6 py-3.5">
+        <Button type="button" onClick={onCancel} disabled={save.busy}>
+          {t("cancel")}
+        </Button>
+        <Button type="submit" variant="primary" busy={save.busy}>
+          {t("save")}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 function PrinterForm({
   printer,
   onDone,
@@ -909,10 +1406,10 @@ function PrinterForm({
   const original = printer?.address ? splitAddress(printer.address) : null;
   const printerKind = printer ? printerProtocol(printer) : null;
   // Agent printers use `RenameForm`.
-  const originalProtocol = printerKind === "agent" ? null : printerKind;
+  const originalProtocol: PrinterProtocol | null = printerKind === "agent" ? null : printerKind;
 
   const [name, setName] = useState(printer?.name ?? "");
-  const [protocol, setProtocol] = useState<DirectProtocol>(originalProtocol ?? "raw");
+  const [protocol, setProtocol] = useState<DirectProtocol>(originalProtocol === "raw" || originalProtocol === "ipp" || originalProtocol === "ipps" ? originalProtocol : "raw");
   const [host, setHost] = useState(original?.host ?? "");
   const [port, setPort] = useState(original?.port ?? String(DEFAULT_PORTS.raw));
   const [path, setPath] = useState(DEFAULT_IPP_PATH);

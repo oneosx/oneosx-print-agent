@@ -72,6 +72,11 @@ pub(crate) fn network_printer_id() -> Result<String, AgentError> {
     Ok(format!("net-{}", hex(&random_bytes::<6>()?)))
 }
 
+/// `bt-` + 12 random hex chars.
+pub(crate) fn bluetooth_printer_id() -> Result<String, AgentError> {
+    Ok(format!("bt-{}", hex(&random_bytes::<6>()?)))
+}
+
 /// `sys-` + the first 12 hex chars of SHA-256(name): stable for as long as
 /// the OS keeps the printer name.
 pub(crate) fn system_printer_id(name: &str) -> String {
