@@ -281,6 +281,7 @@ const messages = {
   pairDescriptionServer: "Pindai dengan ponsel di jaringan yang sama dengan server.",
   pairDescriptionBluetooth: "Pindai dengan aplikasi yang mendukung Bluetooth.",
   pairBluetoothName: "Nama Bluetooth",
+  pairCode: "Kode pemasangan",
   pairChannelsOff: "Pemasangan memerlukan LAN atau Bluetooth. Izinkan jika muncul permintaan sistem.",
   pairBluetoothUnavailable: "Bluetooth tidak tersedia: {reason}",
   enableLan: "Aktifkan LAN",

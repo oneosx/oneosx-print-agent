@@ -281,6 +281,7 @@ const messages = {
   pairDescriptionServer: "Quét bằng điện thoại cùng mạng với máy chủ.",
   pairDescriptionBluetooth: "Quét bằng ứng dụng hỗ trợ Bluetooth.",
   pairBluetoothName: "Tên Bluetooth",
+  pairCode: "Mã ghép nối",
   pairChannelsOff: "Cần bật LAN hoặc Bluetooth để ghép nối. Hãy cho phép nếu hệ thống hỏi.",
   pairBluetoothUnavailable: "Bluetooth không khả dụng: {reason}",
   enableLan: "Bật LAN",

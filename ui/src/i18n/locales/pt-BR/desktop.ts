@@ -282,6 +282,7 @@ const messages = {
   pairDescriptionServer: "Escaneie com um celular na mesma rede do servidor.",
   pairDescriptionBluetooth: "Escaneie com um app compatível com Bluetooth.",
   pairBluetoothName: "Nome Bluetooth",
+  pairCode: "Código de pareamento",
   pairChannelsOff: "Parear requer LAN ou Bluetooth. Permita qualquer aviso do sistema que aparecer.",
   pairBluetoothUnavailable: "Bluetooth indisponível: {reason}",
   enableLan: "Ativar LAN",

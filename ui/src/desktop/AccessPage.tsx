@@ -461,6 +461,7 @@ function LocalPairFlow({ onDone }: { onDone: () => void }) {
         pairing.url ? (serverMode ? t("pairDescriptionServer") : t("pairDescription")) : t("pairDescriptionBluetooth")
       }
       link={pairingLink(pairing)}
+      code={pairing.code}
       qrSvg={pairing.qrSvg}
       expiresAt={pairing.expiresAt}
       onRegenerate={regenerate}
@@ -501,6 +502,7 @@ function pairingLink(pairing: Pairing): string {
 function PairingQr({
   description,
   link,
+  code,
   qrSvg,
   expiresAt,
   onRegenerate,
@@ -509,6 +511,8 @@ function PairingQr({
   description: string;
   /** What the QR code encodes; also copied. */
   link: string;
+  /** One-time code shown for manual entry, when available. */
+  code?: string;
   qrSvg: string;
   expiresAt: string;
   onRegenerate: () => void;
@@ -548,6 +552,19 @@ function PairingQr({
         {expired ? t("pairExpiredShort") : t("pairExpiresIn", { time: formatCountdown(remaining) })}
       </p>
       <div className="flex w-full flex-col gap-1.5">
+        {code && (
+          <div
+            className={`flex w-full items-center gap-2 rounded-lg border border-line bg-well py-1.5 pr-1.5 pl-3 ${expired ? "opacity-50" : ""}`}
+          >
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] leading-4 text-fg-subtle">{t("pairCode")}</p>
+              <p className="truncate font-mono text-sm font-medium text-fg select-all" title={code}>
+                {code}
+              </p>
+            </div>
+            {!expired && <CopyButton text={code} />}
+          </div>
+        )}
         <div
           className={`flex w-full items-center gap-2 rounded-lg border border-line bg-well py-1.5 pr-1.5 pl-3 ${expired ? "opacity-50" : ""}`}
         >

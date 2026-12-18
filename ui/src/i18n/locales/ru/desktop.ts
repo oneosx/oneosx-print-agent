@@ -282,6 +282,7 @@ const messages = {
   pairDescriptionServer: "Отсканируйте телефоном, подключённым к той же сети, что и сервер.",
   pairDescriptionBluetooth: "Отсканируйте в приложении с поддержкой Bluetooth.",
   pairBluetoothName: "Имя Bluetooth",
+  pairCode: "Код привязки",
   pairChannelsOff: "Для привязки нужна локальная сеть или Bluetooth. Разрешите системный запрос, если он появится.",
   pairBluetoothUnavailable: "Bluetooth недоступен: {reason}",
   enableLan: "Включить локальную сеть",

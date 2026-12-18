@@ -280,6 +280,7 @@ const messages = {
   pairDescriptionServer: "用手机扫码。手机需与服务器在同一局域网。",
   pairDescriptionBluetooth: "用支持蓝牙的 App 扫码配对。",
   pairBluetoothName: "蓝牙名称",
+  pairCode: "配对码",
   pairChannelsOff: "配对需开启局域网或蓝牙。如弹出系统提示，请允许。",
   pairBluetoothUnavailable: "蓝牙不可用：{reason}",
   enableLan: "开启局域网",

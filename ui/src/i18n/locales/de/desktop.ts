@@ -282,6 +282,7 @@ const messages = {
   pairDescriptionServer: "Mit einem Handy im selben Netzwerk wie der Server scannen.",
   pairDescriptionBluetooth: "Mit einer App mit Bluetooth-Unterstützung scannen.",
   pairBluetoothName: "Bluetooth-Name",
+  pairCode: "Pairing-Code",
   pairChannelsOff: "Zum Koppeln wird LAN oder Bluetooth benötigt. Systemabfragen bitte erlauben.",
   pairBluetoothUnavailable: "Bluetooth nicht verfügbar: {reason}",
   enableLan: "LAN einschalten",

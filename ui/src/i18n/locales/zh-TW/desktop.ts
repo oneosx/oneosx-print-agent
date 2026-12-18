@@ -274,6 +274,7 @@ const messages = {
   pairDescriptionServer: "用手機掃碼。手機需與伺服器在同一區域網路。",
   pairDescriptionBluetooth: "用支援藍牙的 App 掃碼配對。",
   pairBluetoothName: "藍牙名稱",
+  pairCode: "配對碼",
   pairChannelsOff: "配對需開啟區域網路或藍牙。如跳出系統提示，請允許。",
   pairBluetoothUnavailable: "藍牙無法使用：{reason}",
   enableLan: "開啟區域網路",

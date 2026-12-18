@@ -281,6 +281,7 @@ const messages = {
   pairDescriptionServer: "휴대폰으로 스캔하세요. 휴대폰이 서버와 같은 LAN에 있어야 합니다.",
   pairDescriptionBluetooth: "블루투스를 지원하는 앱으로 스캔해 페어링하세요.",
   pairBluetoothName: "블루투스 이름",
+  pairCode: "페어링 코드",
   pairChannelsOff: "페어링하려면 LAN 또는 블루투스를 켜세요. 시스템 알림이 표시되면 허용하세요.",
   pairBluetoothUnavailable: "블루투스를 사용할 수 없음: {reason}",
   enableLan: "LAN 켜기",

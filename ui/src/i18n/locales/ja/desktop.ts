@@ -281,6 +281,7 @@ const messages = {
   pairDescriptionServer: "スマホでコードを読み取ってください。スマホはサーバーと同じ LAN に接続してください。",
   pairDescriptionBluetooth: "Bluetooth 対応アプリでコードを読み取り、ペアリングします。",
   pairBluetoothName: "Bluetooth 名",
+  pairCode: "ペアリングコード",
   pairChannelsOff: "ペアリングには LAN または Bluetooth をオンにしてください。システムの確認が表示されたら許可してください。",
   pairBluetoothUnavailable: "Bluetooth を利用できません：{reason}",
   enableLan: "LAN をオン",
