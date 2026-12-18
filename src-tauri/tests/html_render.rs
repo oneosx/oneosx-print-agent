@@ -17,6 +17,7 @@
 #[path = "../src/render.rs"]
 mod render;
 
+use std::io::Read;
 use std::net::TcpListener;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
@@ -76,10 +77,15 @@ fn prints_paginated_pdf_without_network_or_dialogs(app: &AppHandle) {
         .render(&html, page, Duration::from_secs(30))
         .unwrap();
 
-    assert!(
-        matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
-        "the render reached the network"
-    );
+    if let Ok((mut stream, _)) = listener.accept() {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut buffer = [0u8; 512];
+        let read = stream.read(&mut buffer).unwrap_or(0);
+        panic!(
+            "the render reached the network: {}",
+            String::from_utf8_lossy(&buffer[..read])
+        );
+    }
     // Rasterized at 10 px/mm onto a continuous 100 mm roll, every page is
     // 1500 px tall: at actual size that is its height, fitted to the roll
     // width it is its aspect ratio.
