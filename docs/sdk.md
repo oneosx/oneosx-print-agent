@@ -1,115 +1,117 @@
 # JS SDK
 
-`@oneosx/print-agent`（源码在 `sdk/js`）是浏览器接入混沌打印助手的 SDK，没有运行时依赖。类型定义见 `sdk/js/src/types.ts`，每个类型注明了对应的 Rust 定义。
+[English](sdk.md) | [简体中文](sdk.zh-CN.md)
 
-## 连接
+`@oneosx/print-agent` (source in `sdk/js`) is the SDK for connecting web pages to oneosx Print Agent. It has no runtime dependencies. Type definitions are in `sdk/js/src/types.ts`; each type notes its corresponding Rust definition.
+
+## Connection
 
 ```js
 import { connect, pair } from "@oneosx/print-agent";
 
-// 本机网页：探测 19100–19109 端口；网站首次连接时等待操作员在桌面上确认
+// Local web page: probes ports 19100–19109; the first connection from a site waits for the operator to confirm on the desktop
 const agent = await connect();
 
-// 已配对的设备（局域网）：用配对得到的令牌
-const { token } = await pair("http://192.168.1.20:19100", code, "仓库 1 号手机");
+// Paired device (LAN): use the token obtained from pairing
+const { token } = await pair("http://192.168.1.20:19100", code, "Warehouse phone 1");
 const lanAgent = await connect({ baseUrl: "http://192.168.1.20:19100", token });
 ```
 
-令牌等同密码，保存在设备上，不要写进网页源码。
+A token is equivalent to a password. Store it on the device and do not put it in the web page source.
 
-`agent.endpoint` 是正在用的助手地址，`agent.version` 是它的版本。有备用助手时见[多助手切换](#多助手切换)。
+`agent.endpoint` is the agent address currently in use, and `agent.version` is its version. For failover with backup agents, see [Multi-agent failover](#multi-agent-failover).
 
-## 打印
+## Printing
 
 ```js
-const printers = await agent.printers();          // 打印机列表
-const caps = await agent.capabilities(printers[0].id); // 文档能力：纸张、纸盒、双面、色彩
+const printers = await agent.printers();          // Printer list
+const caps = await agent.capabilities(printers[0].id); // Document capabilities: paper, tray, duplex, color
 const job = await agent.print({
-  printer: printers[0].id,       // 省略时用默认打印机
+  printer: printers[0].id,       // Uses the default printer when omitted
   copies: 1,                     // 1..=100
-  idempotencyKey: order.id,      // 重复提交返回同一个任务，不重复出纸
+  idempotencyKey: order.id,      // Duplicate submissions return the same job and do not print twice
   content: { type: "pdf", data: pdfBytes },
   options: { scale: "fit" },
 });
-const record = await job.done(); // printed，或 submitted 且不再跟踪；失败抛 PrintAgentError
+const record = await job.done(); // printed, or submitted and no longer tracked; throws PrintAgentError on failure
 ```
 
-`agent.jobs()` 列出本客户端的任务，`agent.job(id)` 取回一个任务，`job.cancel()` 取消还在排队的任务。`agent.subscribe({ job, printers, error })` 实时接收任务和打印机变化。
+`agent.jobs()` lists this client's jobs, `agent.job(id)` retrieves one job, and `job.cancel()` cancels a job that is still queued. `agent.subscribe({ job, printers, error })` receives job and printer changes in real time.
 
-## 内容类型
+## Content types
 
-| `type` | 字段 | 说明 |
+| `type` | Fields | Notes |
 | --- | --- | --- |
-| `raw` | `data`：字节或 Base64 | 原样发给打印机 |
-| `text` | `text`，`encoding?` | 按编码转成字节，默认用打印机档案的编码（如 `gbk`） |
-| `label` | `label` | 标签模板，助手按打印机的指令集和分辨率排版 |
-| `pdf` | `data`：字节、Blob 或 Base64 | |
-| `image` | `data` | PNG、JPEG，按 EXIF 方向摆正 |
-| `html` | `html` | 自包含的 HTML，助手不会抓取外部资源 |
-| `template` | `template`，`data?` | 打印模板，见[模板打印](#模板打印) |
+| `raw` | `data`: bytes or Base64 | Sent to the printer as-is |
+| `text` | `text`, `encoding?` | Converted to bytes using the encoding, defaulting to the printer profile's encoding (e.g. `gbk`) |
+| `label` | `label` | Label template; the agent lays it out according to the printer's command set and resolution |
+| `pdf` | `data`: bytes, Blob, or Base64 | |
+| `image` | `data` | PNG, JPEG, rotated according to EXIF orientation |
+| `html` | `html` | Self-contained HTML; the agent does not fetch external resources |
+| `template` | `template`, `data?` | Print template, see [Template printing](#template-printing) |
 
-## 文档参数
+## Document options
 
-`options` 只用于 `pdf`、`image`、`html`、`template`，打印机不支持的参数报 `unsupported_option`，不会被静默忽略。
+`options` applies only to `pdf`, `image`, `html`, and `template`. Parameters the printer does not support report `unsupported_option` rather than being silently ignored.
 
-| 参数 | 取值 |
+| Parameter | Values |
 | --- | --- |
-| `paper` / `paperSize` | 能力里的纸张 ID，或 `{ widthMm, heightMm }`（二选一） |
-| `orientation` | `portrait`、`landscape`；省略时跟随页面 |
-| `scale` | `actual`（默认，实际大小）、`fit`、`fill` |
-| `pages` | 页码范围，如 `1-3,5` |
-| `duplex` | `simplex`、`long_edge`、`short_edge` |
-| `color` | `color`、`monochrome` |
-| `tray` | 能力里的纸盒 ID |
-| `halftone` | `threshold`（默认，适合文字和条码）、`dither`（适合照片）；只对 RAW 网络标签机和票据机有效 |
-| `header` / `footer` | 只用于 `html`：每页顶部、底部的 HTML 片段，各不超过 64 KiB |
-| `marginsMm` | 只用于 `html`：`{ top, right, bottom, left }`，每项 0–100 mm |
+| `paper` / `paperSize` | A paper ID from capabilities, or `{ widthMm, heightMm }` (choose one) |
+| `orientation` | `portrait`, `landscape`; follows the page when omitted |
+| `scale` | `actual` (default, actual size), `fit`, `fill` |
+| `pages` | Page range, e.g. `1-3,5` |
+| `duplex` | `simplex`, `long_edge`, `short_edge` |
+| `color` | `color`, `monochrome` |
+| `tray` | A tray ID from capabilities |
+| `halftone` | `threshold` (default, good for text and barcodes), `dither` (good for photos); only effective for RAW network label and receipt printers |
+| `header` / `footer` | For `html` only: HTML fragments at the top and bottom of each page, each at most 64 KiB |
+| `marginsMm` | For `html` only: `{ top, right, bottom, left }`, each 0–100 mm |
 
-RAW 网络打印机打印文档需要在打印机档案里设置纸张尺寸（`profile.media`），否则报 `media_required`。这类打印机的纸张 ID 是 `media`。
+Printing documents on a RAW network printer requires the paper size to be set in the printer profile (`profile.media`); otherwise it reports `media_required`. The paper ID for these printers is `media`.
 
-### 页眉页脚
+### Header and footer
 
-HTML 文档可以带页眉页脚，页码由助手填入：
+HTML documents can include a header and footer; the agent fills in page numbers:
 
 ```js
 await agent.print({
   content: { type: "html", html: reportHtml },
   options: {
     paper: "a4",
-    header: `<div style="font-size:9pt;text-align:right">出库单 ${order.no}</div>`,
-    footer: `<div style="font-size:9pt;text-align:center">第 {{page}} 页，共 {{pages}} 页</div>`,
+    header: `<div style="font-size:9pt;text-align:right">Dispatch order ${order.no}</div>`,
+    footer: `<div style="font-size:9pt;text-align:center">Page {{page}} of {{pages}}</div>`,
   },
 });
 ```
 
-- 正文排在页边距以内，页眉在上边距里垂直居中，页脚在下边距里垂直居中，左右与正文对齐。
-- 页边距默认是 0；带页眉时上边距默认 15 mm，带页脚时下边距默认 15 mm。用 `marginsMm` 改，扣掉页边距后正文的宽和高都至少要留 10 mm。
-- `{{page}}` 换成当前页码，`{{pages}}` 换成总页数。
-- 页眉页脚只用于 `html`，用在其他内容上报 `bad_request`。
+- The body is laid out inside the page margins; the header is vertically centered in the top margin, the footer in the bottom margin, and both align left and right with the body.
+- Page margins default to 0; with a header the top margin defaults to 15 mm, and with a footer the bottom margin defaults to 15 mm. Change them with `marginsMm`; after subtracting the margins, the body must retain at least 10 mm in both width and height.
+- `{{page}}` is replaced with the current page number, `{{pages}}` with the total page count.
+- Headers and footers are only for `html`; using them with other content reports `bad_request`.
 
-## 模板打印
+## Template printing
 
-模板是一份 JSON：纸张大小加上一组摆放好的文字、条码、线条、矩形、图片和表格，`{{字段}}` 处填入数据。模板可以在桌面版的「模板」里画好导出，也可以在网页里请操作员现场设计（见[设计器](#设计器)）。字段说明和示例见 [templates.md](templates.md)。
+A template is a JSON document: a paper size plus a set of positioned text, barcodes, lines, rectangles, images, and tables, with `{{field}}` placeholders filled from data. Templates can be drawn and exported in the desktop app's Templates page, or a web page can ask the operator to design one on the spot (see [Designer](#designer)). Field descriptions and examples are in [templates.md](templates.md).
 
 ```js
 const job = await agent.print({
   printer: labelPrinter.id,
   content: {
     type: "template",
-    template,                                    // 模板 JSON
-    data: orders.map((o) => ({ no: o.no, receiver: o.receiver })), // 数组：每条数据一页
+    template,                                    // Template JSON
+    data: orders.map((o) => ({ no: o.no, receiver: o.receiver })), // Array: one page per item
   },
 });
 ```
 
-- `data` 是对象时打一页，是对象数组时每条数据一页，按顺序，最多 1000 条，超过报 `too_many_pages`，空数组报 `empty_content`。不传时打一页空数据。
-- `copies` 把整组页面重复打印（逐份）。
-- 不指定 `paper` / `paperSize` 时按模板的页面尺寸出纸；连续纸模板用打印机设置的连续纸。
-- 打印机要能打文档（`capabilities.documents`）。模板写错报 `invalid_template`，条码内容不合规则报 `invalid_barcode`，错误信息里有元素 ID 和字段名。
+- If `data` is an object, one page is printed; if it is an array of objects, each item prints one page in order, up to 1000 items. More than that reports `too_many_pages`; an empty array reports `empty_content`. If omitted, one page is printed with empty data.
+- `copies` repeats the entire set of pages (copy by copy).
+- If `paper` / `paperSize` is not specified, the template's page size is used; continuous-paper templates use the continuous paper configured on the printer.
+- The printer must support documents (`capabilities.documents`). A malformed template reports `invalid_template`; barcode content that does not meet the symbology's rules reports `invalid_barcode`, and the error message includes the element ID and field name.
 
-## 预览
+## Preview
 
-`agent.preview(request, { maxPages, signal })` 按真实打印的流程排版，但不进队列、不出纸。参数检查和 `print()` 一样，`pdf`、`image`、`html`、`template` 以外的内容报 `preview_unavailable`。
+`agent.preview(request, { maxPages, signal })` lays out the job the same way as a real print, but does not enqueue or print. Parameter checks are the same as `print()`; content other than `pdf`, `image`, `html`, and `template` reports `preview_unavailable`.
 
 ```js
 const preview = await agent.preview(
@@ -119,107 +121,107 @@ const preview = await agent.preview(
 for (const page of preview.pages) {
   const img = new Image();
   img.src = `data:image/png;base64,${page.png}`;
-  img.style.width = `${page.widthMm}mm`;        // 按实际尺寸显示
+  img.style.width = `${page.widthMm}mm`;        // Display at actual size
   container.append(img);
 }
-console.log(`共 ${preview.totalPages} 页`);     // 每份的页数，可能多于 pages.length
+console.log(`Total ${preview.totalPages} pages`);     // Pages per copy; may be more than pages.length
 ```
 
-- `maxPages` 是 1–50，默认 10。
-- `exact` 为 `true`（标签机、小票机）时，图片就是打印机收到的黑白点阵，分辨率是打印机的 DPI。其他打印机是 150 DPI 的近似图，实际效果以驱动为准。
-- 预览不含打印机的校准调整（见 [templates.md](templates.md#校准)）。
-- `idempotencyKey` 不会随预览发送。
+- `maxPages` is 1–50, default 10.
+- When `exact` is `true` (label and receipt printers), the image is exactly the monochrome bitmap the printer receives, at the printer's DPI. Other printers get an approximate 150 DPI image; the actual result depends on the driver.
+- Preview does not include the printer's calibration adjustments (see [templates.md](templates.md#calibration)).
+- `idempotencyKey` is not sent with preview.
 
-## 查看输出
+## Viewing output
 
-任务打完后，助手为最近的任务留了第 1 页的缩略图和实际发给打印机的内容，排查“印出来不对”时有用。
+After a job prints, the agent keeps the first page's thumbnail and the exact content sent to the printer for recent jobs, which helps diagnose "it printed wrong".
 
 ```js
 const job = await agent.job(id);
 if (job.record.thumbnail) {
-  const png = await agent.jobThumbnail(id);     // Blob，PNG，长边 320 px
+  const png = await agent.jobThumbnail(id);     // Blob, PNG, 320 px on the long edge
   img.src = URL.createObjectURL(png);
 }
 if (job.record.output) {
-  const blob = await agent.jobOutput(id);       // Blob：PDF、图片或打印指令
+  const blob = await agent.jobOutput(id);       // Blob: PDF, image, or print commands
   const ext = { pdf: "pdf", image: blob.type === "image/jpeg" ? "jpg" : "png", commands: "prn" }[job.record.output.kind];
   download(blob, `${id}.${ext}`);
 }
 ```
 
-- 缩略图只对 `pdf`、`image`、`html`、`template` 任务生成。
-- 输出是发给打印机的原样字节：标签机、小票机是打印指令，系统打印机和 IPP 打印机是 PDF（或原图）。只保留最近 20 个任务，单个超过 32 MiB 的不保留。
-- 没有保留时报 `output_unavailable`。助手重启后都会清空。
+- Thumbnails are generated only for `pdf`, `image`, `html`, and `template` jobs.
+- Output is the exact bytes sent to the printer: label and receipt printers get print commands; system printers and IPP printers get PDF (or the original image). Only the last 20 jobs are kept, and jobs whose output exceeds 32 MiB are not kept.
+- If nothing was kept, calls report `output_unavailable`. Everything is cleared when the agent restarts.
 
-## 设计器
+## Designer
 
-网页可以请操作员在桌面版里设计或修改模板，类似 Lodop 的设计模式。助手把窗口切到「模板」页，操作员点「保存并返回」后，模板交回网页：
+A web page can ask the operator to design or modify a template in the desktop app, similar to Lodop's design mode. The agent switches the window to the Templates page; after the operator clicks "Save and return", the template is returned to the web page:
 
 ```js
 const controller = new AbortController();
 try {
   const template = await agent.design({
-    template: savedTemplate,       // 可省略：从空白模板开始
-    data: sampleOrder,             // 示例数据，画布和预览用它填充
-    title: "快递面单",             // 显示给操作员
-    signal: controller.signal,     // controller.abort() 关闭设计器，不保存
+    template: savedTemplate,       // Optional: start from a blank template
+    data: sampleOrder,             // Sample data used to fill the canvas and preview
+    title: "Shipping label",       // Shown to the operator
+    signal: controller.signal,     // controller.abort() closes the designer without saving
   });
   await saveTemplate(template);
 } catch (error) {
-  if (error.code === "design_canceled") return; // 操作员取消
+  if (error.code === "design_canceled") return; // Operator canceled
   throw error;
 }
 ```
 
-- 调用会一直等到操作员保存或取消，最长 2 小时，超时报 `wait_timeout`。网页关闭或调用 `abort()` 时设计器自动结束。
-- 同一时间只能有一个网页在设计，另一个网页正在设计时报 `design_busy`。
-- 只有桌面版有设计器，服务器版报 `design_unavailable`。
-- 只能由操作员授权过的网页发起；用设备令牌或蓝牙连接时不可用。
-- 交回的模板已经过助手检查，可以直接用来打印。
+- The call waits until the operator saves or cancels, up to 2 hours; timing out reports `wait_timeout`. If the web page closes or calls `abort()`, the designer closes automatically.
+- Only one web page can design at a time; another page trying to design reports `design_busy`.
+- Only the desktop app has the designer; the server reports `design_unavailable`.
+- Only operator-authorized web pages can start it; it is unavailable with a device token or a Bluetooth connection.
+- The returned template has already been checked by the agent and can be used for printing directly.
 
-## 多助手切换
+## Multi-agent failover
 
-一台电脑上的助手不可用时，网页可以改用另一台（例如仓库里常开的打印服务器）。`endpoints` 按优先顺序列出地址：
+When the agent on one computer is unavailable, a web page can switch to another one (for example, an always-on print server in a warehouse). `endpoints` lists addresses in priority order:
 
 ```js
 const agent = await connect({
   endpoints: ["http://127.0.0.1:19100", "http://192.168.1.20:19100"],
-  timeoutMs: 1500, // 每个地址的探活时间
+  timeoutMs: 1500, // Probe time per address
 });
-console.log(agent.endpoint); // 选中的地址
+console.log(agent.endpoint); // Selected address
 ```
 
-- 所有地址同时探活，排在前面的能用就用它；后面的地址只在前面的都没有应答时才会选中。挂掉的地址最多耽误 `timeoutMs`。
-- 每个助手分别授权这个网站：第一次切到某个助手时，那台电脑上会弹出确认。设备令牌只对发出它的助手有效。
-- 只在 `connect()` 和 `agent.reconnect()` 时选择助手。连接后请求失败不会自动换一个助手，**任务也绝不会自动重发到另一个助手**：前一个助手可能已经收到任务，再发一次会打出两份。
-- `agent.reconnect()` 按同样的顺序重新选择，优先的助手恢复后也会切回去。正在进行的 `subscribe()` 随之切换；已有的 `job` 仍然查询原来那个助手。切换后打印机 ID 可能不同，要重新调用 `agent.printers()`。
+- All addresses are probed at the same time; the first usable one is used, and later ones are selected only when all earlier ones fail to respond. A dead address delays at most `timeoutMs`.
+- Each agent authorizes this site separately: the first time the site switches to an agent, a confirmation appears on that computer. A device token is valid only for the agent that issued it.
+- The agent is selected only during `connect()` and `agent.reconnect()`. After connecting, a failed request does not automatically switch to another agent, and **jobs are never automatically resent to another agent**: the previous agent may already have received the job, and sending it again would print two copies.
+- `agent.reconnect()` selects again in the same order and switches back when a preferred agent recovers. An active `subscribe()` switches with it; existing `job` objects still query the original agent. Printer IDs may differ after switching, so call `agent.printers()` again.
 
-`print()` 报 `network_error` 时，任务可能已经到了助手，也可能没到。可以这样处理：
+When `print()` reports `network_error`, the job may or may not have reached the agent. Handle it like this:
 
 ```js
 try {
-  await agent.print(request); // request 带 idempotencyKey
+  await agent.print(request); // request carries idempotencyKey
 } catch (error) {
   if (error.code !== "network_error") throw error;
   const before = agent.endpoint;
   await agent.reconnect();
   if (agent.endpoint === before) {
-    await agent.print(request); // 同一个助手：相同的 idempotencyKey 不会重复出纸
+    await agent.print(request); // Same agent: the same idempotencyKey will not print twice
   } else {
-    // 换了助手：先确认原来那台没有打印，再由操作员决定是否重打
+    // Switched agents: first confirm the original agent did not print, then let the operator decide whether to reprint
   }
 }
 ```
 
-## 蓝牙
+## Bluetooth
 
-没有网络时，手机上的 Chrome 或 Edge（Android）和桌面 Chrome、Edge 可以通过 Web Bluetooth 连接助手。iOS 的浏览器不支持 Web Bluetooth。页面必须是 HTTPS（或 `localhost`），选择设备需要用户点击触发。
+Without a network, Chrome or Edge on Android phones and Chrome or Edge on the desktop can connect to the agent via Web Bluetooth. Browsers on iOS do not support Web Bluetooth. The page must be HTTPS (or `localhost`), and device selection must be triggered by a user click.
 
 ```js
 import { connectBluetooth, pairBluetooth } from "@oneosx/print-agent";
 
-// 桌面“配对设备”二维码里是 oneosx-print://pair?code=<code>&bt=<name>
-const paired = await pairBluetooth(code, "仓库 1 号手机"); // 弹出设备选择
+// The desktop "Pair device" QR code contains oneosx-print://pair?code=<code>&bt=<name>
+const paired = await pairBluetooth(code, "Warehouse phone 1"); // Shows the device picker
 saveToken(paired.token);
 
 const agent = await connectBluetooth({ device: paired.bluetoothDevice, token: paired.token });
@@ -228,65 +230,65 @@ await job.done();
 agent.disconnect();
 ```
 
-- 页面重新加载后，`connectBluetooth({ token, requestDevice: false })` 复用已授权的设备，不再弹选择框（需要浏览器支持 `getDevices()`），否则会再弹一次选择框。
-- 蓝牙可以提交模板任务，但不能预览、查看缩略图和输出，也不能打开设计器，这些调用报 `not_found`。`agent.reconnect()` 重新连上同一台设备。
-- 蓝牙不推送事件：`subscribe()` 和 `job.done()` 每 2 秒轮询一次。
-- 蓝牙传输慢，适合标签、面单和小图片。单个请求最大 2 MiB（Base64 之后），超过报 `payload_too_large`。
-- 每次 GATT 写入默认 180 字节；连接只协商了最小 MTU 的老设备用 `frameSize: 20`。
-- 连接断开时进行中的请求报 `network_error`，下一次调用自动重连。提交任务时带上 `idempotencyKey`，重试不会重复出纸。
-- 协议（GATT 服务、分帧、校验）见 [bluetooth.md](bluetooth.md)，App 可以按它直接实现。UUID 由 SDK 导出（`BLUETOOTH_SERVICE_UUID` 等）。
+- After a page reload, `connectBluetooth({ token, requestDevice: false })` reuses the authorized device without showing the picker again (requires browser support for `getDevices()`); otherwise the picker appears again.
+- Bluetooth can submit template jobs, but cannot preview, view thumbnails and output, or open the designer; those calls report `not_found`. `agent.reconnect()` reconnects to the same device.
+- Bluetooth does not push events: `subscribe()` and `job.done()` poll every 2 seconds.
+- Bluetooth is slow and suited to labels, waybills, and small images. The maximum request size is 2 MiB (after Base64); larger requests report `payload_too_large`.
+- Each GATT write defaults to 180 bytes; older devices that negotiate only the minimum MTU use `frameSize: 20`.
+- When the connection drops, in-flight requests report `network_error`, and the next call reconnects automatically. Include an `idempotencyKey` when submitting jobs so retries do not print twice.
+- For the protocol (GATT service, framing, checksums), see [bluetooth.md](bluetooth.md); apps can implement it directly. UUIDs are exported by the SDK (`BLUETOOTH_SERVICE_UUID`, etc.).
 
-## 云端中转
+## Cloud relay
 
-手机或业务后台和助手不在同一个网络时，可以经云端中转连接助手。助手在“设置 › 云端中转”里连上中转服务后，“配对设备”里的“云端中转”页给出配对链接 `https://<中转>/m/#relay=<助手>&code=<配对码>&key=<公钥>`（10 分钟内有效，只能用一次）。
+When a phone or backend is not on the same network as the agent, it can connect to the agent through a cloud relay. After the agent connects to the relay service under Settings › Cloud relay, the Cloud relay tab in "Pair device" provides a pairing link `https://<relay>/m/#relay=<agent>&code=<pairing code>&key=<public key>` (valid for 10 minutes, single use).
 
 ```js
 import { connect, pairRelay, parseRelayLink } from "@oneosx/print-agent";
 
-parseRelayLink(link); // { relay, agent, code, key }，链接不对时报 bad_request
-const credentials = await pairRelay(link, "门店后台");
+parseRelayLink(link); // { relay, agent, code, key }; reports bad_request if the link is invalid
+const credentials = await pairRelay(link, "Store backend");
 saveSecret(JSON.stringify(credentials)); // { relay, agent, device, token, key }
 
 const agent = await connect({ relay: credentials });
-console.log(agent.endpoint); // "relay:<助手 ID>"
+console.log(agent.endpoint); // "relay:<agent ID>"
 const job = await agent.print({ content: { type: "label", label }, idempotencyKey: order.id });
 await job.done();
 ```
 
-- 内容端到端加密：配对时手机（或后台）和助手用 ECDH 直接约定密钥，之后每个请求都用设备密钥加密（AES-256-GCM）。中转服务只转发密文，看不到令牌、打印内容和打印机。凭据里有设备令牌和密钥，要像密码一样保存。
-- 只用 WebCrypto（`crypto.subtle`），浏览器页面必须是 HTTPS；Node 20 及以上可以直接用。
-- `relay` 不能和 `baseUrl`、`endpoints`、`token` 同时传。
-- 中转不推送事件：`subscribe()` 和 `job.done()` 每 2 秒轮询一次。可以预览，但不能查看缩略图和输出，也不能打开设计器，这些调用报 `not_found`。
-- 助手没连着中转时报 `relay_offline`，助手没有及时应答时报 `relay_timeout`，`subscribe()` 和 `job.done()` 会继续重试。设备授权被撤销时报 `unauthorized`，需要重新配对。设备时间与助手相差超过 5 分钟时报 `request_expired`。
-- `print()` 报 `relay_timeout` 时任务可能已经到了助手，重试时带相同的 `idempotencyKey`。
+- Content is end-to-end encrypted: during pairing, the phone (or backend) and the agent agree on a key directly with ECDH; every subsequent request is encrypted with the device key (AES-256-GCM). The relay service only forwards ciphertext and cannot see tokens, print content, or printers. Credentials contain the device token and key; store them like a password.
+- Uses only WebCrypto (`crypto.subtle`); the browser page must be HTTPS. Node 20 and later work directly.
+- `relay` cannot be passed together with `baseUrl`, `endpoints`, or `token`.
+- The relay does not push events: `subscribe()` and `job.done()` poll every 2 seconds. Preview works, but viewing thumbnails and output and opening the designer do not; those calls report `not_found`.
+- If the agent is not connected to the relay, calls report `relay_offline`; if the agent does not respond in time, `relay_timeout`. `subscribe()` and `job.done()` keep retrying. If device authorization is revoked, calls report `unauthorized` and the device must pair again. If the device clock differs from the agent by more than 5 minutes, calls report `request_expired`.
+- When `print()` reports `relay_timeout`, the job may have reached the agent; retry with the same `idempotencyKey`.
 
-## 错误码
+## Error codes
 
-所有调用失败都抛 `PrintAgentError`，`code` 是稳定的错误码，`status` 是 HTTP 状态（有的话）。完整列表见 `sdk/js/src/errors.ts` 的 `ERROR_CODES`，界面上的中英文说明见 `ui/src/i18n/errors.ts`。较新的助手可能返回 SDK 还不认识的错误码，按原样传出。
+All failed calls throw `PrintAgentError`; `code` is a stable error code, and `status` is the HTTP status (when available). The full list is in `ERROR_CODES` in `sdk/js/src/errors.ts`; Chinese and English UI descriptions are in `ui/src/i18n/errors.ts`. Newer agents may return error codes the SDK does not yet know; they are passed through as-is.
 
-| 错误码 | 含义 |
+| Error code | Meaning |
 | --- | --- |
-| `agent_not_found` | 找不到助手（SDK 专有），蓝牙下也表示没有选择设备 |
-| `network_error` | 连不上助手或连接中断（SDK 专有） |
-| `unauthorized` | 令牌无效或已撤销，需要重新配对 |
-| `origin_denied` / `authorization_timeout` | 操作员拒绝了网站，或没有及时确认 |
-| `pairing_code_invalid` | 配对码错误、过期或已用过 |
-| `printer_not_found` / `printer_offline` | 打印机不存在或离线 |
-| `media_required` | RAW 网络打印机没有设置纸张尺寸，不能打印文档 |
-| `unsupported_option` | 打印机不支持某项参数 |
-| `ipp_rejected` | IPP 打印机拒绝了任务 |
-| `tls_pin_mismatch` | IPPS 打印机的证书与添加时不同 |
-| `bluetooth_unavailable` | 浏览器不支持 Web Bluetooth、蓝牙已关闭，或助手端蓝牙不可用 |
-| `invalid_frame` | 蓝牙消息损坏或不完整，可以重试 |
-| `relay_offline` / `relay_timeout` | 助手没连着云端中转，或没有及时应答 |
-| `request_expired` | 经中转的请求过期：设备时间与助手相差超过 5 分钟 |
-| `wait_timeout` | `job.done()` 超时，任务已取消；`design()` 超过 2 小时 |
-| `invalid_template` | 模板不合规则，信息里有元素 ID 和字段 |
-| `invalid_barcode` | 条码内容不符合码制要求 |
-| `too_many_pages` | 模板数据超过 1000 条，或文档页数超过上限 |
-| `preview_unavailable` | 这类内容不能预览 |
-| `output_unavailable` | 这个任务没有保留缩略图或输出 |
-| `design_canceled` | 操作员取消了设计 |
-| `design_busy` | 另一个网页正在设计 |
-| `design_unavailable` | 这个助手不能设计模板（服务器版） |
-| `origin_not_authorized` | 网站没有授权，或用设备令牌调用了 `design()` |
+| `agent_not_found` | Agent not found (SDK-specific); over Bluetooth also means no device was selected |
+| `network_error` | Cannot reach the agent or the connection was interrupted (SDK-specific) |
+| `unauthorized` | Token is invalid or revoked; pairing again is required |
+| `origin_denied` / `authorization_timeout` | Operator denied the site, or did not confirm in time |
+| `pairing_code_invalid` | Pairing code is wrong, expired, or already used |
+| `printer_not_found` / `printer_offline` | Printer does not exist or is offline |
+| `media_required` | RAW network printer has no paper size set and cannot print documents |
+| `unsupported_option` | Printer does not support a parameter |
+| `ipp_rejected` | IPP printer rejected the job |
+| `tls_pin_mismatch` | IPPS printer certificate differs from when it was added |
+| `bluetooth_unavailable` | Browser does not support Web Bluetooth, Bluetooth is off, or Bluetooth is unavailable on the agent side |
+| `invalid_frame` | Bluetooth message is corrupted or incomplete; can be retried |
+| `relay_offline` / `relay_timeout` | Agent is not connected to the cloud relay, or did not respond in time |
+| `request_expired` | Relayed request expired: device clock differs from the agent by more than 5 minutes |
+| `wait_timeout` | `job.done()` timed out and the job was canceled; `design()` exceeded 2 hours |
+| `invalid_template` | Template does not follow the rules; message includes element ID and field |
+| `invalid_barcode` | Barcode content does not meet the symbology requirements |
+| `too_many_pages` | Template data exceeds 1000 items, or document page count exceeds the limit |
+| `preview_unavailable` | This content type cannot be previewed |
+| `output_unavailable` | No thumbnail or output was kept for this job |
+| `design_canceled` | Operator canceled the design |
+| `design_busy` | Another web page is currently designing |
+| `design_unavailable` | This agent cannot design templates (server edition) |
+| `origin_not_authorized` | The site is not authorized, or `design()` was called with a device token |

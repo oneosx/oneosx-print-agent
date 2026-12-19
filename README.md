@@ -1,332 +1,332 @@
 # oneosx-print-agent
 
-Lightweight Rust desktop print agent: browsers and phones push jobs over the network or Bluetooth, and it prints them silently on label, waybill and document printers.
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-**混沌打印助手**是一个轻量的桌面打印助手：浏览器、手机和其他设备通过网络或蓝牙把打印任务推给它，它静默打到标签机、面单机或普通 A4 打印机上，不弹系统打印对话框。打印机可以装在本机，也可以是局域网里的网络打印机。
+**oneosx Print Agent** is a lightweight desktop print agent: browsers, phones, and other devices push print jobs to it over the network or Bluetooth, and it prints them silently on label, waybill, and regular A4 printers without showing a system print dialog. Printers can be installed locally or be network printers on the LAN.
 
-> **状态：开发早期。** M1–M7 的功能已经实现：Windows、macOS、Linux 桌面版和无界面服务器版；网页、手机（局域网或蓝牙）推送原始指令、标签、PDF、图片、HTML 和结构化模板任务，打到系统打印机（Windows 打印队列或 CUPS）、RAW TCP、IPP 或 BLE GATT 蓝牙打印机，并支持 AirPrint / Mopria 共享、云端中转和助手之间转发；每台打印机可校准，带可视化模板设计器和打印预览。还没有在真实 Windows 电脑、打印机和蓝牙设备上验收，也还没有正式版本。进度见[路线图](#路线图)。
+> **Status: early development.** M1–M7 features are implemented: Windows, macOS, and Linux desktop builds and the headless server build; web pages and phones (over LAN or Bluetooth) push raw commands, labels, PDF, images, HTML, and structured template jobs to system printers (the Windows print queue or CUPS), RAW TCP, IPP, or BLE GATT Bluetooth printers, with AirPrint / Mopria sharing, cloud relay, and agent-to-agent forwarding; each printer can be calibrated, with a visual template designer and print preview. They have not yet been validated on real Windows machines, printers, or Bluetooth devices, and there is no stable release yet. For progress, see [Roadmap](#roadmap).
 
-## 能做什么
+## What it does
 
-| 维度 | 支持范围 |
+| Dimension | Supported scope |
 | --- | --- |
-| 谁发起 | 网页业务系统（通过 JS SDK）；手机和其他设备（通过局域网或蓝牙）；其他助手和云端中转 |
-| 打什么 | 标签和面单（TSPL、ZPL、ESC/POS、CPCL 原始指令，或结构化模板）；文档（PDF、图片、HTML），纸张从标签到 A4 |
-| 打到哪 | 本机系统里已装驱动的打印机；在助手里添加的网络打印机（RAW TCP、IPP 或 BLE GATT 蓝牙打印机），本机不需要装驱动 |
+| Who starts it | Web business systems (via the JS SDK); phones and other devices (over LAN or Bluetooth); other agents and the cloud relay |
+| What it prints | Labels and waybills (TSPL, ZPL, ESC/POS, CPCL raw commands, or structured templates); documents (PDF, images, HTML), paper from labels to A4 |
+| Where it prints | Printers already installed with drivers on the local system; network printers added in the agent (RAW TCP, IPP, or BLE GATT Bluetooth printers), with no driver required on the local machine |
 
-## 设计目标
+## Design goals
 
-| 目标 | 做法 |
+| Goal | Approach |
 | --- | --- |
-| 免安装 | 单个可执行文件，双击即用，不需要管理员权限，界面资源全部内嵌 |
-| 静默打印 | 任何来源的任务都不弹打印对话框；纸张、方向、份数、双面等由任务参数决定 |
-| 尺寸准确 | 默认按实际大小输出，不做隐式缩放，条码不重采样 |
-| 结果可信 | 区分“系统打印队列已接收”和“已出纸”，重复请求不重复出纸 |
-| 默认安全 | 网页来源需要在本机确认授权，设备访问需要令牌，管理操作不暴露到网络 |
-| 现代化界面 | 桌面窗口 + 系统托盘，实时显示打印机状态、任务队列和日志；中英文跟随系统 |
-| 开机启动 | 界面里一个开关，写入当前用户的启动项；程序被移动后自动修正路径 |
+| No installation | A single executable, double-click to run, no administrator rights, all UI assets embedded |
+| Silent printing | Jobs from any source never show a print dialog; paper, orientation, copies, duplex, and so on come from the job parameters |
+| Accurate dimensions | Output at actual size by default, no implicit scaling, barcodes are not resampled |
+| Trustworthy results | Distinguish “accepted by the system print queue” from “printed”, and repeated requests do not print twice |
+| Secure by default | Web page origins must be authorized on this machine, device access requires a token, and management operations are not exposed to the network |
+| Modern UI | Desktop window + system tray showing printer status, job queue, and logs in real time; Chinese and English follow the system language |
+| Start at boot | A switch in the UI writes a startup entry for the current user; the path is corrected automatically if the program is moved |
 
-## 工作方式
+## How it works
 
 ```mermaid
 flowchart LR
-    subgraph src["任务来源"]
-        web["网页业务系统<br/>JS SDK"]
-        phone["手机和其他设备<br/>局域网 / 蓝牙"]
-        relay["其他助手 / 云端中转"]
+    subgraph src["Job sources"]
+        web["Web business system<br/>JS SDK"]
+        phone["Phones and other devices<br/>LAN / Bluetooth"]
+        relay["Other agents / cloud relay"]
     end
-    subgraph agent["打印助手（单个可执行文件）"]
-        api["接入层<br/>HTTP · SSE · 蓝牙"] --> queue["任务队列<br/>每台打印机串行"]
-        queue --> render["渲染<br/>HTML → PDF → 位图"]
+    subgraph agent["Print agent (single executable)"]
+        api["Access layer<br/>HTTP · SSE · Bluetooth"] --> queue["Job queue<br/>serial per printer"]
+        queue --> render["Rendering<br/>HTML → PDF → bitmap"]
         queue --> encode
-        render --> encode["指令编码<br/>TSPL · ZPL · ESC/POS · CPCL"]
+        render --> encode["Command encoding<br/>TSPL · ZPL · ESC/POS · CPCL"]
         render --> out
-        encode --> out["输出通道"]
+        encode --> out["Output channels"]
     end
     web --> api
     phone --> api
     relay --> api
-    out --> sys["系统打印机<br/>已装驱动"]
-    out --> net["网络打印机<br/>RAW TCP / IPP"]
+    out --> sys["System printers<br/>driver installed"]
+    out --> net["Network printers<br/>RAW TCP / IPP"]
 ```
 
-任务走哪条路由内容类型和打印机类型共同决定：
+The route a job takes is determined by both the content type and the printer type:
 
-- 原始指令原样送达，不经过渲染。
-- 文档打到有驱动的打印机时，交给驱动排版输出。
-- 文档打到没有驱动的网络标签机时，由助手渲染成位图，再编码成该打印机的指令。
-- 文档打到 IPP 网络打印机时，打印机支持的格式直接发送，不支持的先渲染。
+- Raw commands are delivered as-is, without rendering.
+- Documents sent to a printer with a driver are laid out and output by the driver.
+- Documents sent to a driverless network label printer are rendered to a bitmap by the agent, then encoded into that printer's commands.
+- Documents sent to an IPP network printer are sent directly in formats the printer supports; unsupported formats are rendered first.
 
-### 打印机从哪来
+### Where printers come from
 
-助手能用的打印机不限于本机系统里安装的那些：
+The printers the agent can use are not limited to those installed on the local system:
 
-- **系统打印机**：自动列出，不需要配置。用不上的可以在助手里删除：只是从助手里隐藏，系统里仍保留，随时可以恢复。
-- **网络打印机**：在界面里填地址、端口和协议添加，或从局域网发现的结果里选。不需要在本机系统里安装，也不需要驱动。
-- **其他电脑上的打印机**：粘贴另一台电脑助手的配对链接，勾选它的打印机即可。任务原样转给那台电脑的助手，由它按自己的打印机设置出纸，出纸结果同步回来。
-- **蓝牙打印机**：BLE GATT 打印机可在“设备 → 添加设备 → 蓝牙打印机”里手动发现，选择服务和可写特征后添加。只支持 BLE GATT，经典蓝牙 SPP 不支持；详情和限制见 [BLE GATT 打印机](docs/ble-printer.md)。
+- **System printers**: listed automatically, no configuration needed. Ones you do not need can be removed in the agent: this only hides them from the agent, they remain in the system and can be restored at any time.
+- **Network printers**: add one in the UI by entering its address, port, and protocol, or choose one from LAN discovery results. They do not need to be installed on the local system and need no driver.
+- **Printers on other computers**: paste the pairing link from another computer's agent and select its printers. Jobs are forwarded as-is to that computer's agent, which prints according to its own printer settings and syncs the print result back.
+- **Bluetooth printers**: BLE GATT printers can be discovered manually under “Printers → Add printer → Bluetooth printer”, then choose the service and writable characteristic and add it. Only BLE GATT is supported; Bluetooth Classic SPP is not. See [BLE GATT Printers](docs/ble-printer.md) for details and limitations.
 
-每台打印机都有固定的 ID，可以设置别名、指令集、分辨率和默认纸张。提交任务时用 ID 指定打印机。
+Every printer has a fixed ID, and you can set an alias, command set, resolution, and default paper. Jobs specify the printer by ID.
 
-目标是覆盖常见的打印机：TSPL、ZPL、ESC/POS、CPCL 指令集的标签机和票据机，以及有系统驱动的 A4 打印机。M1 的验收设备是佳博 GP-1134T（TSPL，USB）。
+The goal is to cover common printers: label and receipt printers using the TSPL, ZPL, ESC/POS, and CPCL command sets, plus A4 printers with a system driver. The M1 acceptance device is the Gprinter GP-1134T (TSPL, USB).
 
-### 浏览器静默打印
+### Silent printing from the browser
 
-典型场景：管理后台 `https://oneosx.com/admin` 的订单页上有一个“打印面单”按钮，操作员点一下，面单直接从打印机出来，中间没有任何对话框。
+Typical scenario: the order page of the admin backend `https://oneosx.com/admin` has a “Print waybill” button. The operator clicks it and the waybill comes straight out of the printer, with no dialog in between.
 
-1. 操作员的电脑上运行助手，后台页面引入 JS SDK（`sdk/js`，包名 `@oneosx/print-agent`，没有运行时依赖）。
-2. 点击按钮时，页面通过 SDK 把任务发给本机的助手。支持原始指令（Base64 字节）、文本（按打印机编码转换，如 GBK）、标签模板，以及 PDF、PNG/JPEG 图片和自包含的 HTML；文档可以带纸张、方向、份数、双面、色彩、缩放、页码和纸盒参数。
-3. 该网站第一次连接时，助手在桌面弹出确认，操作员同意后该来源进入白名单，以后不再询问。授权可以在“访问授权”页撤销。
-4. 助手排队出纸，页面通过 SDK 拿到每个任务的结果。
+1. The operator's computer runs the agent, and the admin page loads the JS SDK (`sdk/js`, package name `@oneosx/print-agent`, no runtime dependencies).
+2. When the button is clicked, the page sends the job to the local agent through the SDK. It supports raw commands (Base64 bytes), text (converted to the printer encoding, such as GBK), label templates, and PDF, PNG/JPEG images, and self-contained HTML; documents can carry paper, orientation, copies, duplex, color, scale, page numbers, and tray parameters.
+3. The first time the site connects, the agent shows a confirmation on the desktop; once the operator approves, the origin enters the allowlist and is not asked again. Authorization can be revoked on the Access page.
+4. The agent queues the job for printing, and the page gets each job's result through the SDK.
 
 ```js
 import { connect } from "@oneosx/print-agent";
 
-const agent = await connect(); // 找到本机助手；网站首次连接时等待操作员在桌面上确认
+const agent = await connect(); // Finds the local agent; on a site's first connection, waits for the operator to confirm on the desktop
 const job = await agent.print({
-  // printer 省略时用助手里设置的默认打印机；ID 来自 agent.printers()
+  // When printer is omitted, the default printer set in the agent is used; IDs come from agent.printers()
   content: {
     type: "label",
     label: {
       widthMm: 100,
       heightMm: 150,
-      title: "顺丰速运",
-      barcode: { value: "SF1234567890" }, // 默认 Code 128，也可以 kind: "qrcode"
-      lines: ["收件人：张三 13800138000", "地址：广东省深圳市南山区科技园"],
+      title: "SF Express",
+      barcode: { value: "SF1234567890" }, // Code 128 by default; kind: "qrcode" is also available
+      lines: ["Recipient: Zhang San 13800138000", "Address: Science Park, Nanshan District, Shenzhen, Guangdong"],
     },
   },
-  idempotencyKey: order.id, // 重复点击不会重复出纸
+  idempotencyKey: order.id, // Repeat clicks do not print twice
 });
-await job.done(); // 已送达打印机返回任务记录；失败抛出带错误码的 PrintAgentError
+await job.done(); // Returns the job record when delivered to the printer; on failure throws PrintAgentError with an error code
 ```
 
-`job.done()` 超时会先尝试取消任务：取消成功才报 `wait_timeout`；任务已经送出时继续等待真实结果，不会出现“报了失败却又打印出来”。错误码的完整列表见 `sdk/js/src/errors.ts`。
+`job.done()` first tries to cancel the job on timeout: it reports `wait_timeout` only if cancellation succeeds; if the job has already been sent, it keeps waiting for the real result, so it never reports a failure and then prints anyway. For the complete list of error codes, see `sdk/js/src/errors.ts`.
 
-标签模板按打印机的分辨率排版：边距 3 mm，内置中文字体 `TSS24.BF2`，长行自动换行，放不下时报 `label_overflow`，不会悄悄截掉内容。
+Label templates are laid out at the printer's resolution: 3 mm margins, the built-in Chinese font `TSS24.BF2`, long lines wrap automatically, and when content does not fit it reports `label_overflow` instead of silently truncating it.
 
-HTTPS 页面通常只能访问本机的助手，访问不了局域网里另一台电脑上的助手。打印机不在本机时有两种做法：网络打印机直接添加到本机助手；接在别的电脑上的打印机，添加为“其他电脑上的打印机”，由本机助手转发。
+HTTPS pages can usually only reach the local agent, not an agent on another computer on the LAN. When the printer is not on the local machine there are two options: add a network printer directly to the local agent; or add a printer attached to another computer as a “printer on another computer”, and let the local agent forward jobs to it.
 
-部分浏览器在网页首次访问本机服务时，会另外弹出一次浏览器自己的“本地网络访问”授权。
+Some browsers also show their own “local network access” prompt the first time a page accesses a local service.
 
-### 手机和其他设备
+### Phones and other devices
 
-- **局域网**：在助手的“设置”里打开局域网访问（Windows 会弹一次防火墙授权），再到“访问授权”页点“配对新设备”，用手机扫二维码。配对后手机浏览器里的打印页面可以选打印机，填标签、发送 TSPL 指令或上传 PDF、图片和拍照打印，并实时看到任务状态。App 用配对得到的令牌直接调用接口。
-- **蓝牙**：在“设置”里开启蓝牙后，助手作为蓝牙低功耗外设广播。Android 上的 Chrome、Edge 用 JS SDK 的 `connectBluetooth()` 连接（iOS 浏览器不支持 Web Bluetooth）；App 和小程序按 [docs/bluetooth.md](docs/bluetooth.md) 的协议接入。同样先配对再打印。蓝牙传输慢，适合标签和面单这类数据量小的任务。
-- **云端中转**：助手主动连到中转服务，外网的业务系统后端和不在同一局域网的手机都能下发任务，无需打通网络。在“设置”里填中转地址，再在“配对新设备”里选“云端中转”扫码或复制链接。内容端到端加密，中转服务只转发密文。中转服务有两种部署方式：Rust 服务（`relay/`）和 Cloudflare Workers（`workers/relay/`），协议相同，见[云端中转](docs/relay.md)；后端接入见 [docs/sdk.md](docs/sdk.md)。
-- **系统原生打印**：在打印机菜单里打开“共享到局域网”，iPhone、iPad、Mac（AirPrint）和安卓（Mopria）用系统自带的打印功能就能找到它。需要开启局域网访问。
-- **旧软件**：添加“虚拟网络打印机”，在某个端口（默认 9100）接收原始指令，原样转给指定的打印机。只认“网络打印机 IP + 端口”的旧系统不用改。
+- **LAN**: turn on LAN access in the agent's Settings (Windows shows a one-time firewall prompt), then go to Access and click “Pair device” and scan the QR code with a phone. After pairing, the print page in the phone's browser can select a printer, fill in labels, send TSPL commands, or upload PDFs, images, and camera photos, and see job status in real time. Apps call the API directly with the token obtained from pairing.
+- **Bluetooth**: after turning on Bluetooth in Settings, the agent advertises as a Bluetooth Low Energy peripheral. Chrome and Edge on Android connect with the JS SDK's `connectBluetooth()` (iOS browsers do not support Web Bluetooth); apps and mini programs follow the protocol in [docs/bluetooth.md](docs/bluetooth.md). Pair first, then print. Bluetooth is slow, so it suits small jobs such as labels and waybills.
+- **Cloud relay**: the agent connects out to a relay service, so business backends on the internet and phones outside the same LAN can submit jobs without opening up the network. Enter the relay address in Settings, then choose “Cloud relay” under “Pair device” to scan a code or copy a link. Content is end-to-end encrypted; the relay only forwards ciphertext. The relay can be deployed in two ways: the Rust service (`relay/`) and Cloudflare Workers (`workers/relay/`), with the same protocol; see [Cloud relay](docs/relay.md). For backend integration, see [docs/sdk.md](docs/sdk.md).
+- **Native system printing**: turn on “Share to LAN” in a printer's menu; iPhone, iPad, Mac (AirPrint), and Android (Mopria) can find it using the system's built-in printing. LAN access must be enabled.
+- **Legacy software**: add a “virtual network printer” to receive raw commands on a port (default 9100) and forward them as-is to a specified printer. Legacy systems that only know a “network printer IP + port” need no changes.
 
-新设备只能通过桌面界面生成的一次性配对码接入（10 分钟有效，只能用一次），配对过的设备可以随时撤销。
+New devices can only connect with a one-time pairing code generated in the desktop UI (valid for 10 minutes, usable once); paired devices can be revoked at any time.
 
-### 不在范围内
+### Out of scope
 
-菜鸟、拼多多、抖音等电商平台的加密电子面单，只能由平台官方的打印组件解密和打印，本项目无法替代。本项目打印的是业务系统自己持有的面单内容，或承运商返回的 PDF、图片和原始指令。
+Encrypted electronic waybills from e-commerce platforms such as Cainiao, Pinduoduo, and Douyin can only be decrypted and printed by the platform's official printing component, and this project cannot replace that. This project prints waybill content that the business system itself holds, or PDFs, images, and raw commands returned by the carrier.
 
-## 路线图
+## Roadmap
 
-### M0 工程基座
+### M0 Engineering foundation
 
-- [x] Cargo workspace、前端和 JS SDK 脚手架
-- [x] CI：格式、静态检查、测试，覆盖 Windows、macOS、Linux；依赖许可证和安全公告检查
-- [x] 发布流水线：CI 构建单文件，附校验和与构建来源证明
-- [ ] 代码签名：有公开版本后申请，申请通过前的版本标为预发布
-- [ ] 技术验证：各浏览器访问本机服务的行为、电脑作为蓝牙外设接收任务（Windows 下的文档打印用系统自带能力实现，已在 M2 完成）
+- [x] Cargo workspace, frontend, and JS SDK scaffolding
+- [x] CI: formatting, static checks, and tests covering Windows, macOS, and Linux; dependency license and security advisory checks
+- [x] Release pipeline: CI builds single files, with checksums and build provenance
+- [ ] Code signing: apply once there is a public release; versions before approval are marked pre-release
+- [ ] Technical validation: how each browser accesses the local service; a computer acting as a Bluetooth peripheral receiving jobs (document printing on Windows is implemented with built-in system capabilities, completed in M2)
 
-### M1 原始指令与浏览器接入
+### M1 Raw commands and browser access
 
-- [x] 列出系统打印机，读取默认打印机和在线、暂停、缺纸等状态
-- [x] 原始指令打印：文本（可指定编码）或 Base64 字节
-- [x] 结构化标签模板：标题、条码（Code 128、二维码）、多行文本，按打印机 DPI 排版
-- [x] 手动添加网络打印机（RAW TCP），接收原始指令和标签模板
-- [x] 每台打印机独立的串行队列，任务可查询、可取消，支持幂等键
-- [x] HTTP API、事件推送、访问令牌、网页来源授权
+- [x] List system printers; read the default printer and states such as online, paused, and out of paper
+- [x] Raw command printing: text (with optional encoding) or Base64 bytes
+- [x] Structured label templates: title, barcodes (Code 128, QR code), multi-line text, laid out according to printer DPI
+- [x] Manually add network printers (RAW TCP) that accept raw commands and label templates
+- [x] Independent serial queue per printer; jobs can be queried and canceled; idempotency keys supported
+- [x] HTTP API, event push, access tokens, web origin authorization
 - [x] JS SDK
-- [x] 手机端页面和二维码配对
-- [x] 桌面界面：概览、打印机、任务、访问授权、日志、设置
-- [x] 系统托盘、关闭即最小化到托盘、单实例、开机启动
-- [x] 中文 / 英文界面，浅色 / 深色主题
-- [ ] 在 Windows 10 / 11 和佳博 GP-1134T 上验收
-- [ ] Windows 10 / 11 x64 单文件发布
+- [x] Mobile page and QR code pairing
+- [x] Desktop UI: Overview, Printers, Jobs, Access, Logs, Settings
+- [x] System tray, minimize to tray on close, single instance, start at boot
+- [x] Chinese / English UI, light / dark themes
+- [ ] Acceptance on Windows 10 / 11 and Gprinter GP-1134T
+- [ ] Windows 10 / 11 x64 single-file release
 
-### M2 文档打印
+### M2 Document printing
 
-- [x] PDF、图片、HTML 打到系统打印机，覆盖 A4 和面单纸
-- [x] 打印参数：纸张、方向、份数、双面、色彩、缩放、页码范围、纸盒
-- [x] 查询打印机能力（支持的纸张、纸盒、双面、分辨率）
-- [x] 跟踪系统打印队列里的任务，上报真实出纸结果
-- [x] 手机端页面支持上传文件和照片打印
-- [ ] 在 Windows 上用真实 A4 打印机验收文档打印
+- [x] Print PDF, images, and HTML to system printers, covering A4 and waybill paper
+- [x] Print parameters: paper, orientation, copies, duplex, color, scale, page range, tray
+- [x] Query printer capabilities (supported paper, trays, duplex, resolution)
+- [x] Track jobs in the system print queue and report the real print outcome
+- [x] Mobile page supports uploading files and printing photos
+- [ ] Acceptance of document printing on a real A4 printer on Windows
 
-### M3 网络打印机与蓝牙接入
+### M3 Network printers and Bluetooth access
 
-- [x] 文档渲染成位图后编码为 TSPL、ZPL、ESC/POS、CPCL，打到 RAW TCP 网络打印机；标签模板也支持这四种指令集
-- [x] IPP / IPPS 网络打印机：免驱动打印 A4 等文档，打印机不支持的格式由助手渲染成 PWG 位图；IPPS 首次添加时记住证书
-- [x] 打印机档案：指令集、分辨率、纸张（含连续纸）
-- [x] 局域网设备发现（mDNS）
-- [x] 蓝牙接入：手机和其他设备通过蓝牙把任务推给助手，分帧校验，和 HTTP 共用授权与队列
-- [ ] 在真实 RAW / IPP 网络打印机和蓝牙设备上验收
+- [x] Render documents to bitmaps and encode them as TSPL, ZPL, ESC/POS, CPCL for RAW TCP network printers; label templates also support these four command sets
+- [x] IPP / IPPS network printers: driverless printing of A4 and other documents; formats the printer does not support are rendered by the agent to PWG bitmaps; IPPS remembers the certificate on first add
+- [x] Printer profile: command set, resolution, paper (including continuous paper)
+- [x] LAN device discovery (mDNS)
+- [x] Bluetooth access: phones and other devices push jobs to the agent over Bluetooth, with framing validation, sharing authorization and the queue with HTTP
+- [ ] Acceptance on real RAW / IPP network printers and Bluetooth devices
 
-### M4 全平台
+### M4 All platforms
 
-- [x] macOS、Linux 的系统打印机（CUPS）：列表、状态、能力查询、文档打印、打印队列跟踪
-- [x] Linux 桌面：HTML 渲染（WebKitGTK）、蓝牙接入（BlueZ）、托盘、开机启动；macOS 的 HTML 也按纸张分页
-- [x] 发布流水线：Windows x64 / ARM64 单文件 exe；macOS 通用版 `.app`（Apple 芯片和 Intel），配好证书时自动签名并公证；Linux x64 / ARM64 AppImage（单文件，免安装）；服务器版压缩包
-- [x] 无界面服务器版：在树莓派、NAS、服务器上作为局域网集中打印服务器运行，浏览器管理，管理员密码，可选 HTTPS，无头 Chromium 渲染 HTML，蓝牙配对无需桌面环境（见 [docs/server.md](docs/server.md)）
-- [x] 界面 12 种语言：简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil)、Русский、Tiếng Việt、Bahasa Indonesia；默认跟随系统，可手动切换
-- [ ] 申请代码签名证书（Apple Developer ID、Windows），发布第一个正式版本
-- [ ] 在真实设备上验收：Windows ARM64、树莓派、蓝牙手机
+- [x] System printers on macOS and Linux (CUPS): list, status, capability query, document printing, print queue tracking
+- [x] Linux desktop: HTML rendering (WebKitGTK), Bluetooth access (BlueZ), tray, start at boot; HTML on macOS also paginates by paper
+- [x] Release pipeline: Windows x64 / ARM64 single-file exe; macOS universal `.app` (Apple silicon and Intel), signed and notarized automatically when certificates are configured; Linux x64 / ARM64 AppImage (single file, no installation); server tar.gz
+- [x] Headless server build: runs on a Raspberry Pi, NAS, or server as a centralized LAN print server, managed in a browser, administrator password, optional HTTPS, headless Chromium renders HTML, Bluetooth pairing requires no desktop environment (see [docs/server.md](docs/server.md))
+- [x] UI in 12 languages: 简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil)、Русский、Tiếng Việt、Bahasa Indonesia; follows the system language by default, can be switched manually
+- [ ] Apply for code signing certificates (Apple Developer ID, Windows) and publish the first stable release
+- [ ] Acceptance on real devices: Windows ARM64, Raspberry Pi, Bluetooth phone
 
-### M5 排版、模板与校准
+### M5 Layout, templates, and calibration
 
-- [x] 打印机校准：每台打印机单独设置上下左右偏移、缩放和旋转，标签机另设浓度和速度；所有任务自动套用，网页代码不用改
-- [x] 自由排版标签：按毫米坐标放置文字（字号、粗细、换行、旋转）、一维码（Code 128、Code 39、EAN-13 等）、二维码（QR、DataMatrix、PDF417）、线框和图片；能用打印机原生指令的就用，否则渲染成位图
-- [x] 模板和可视化设计器：拖拽设计，可以垫预印单据的照片对位置（套打）；网页只传模板和数据；模板是 JSON，可以导出，存在业务系统自己的后端
-- [x] 打印预览：SDK 返回渲染好的页面图片，网页可以先预览再打印；任务页显示缩略图
-- [x] 查看和下载任务生成的原始指令，便于排查问题
-- [x] 不定长小票：按内容长度出纸后切纸
-- [x] HTML 分页：长表格每页重复表头，页眉页脚带页码
-- [x] SDK 多助手自动切换：本机助手不在时，自动改用局域网里的打印服务器
+- [x] Printer calibration: per-printer horizontal/vertical offset, scale, and rotation, plus density and speed for label printers; applied automatically to all jobs, with no web page code changes
+- [x] Free-form label layout: place text (size, weight, wrap, rotation), 1D barcodes (Code 128, Code 39, EAN-13, etc.), 2D codes (QR, DataMatrix, PDF417), lines, rectangles, and images by millimeter coordinates; use native printer commands where possible, otherwise render to a bitmap
+- [x] Templates and visual designer: drag-and-drop design, with a photo of a pre-printed form as a background for alignment (overprinting); web pages only send the template and data; templates are JSON, exportable, and stored in the business system's own backend
+- [x] Print preview: the SDK returns rendered page images so web pages can preview before printing; the Jobs page shows thumbnails
+- [x] View and download the raw commands generated by a job for troubleshooting
+- [x] Variable-length receipts: cut the paper after feeding only as much as the content needs
+- [x] HTML pagination: repeat table headers on each page of long tables; headers and footers with page numbers
+- [x] SDK multi-agent failover: when the local agent is unavailable, automatically switch to a print server on the LAN
 
-### M6 中转与手机原生打印
+### M6 Relay and native phone printing
 
-- [x] 助手之间转发任务：没接打印机的电脑通过本机助手打到另一台电脑的打印机，出纸结果同步回来
-- [x] 云端中转：助手主动连出，外网业务系统和手机网页无需打通局域网即可下发任务。可自行部署的 Rust 中转服务（[docs/relay.md](docs/relay.md)）和 Cloudflare Workers 版（`workers/relay/`），内容端到端加密
-- [x] 共享为 AirPrint / Mopria 打印机
-- [x] 虚拟网络打印机：监听 RAW 端口，把收到的数据转给指定的打印机
-- [ ] 在真实设备上验收：iPhone / 安卓系统打印、两台电脑之间转发、公网部署的中转服务
+- [x] Agent-to-agent job forwarding: a computer without a printer prints through its local agent to a printer on another computer, and the print result is synced back
+- [x] Cloud relay: the agent connects out, letting internet business systems and mobile web pages submit jobs without opening up the LAN. Self-hostable Rust relay ([docs/relay.md](docs/relay.md)) and Cloudflare Workers version (`workers/relay/`), with end-to-end encrypted content
+- [x] Share as an AirPrint / Mopria printer
+- [x] Virtual network printer: listen on a RAW port and forward received data to a specified printer
+- [ ] Acceptance on real devices: iPhone / Android system printing, forwarding between two computers, relay deployed on the public internet
 
-### M7 更多设备
+### M7 More devices
 
-- [x] 蓝牙打印机：BLE GATT 手动发现、选择服务和可写特征、探测后保存；走同一条任务队列，按设备支持的指令集输出。经典蓝牙 SPP 不支持（见 [BLE GATT 打印机](docs/ble-printer.md)）
-- [ ] 在真实 BLE 打印机上验收
+- [x] Bluetooth printers: manual BLE GATT discovery, choose service and writable characteristic, probe and save; uses the same job queue and outputs according to the device's supported command set. Bluetooth Classic SPP is not supported (see [BLE GATT Printers](docs/ble-printer.md))
+- [ ] Acceptance on a real BLE printer
 
-## HTTP API（草案）
+## HTTP API (draft)
 
-`/api/v1` 在第一个正式版本发布前仍可能调整。默认监听 19100 端口，被占用时依次尝试到 19109，JS SDK 探测同一范围。默认只监听本机回环地址；在设置里打开局域网访问后监听所有网卡。
+`/api/v1` may still change before the first stable release. By default it listens on port 19100, trying 19101 through 19109 in order if the port is taken; the JS SDK probes the same range. By default it only listens on the loopback address; after turning on LAN access in Settings it listens on all interfaces.
 
-鉴权：
-- 本机网页：按 `Origin` 判断，先调用 `POST /authorize` 由操作员在桌面确认。只接受来自本机的请求。
-- 配对设备：`Authorization: Bearer <token>`，令牌由 `POST /pair` 用一次性配对码换取。
-- 所有需要鉴权的接口都校验 `Host` 头，只接受 IP 地址和 `localhost`，防止 DNS 重绑定。
+Authentication:
+- Local web pages: identified by `Origin`; first call `POST /authorize` and the operator confirms on the desktop. Only requests from this machine are accepted.
+- Paired devices: `Authorization: Bearer <token>`; the token is obtained from `POST /pair` with a one-time pairing code.
+- All endpoints that require authentication validate the `Host` header and accept only IP addresses and `localhost`, preventing DNS rebinding.
 
-错误统一为 `{"error": {"code": "...", "message": "..."}}`，`code` 是稳定的错误码。
+Errors use the uniform format `{"error": {"code": "...", "message": "..."}}`, where `code` is a stable error code.
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/v1/health` | 服务探活，只返回服务名称、版本和 API 版本，无需鉴权 |
-| `POST` | `/api/v1/authorize` | 网页请求打印授权，等待操作员确认（最长 2 分钟） |
-| `POST` | `/api/v1/pair` | 用配对码换取设备令牌 |
-| `GET` | `/api/v1/printers` | 打印机列表及各自状态、指令集档案 |
-| `GET` | `/api/v1/printers/{id}/capabilities` | 该打印机支持的纸张、纸盒、双面、色彩和分辨率 |
-| `POST` | `/api/v1/jobs` | 提交任务：`raw`、`text`、`label`、`pdf`、`image` 或 `html`；文档可带 `options`（纸张、方向、双面、色彩、缩放、页码、纸盒）；可带份数、幂等键、文档名；`wait: true` 时等到任务结束再返回 |
-| `GET` | `/api/v1/jobs` | 调用方自己最近的任务 |
-| `GET` | `/api/v1/jobs/{id}` | 单个任务的状态 |
-| `GET` | `/api/v1/jobs/{id}/thumbnail` | 任务首页缩略图（PNG），任务记录里的 `thumbnail` 为 `true` 时可用 |
-| `GET` | `/api/v1/jobs/{id}/output` | 任务生成的原始指令或渲染结果（`output.kind` 决定内容），用于排查问题 |
-| `DELETE` | `/api/v1/jobs/{id}` | 取消尚未送出的任务 |
-| `POST` | `/api/v1/preview` | 按真实打印流程排版但不进队列、不出纸，返回每页的 PNG（`pdf`、`image`、`html`、`template`）；参数同 `/api/v1/jobs`，可带 `maxPages` |
-| `GET` | `/api/v1/events` | 调用方任务和打印机状态的实时推送（SSE） |
-| `POST` | `/api/v1/design` | 仅限已授权网页：在桌面版打开模板设计器（可带 `template`、`data`、`title`），等到用户保存后返回 `{"template": …}`；用户取消为 `design_canceled`，已有设计请求时为 `design_busy`，2 小时没保存为 `wait_timeout`，断开连接即结束设计；服务器版返回 `design_unavailable` |
-| `GET` | `/m/` | 手机打印页面，无需鉴权，页面内完成配对 |
-| `POST` | `/ipp/print/{id}` | 共享到局域网的打印机（AirPrint / Mopria，IPP Everywhere），只在局域网访问开启时对已共享的打印机应答 |
+| `GET` | `/api/v1/health` | Service liveness check; returns only the service name, version, and API version, with no authentication required |
+| `POST` | `/api/v1/authorize` | Web page requests print authorization; waits for the operator to confirm (up to 2 minutes) |
+| `POST` | `/api/v1/pair` | Exchange a pairing code for a device token |
+| `GET` | `/api/v1/printers` | Printer list with each printer's status and command-set profile |
+| `GET` | `/api/v1/printers/{id}/capabilities` | Paper, trays, duplex, color, and resolution supported by this printer |
+| `POST` | `/api/v1/jobs` | Submit a job: `raw`, `text`, `label`, `pdf`, `image`, or `html`; documents can carry `options` (paper, orientation, duplex, color, scale, page numbers, tray); optional copies, idempotency key, document name; with `wait: true`, waits until the job ends before returning |
+| `GET` | `/api/v1/jobs` | The caller's own recent jobs |
+| `GET` | `/api/v1/jobs/{id}` | Status of a single job |
+| `GET` | `/api/v1/jobs/{id}/thumbnail` | Thumbnail of the job's first page (PNG), available when `thumbnail` is `true` in the job record |
+| `GET` | `/api/v1/jobs/{id}/output` | Raw commands or rendered result generated by the job (`output.kind` determines the content), for troubleshooting |
+| `DELETE` | `/api/v1/jobs/{id}` | Cancel a job that has not yet been sent |
+| `POST` | `/api/v1/preview` | Lay out using the real print pipeline without queueing or printing; returns PNGs for each page (`pdf`, `image`, `html`, `template`); parameters are the same as `/api/v1/jobs`, with optional `maxPages` |
+| `GET` | `/api/v1/events` | Real-time push of the caller's jobs and printer status (SSE) |
+| `POST` | `/api/v1/design` | Authorized web pages only: open the template designer in the desktop app (optional `template`, `data`, `title`) and return `{"template": …}` after the user saves; user cancel is `design_canceled`, an existing design request is `design_busy`, 2 hours without saving is `wait_timeout`, and disconnecting ends the design; the server build returns `design_unavailable` |
+| `GET` | `/m/` | Mobile print page; no authentication required; pairing is completed in the page |
+| `POST` | `/ipp/print/{id}` | Printers shared to the LAN (AirPrint / Mopria, IPP Everywhere); answers only for shared printers when LAN access is enabled |
 
-经云端中转时，同一组接口（不含 `authorize`、`pair`、`events`、`design`、缩略图和原始输出）由 SDK 加密后经中转服务送达，协议见 `crates/agent/src/relay/` 和 `sdk/js/src/relay.ts`，部署见 [docs/relay.md](docs/relay.md)。
+When going through the cloud relay, the same set of endpoints (excluding `authorize`, `pair`, `events`, `design`, thumbnails, and raw output) is encrypted by the SDK and sent through the relay service; for the protocol see `crates/agent/src/relay/` and `sdk/js/src/relay.ts`; for deployment see [docs/relay.md](docs/relay.md).
 
-任务状态：`queued` 排队 → `sending` 发送中 → `submitted` 已送达系统打印队列或打印机 → `printed` 已出纸；失败时为 `failed`、`canceled` 或 `expired`，并附错误码。系统打印机的任务在队列里时 `tracking: true`，`spooler` 字段实时显示队列状态（打印中、缺纸、已暂停等）；`submitted` 本身不代表已经出纸。直连打印机拿不到出纸结果，停在 `submitted`。
+Job states: `queued` queued → `sending` sending → `submitted` delivered to the system print queue or printer → `printed` printed; on failure, `failed`, `canceled`, or `expired`, with an error code. For a system printer job in the queue, `tracking: true` and the `spooler` field shows live queue status (printing, out of paper, paused, etc.); `submitted` itself does not mean the paper has come out. Direct printers cannot report a print outcome and stop at `submitted`.
 
-## 下载
+## Download
 
-在 [Releases](https://github.com/oneosx/oneosx-print-agent/releases) 页面下载，不需要安装，也不需要管理员权限：
+Download from the [Releases](https://github.com/oneosx/oneosx-print-agent/releases) page; no installation and no administrator rights required:
 
-| 系统 | 文件 | 用法 |
+| System | File | Usage |
 | --- | --- | --- |
-| Windows x64 / ARM64 | `oneosx-print-agent-<版本>-windows-x64.exe` / `-windows-arm64.exe` | 放到任意文件夹，双击运行 |
-| macOS（Apple 芯片和 Intel） | `oneosx-print-agent-<版本>-macos-universal.dmg` | 打开 DMG，把 `oneosx Print Agent.app` 拖进“应用程序”，推出 DMG 后双击打开 |
-| Linux x64 / ARM64 | `oneosx-print-agent-<版本>-linux-x64.AppImage` / `-linux-arm64.AppImage` | `chmod +x` 后双击或在终端运行 |
-| 服务器（Linux x64 / ARM64，无界面） | `oneosx-print-server-<版本>-linux-x64.tar.gz` / `-linux-arm64.tar.gz` | 见[服务器部署](docs/server.md) |
-| 云端中转（Linux x64 / ARM64） | `oneosx-print-relay-<版本>-linux-x64.tar.gz` / `-linux-arm64.tar.gz` | 见[云端中转](docs/relay.md) |
+| Windows x64 / ARM64 | `oneosx-print-agent-<version>-windows-x64.exe` / `-windows-arm64.exe` | Put it in any folder and double-click to run |
+| macOS (Apple silicon and Intel) | `oneosx-print-agent-<version>-macos-universal.dmg` | Open the DMG, drag `oneosx Print Agent.app` into Applications, eject the DMG, then double-click to open |
+| Linux x64 / ARM64 | `oneosx-print-agent-<version>-linux-x64.AppImage` / `-linux-arm64.AppImage` | `chmod +x`, then double-click or run in a terminal |
+| Server (Linux x64 / ARM64, no UI) | `oneosx-print-server-<version>-linux-x64.tar.gz` / `-linux-arm64.tar.gz` | See [Server mode](docs/server.md) |
+| Cloud relay (Linux x64 / ARM64) | `oneosx-print-relay-<version>-linux-x64.tar.gz` / `-linux-arm64.tar.gz` | See [Cloud relay](docs/relay.md) |
 
-每个版本附 `SHA256SUMS` 和构建来源证明，核对方法和代码签名状态见[发布说明](docs/release.md)。预发布版本可能未签名：Windows 第一次运行时 SmartScreen 会提示，点“更多信息”→“仍要运行”；macOS 会拦截未公证的程序，到“系统设置”→“隐私与安全性”底部点“仍要打开”。
+Each release includes `SHA256SUMS` and build provenance; for verification and code signing status see [Releasing](docs/release.md). Pre-release builds may be unsigned: on first run, Windows SmartScreen shows a warning—click “More info” → “Run anyway”; on macOS, unnotarized programs are blocked—go to “System Settings” → “Privacy & Security” and click “Open Anyway” at the bottom.
 
-## 系统要求
+## System requirements
 
-| 系统 | 要求 |
+| System | Requirements |
 | --- | --- |
-| Windows | Windows 10 / 11 x64，Windows 11 ARM64。界面和 HTML 渲染依赖 WebView2 运行时：Windows 11 自带，Windows 10 一般已随系统更新安装。PDF 由系统自带的 Windows.Data.Pdf 渲染 |
-| macOS | macOS 11 及以上，Apple 芯片或 Intel。第一次使用蓝牙和局域网打印机时，系统会询问是否允许 |
-| Linux 桌面 | x64 或 ARM64，glibc 2.35 及以上（Ubuntu 22.04、Debian 12、Fedora 36、Raspberry Pi OS Bookworm 64 位及以后）。AppImage 需要 FUSE 2（Ubuntu 22.04：`sudo apt install libfuse2`；24.04 起：`libfuse2t64`）。托盘图标需要桌面支持 AppIndicator（GNOME 要装 AppIndicator 扩展） |
-| Linux 服务器 | x64 或 ARM64，glibc 2.35 及以上；HTML 任务需要本机装有 Chromium 或 Chrome。见[服务器部署](docs/server.md) |
+| Windows | Windows 10 / 11 x64, Windows 11 ARM64. The UI and HTML rendering depend on the WebView2 runtime: included in Windows 11, and usually installed via system updates on Windows 10. PDFs are rendered by the built-in Windows.Data.Pdf |
+| macOS | macOS 11 or later, Apple silicon or Intel. The system asks for permission the first time Bluetooth and LAN printers are used |
+| Linux desktop | x64 or ARM64, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36, Raspberry Pi OS Bookworm 64-bit and later). AppImage requires FUSE 2 (Ubuntu 22.04: `sudo apt install libfuse2`; 24.04 and later: `libfuse2t64`). The tray icon requires desktop support for AppIndicator (GNOME needs the AppIndicator extension) |
+| Linux server | x64 or ARM64, glibc 2.35 or later; HTML jobs require Chromium or Chrome installed on the machine. See [Server mode](docs/server.md) |
 
-- 走系统打印机时，打印机已添加到系统（Windows 装好驱动；macOS、Linux 在 CUPS 里有打印队列），并能在系统里打印测试页。
-- 发送原始指令时，打印机处于对应的指令模式。
-- 蓝牙接入需要电脑的蓝牙适配器支持外设模式；Linux 需要 BlueZ 5.62 及以上（Ubuntu 22.04、Debian 12、Raspberry Pi OS Bookworm 自带），见[蓝牙接入](docs/bluetooth.md)。
-- 蓝牙打印机需要电脑的蓝牙适配器支持 BLE 中心角色；苹果电脑需要系统允许使用蓝牙。Linux 同样需要 BlueZ 5.62 及以上，见 [BLE GATT 打印机](docs/ble-printer.md)。
+- When using system printers, the printer is added to the system (driver installed on Windows; a print queue in CUPS on macOS and Linux) and can print a test page from the system.
+- When sending raw commands, the printer is in the corresponding command mode.
+- Bluetooth access requires the computer's Bluetooth adapter to support peripheral mode; Linux requires BlueZ 5.62 or later (included with Ubuntu 22.04, Debian 12, and Raspberry Pi OS Bookworm); see [Bluetooth access protocol](docs/bluetooth.md).
+- Bluetooth printers require the computer's Bluetooth adapter to support the BLE central role; Apple computers require system permission to use Bluetooth. Linux likewise requires BlueZ 5.62 or later; see [BLE GATT Printers](docs/ble-printer.md).
 
-数据目录默认在当前用户的配置目录：Windows 为 `%APPDATA%\com.oneosx.printagent`，macOS 为 `~/Library/Application Support/com.oneosx.printagent`，Linux 为 `~/.config/com.oneosx.printagent`。可执行文件旁边有 `data` 文件夹时改用它，便于整体拷到 U 盘随身使用。目录里有配置 `config.json` 和按天滚动的日志 `logs/`（保留 7 天）。
+The data directory defaults to the current user's config directory: Windows `%APPDATA%\com.oneosx.printagent`, macOS `~/Library/Application Support/com.oneosx.printagent`, Linux `~/.config/com.oneosx.printagent`. If a `data` folder exists next to the executable, it is used instead, making it easy to copy everything to a USB drive. The directory contains the config `config.json` and daily rolling logs in `logs/` (kept for 7 days).
 
-## 技术栈
+## Tech stack
 
-- 核心：Rust、tokio、axum
-- 桌面外壳：Tauri 2（窗口、托盘、开机启动、单实例）
-- 界面：TypeScript、React、Vite、Tailwind CSS
-- 文档渲染：Windows 系统打印机上由 Windows.Data.Pdf 渲染 PDF，经 GDI 输出到驱动；macOS、Linux 上交给 CUPS；网络打印机上由 `hayro`（纯 Rust）按打印机分辨率把 PDF 渲染成位图；图片用 `image` 解码；HTML 先转成 PDF：桌面版用系统 WebView（WebView2、WKWebView、WebKitGTK），服务器版用无头 Chromium
-- 网络打印机：RAW TCP；IPP 客户端自己实现，IPPS 用 `rustls`；设备发现用 `mdns-sd`
-- 蓝牙：接入（手机推任务）在 macOS 用 CoreBluetooth，Windows 用 WinRT 的 GATT 服务端，Linux 通过 D-Bus（`zbus`）使用 BlueZ；蓝牙打印机（BLE GATT 中心角色）在 macOS、Windows 用 `btleplug`，Linux 直接通过 `zbus` 使用 BlueZ
-- 系统打印：Windows 通过 `windows` crate 调用 winspool 和 GDI；macOS、Linux 用同一个 IPP 客户端直连本机 CUPS，不依赖 libcups
-- 服务器版：同一个核心库，加管理接口（Argon2id 密码、会话 Cookie）和内嵌的同一套界面
-- 浏览器接入：TypeScript 编写的 JS SDK
+- Core: Rust, tokio, axum
+- Desktop shell: Tauri 2 (window, tray, start at boot, single instance)
+- UI: TypeScript, React, Vite, Tailwind CSS
+- Document rendering: on Windows system printers, PDFs are rendered by Windows.Data.Pdf and output to the driver through GDI; on macOS and Linux they are handed to CUPS; on network printers, `hayro` (pure Rust) renders PDFs to bitmaps at the printer resolution; images are decoded with `image`; HTML is first converted to PDF: desktop builds use the system WebView (WebView2, WKWebView, WebKitGTK), and the server build uses headless Chromium
+- Network printers: RAW TCP; IPP client implemented in-house, IPPS uses `rustls`; device discovery uses `mdns-sd`
+- Bluetooth: access (phones pushing jobs) uses CoreBluetooth on macOS, a WinRT GATT server on Windows, and BlueZ via D-Bus (`zbus`) on Linux; Bluetooth printers (BLE GATT central role) use `btleplug` on macOS and Windows, and BlueZ directly through `zbus` on Linux
+- System printing: on Windows, the `windows` crate calls winspool and GDI; on macOS and Linux, the same IPP client connects directly to local CUPS, with no libcups dependency
+- Server build: the same core library, plus management endpoints (Argon2id password, session cookie) and the same embedded UI
+- Browser access: a JS SDK written in TypeScript
 
-## 安全说明
+## Security notes
 
-助手监听本机和局域网端口，同一网络里的设备和本机打开的网页都可能访问它。
+The agent listens on local and LAN ports; devices on the same network and web pages open on this machine may access it.
 
-- 网页来源必须先在助手的桌面界面上确认授权，授权可以随时撤销。
-- 服务器版的管理界面需要管理员密码。首次启动时日志里打印一次性设置码，用它设置密码；密码用 Argon2id 保存，登录失败有频率限制。局域网外访问请开启 HTTPS。
-- App 和其他设备使用访问令牌。令牌首次启动时自动生成，请只分享给需要打印的设备。
-- 修改设置、管理授权、重置令牌、退出程序等操作在桌面版只能在本机界面完成，不提供网络接口；服务器版只能在登录后的管理界面完成。
-- 助手不会按任务里给出的地址去抓取远程内容。
-- 助手只连接在本机界面里添加过的打印机，任务不能指定任意网络地址。蓝牙打印机只能在本机管理界面添加，任务不能指定蓝牙设备标识或 GATT 特征；BLE 发现只在用户点击时进行，不后台扫描。
-- IPPS 打印机首次添加时记住证书指纹，之后证书变了就拒绝连接，需要在界面里重新确认。
-- 蓝牙请求一律按无来源处理，必须带配对得到的令牌；请求通道要求加密链路。
-- 经云端中转的任务内容端到端加密：配对时手机或后端直接扫描、复制助手屏幕上的一次性密钥，中转服务无法插入中间；之后每台设备有独立密钥，请求带时间戳并防重放。中转服务只能看到密文和助手 ID。手机打开的配对页面由中转服务提供，请只用自己信任的中转服务。Workers 部署见 [docs/relay.md](docs/relay.md#cloudflare-workers-部署)。
-- 共享到局域网（AirPrint / Mopria）和虚拟网络打印机都要在界面里逐个打开，开启后同一局域网的设备无需配对即可往对应的打印机打印。虚拟网络打印机默认只接收本机的连接。
-- 添加其他电脑上的打印机时，本机助手作为一台设备与对方配对；对方可以随时在“访问授权”里撤销。
-- 日志和任务记录不保存打印内容。面单通常包含姓名、电话和地址。
+- Web origins must first be authorized on the agent's desktop UI; authorization can be revoked at any time.
+- The server build's admin UI requires an administrator password. On first startup, a one-time setup code is printed to the log; use it to set the password. The password is stored with Argon2id, and failed sign-ins are rate-limited. Enable HTTPS for access from outside the LAN.
+- Apps and other devices use access tokens. A token is generated automatically on first startup; share it only with devices that need to print.
+- Operations such as changing settings, managing authorizations, resetting tokens, and quitting the program can only be done in the local UI in the desktop build and are not exposed over the network; in the server build they can only be done in the signed-in admin UI.
+- The agent does not fetch remote content from addresses given in jobs.
+- The agent only connects to printers added in the local UI; jobs cannot specify arbitrary network addresses. Bluetooth printers can only be added in the local management UI, and jobs cannot specify Bluetooth device identifiers or GATT characteristics; BLE discovery runs only when the user clicks, with no background scanning.
+- IPPS printers remember the certificate fingerprint when first added; if the certificate changes later, the connection is refused and must be reconfirmed in the UI.
+- Bluetooth requests are always treated as having no origin and must carry a token obtained from pairing; the transport requires an encrypted link.
+- Job content sent through the cloud relay is end-to-end encrypted: during pairing, the phone or backend directly scans or copies the one-time key shown on the agent's screen, so the relay cannot insert itself in the middle; after that each device has its own key, and requests carry timestamps and are protected against replay. The relay only sees ciphertext and the agent ID. The pairing page opened on the phone is served by the relay, so use only a relay you trust. For Workers deployment, see [docs/relay.md](docs/relay.md#cloudflare-workers-deployment).
+- Sharing to the LAN (AirPrint / Mopria) and virtual network printers must each be turned on in the UI; once enabled, devices on the same LAN can print to the corresponding printer without pairing. Virtual network printers accept only local connections by default.
+- When adding a printer from another computer, the local agent pairs as a device with the other side; the other side can revoke it at any time in Access.
+- Logs and job records do not store print content. Waybills usually contain names, phone numbers, and addresses.
 
-发现安全问题请通过 GitHub 的 Security Advisory 私下报告，不要公开提 issue。
+To report a security issue, use GitHub Security Advisories privately; do not open a public issue.
 
-## 开发
+## Development
 
-需要：
+Requirements:
 
-- Rust：版本由 `rust-toolchain.toml` 固定，装好 [rustup](https://rustup.rs/) 后会自动安装。
-- Node.js 22 或更高，pnpm（版本见 `package.json` 的 `packageManager`）。
-- Linux 另需 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`（Debian / Ubuntu 的包名）。
+- Rust: the version is pinned by `rust-toolchain.toml` and installed automatically once [rustup](https://rustup.rs/) is installed.
+- Node.js 22 or later, pnpm (the version is in `packageManager` in `package.json`).
+- On Linux, also `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, and `librsvg2-dev` (Debian / Ubuntu package names).
 
 ```bash
 pnpm install
-pnpm tauri dev                     # 启动界面开发服务器和桌面程序
+pnpm tauri dev                     # Start the UI dev server and the desktop app
 ```
 
-构建：
+Builds:
 
-| 目标 | 命令 | 输出 |
+| Target | Command | Output |
 | --- | --- | --- |
-| Windows 单个 exe | `pnpm tauri build --no-bundle` | `target/release/` |
-| macOS 通用版 `.app` 和 DMG | `pnpm tauri build --target universal-apple-darwin --bundles app,dmg`（先 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`） | `target/universal-apple-darwin/release/bundle/macos/`、`target/universal-apple-darwin/release/bundle/dmg/` |
+| Windows single exe | `pnpm tauri build --no-bundle` | `target/release/` |
+| macOS universal `.app` and DMG | `pnpm tauri build --target universal-apple-darwin --bundles app,dmg` (first run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`) | `target/universal-apple-darwin/release/bundle/macos/`, `target/universal-apple-darwin/release/bundle/dmg/` |
 | Linux AppImage | `pnpm tauri build --bundles appimage` | `target/release/bundle/appimage/` |
-| 服务器 | `cargo build --release --bin oneosx-print-server`（先有 `ui/dist`） | `target/release/` |
-| 云端中转 | `cargo build --release --bin oneosx-print-relay`（先有 `ui/dist`） | `target/release/` |
-| 云端中转（Cloudflare Workers） | `pnpm --dir workers/relay deploy`（先 `pnpm --dir ui build`） | Cloudflare 账号 |
+| Server | `cargo build --release --bin oneosx-print-server` (after `ui/dist` exists) | `target/release/` |
+| Cloud relay | `cargo build --release --bin oneosx-print-relay` (after `ui/dist` exists) | `target/release/` |
+| Cloud relay (Cloudflare Workers) | `pnpm --dir workers/relay deploy` (first `pnpm --dir ui build`) | Cloudflare account |
 
-本地构建只用于开发；正式发布物由 CI 构建，推送 `v*` 标签时触发，流程和签名配置见 [docs/release.md](docs/release.md)。
+Local builds are for development only; release artifacts are built by CI when a `v*` tag is pushed; for the workflow and signing configuration see [docs/release.md](docs/release.md).
 
-架构约束、交付标准、检查命令和代码约定见 [AGENTS.md](AGENTS.md)。
+For architecture constraints, delivery standards, check commands, and code conventions, see [AGENTS.md](AGENTS.md).
 
-## 贡献
+## Contributing
 
-欢迎提 issue 和 PR。提交前请阅读 [AGENTS.md](AGENTS.md)，其中的约束对人和 AI 助手同样适用。涉及真实打印机的改动，请在 PR 里写明测试用的型号、系统版本和连接方式。
+Issues and PRs are welcome. Before submitting, please read [AGENTS.md](AGENTS.md); its constraints apply equally to people and AI assistants. For changes involving real printers, state the tested model, OS version, and connection method in the PR.
 
-## 许可证
+## License
 
-本项目（打印助手、桌面版、服务器版、界面）以 [GNU General Public License v3.0 or later](LICENSE) 发布；JS SDK（`sdk/js`）单独以 [Apache License 2.0](sdk/js/LICENSE) 发布，方便业务系统引入。
+This project (the print agent, desktop build, server build, and UI) is released under the [GNU General Public License v3.0 or later](LICENSE); the JS SDK (`sdk/js`) is released separately under the [Apache License 2.0](sdk/js/LICENSE) so business systems can include it easily.

@@ -1,8 +1,10 @@
-# 打印模板
+# Print templates
 
-模板是一份 JSON：一张纸的尺寸，加上摆在纸上的文字、条码、线条、矩形、图片和表格。业务系统只要传入数据，助手就把 `{{字段}}` 换成数据并打印，标签机、小票机和 A4 打印机都用同一份模板。
+[English](templates.md) | [简体中文](templates.zh-CN.md)
 
-模板可以在桌面版的「模板」里拖拽设计，再导出 JSON 或复制调用代码；也可以由网页请操作员现场设计（[`agent.design()`](sdk.md#设计器)）。本文是模板 JSON 的完整说明，类型定义见 `sdk/js/src/types.ts` 的 `PrintTemplate`。
+A template is JSON: the size of one sheet of paper, plus text, barcodes, lines, rectangles, images and tables placed on it. The business system only passes in data, and the agent replaces `{{field}}` with data and prints it. Label printers, receipt printers and A4 printers all use the same template.
+
+Templates can be designed by dragging in “Templates” in the desktop app, then exported as JSON or copied as calling code; a web page can also ask the operator to design one on the spot ([`agent.design()`](sdk.md#designer)). This document is the complete reference for the template JSON; for the type definitions, see `PrintTemplate` in `sdk/js/src/types.ts`.
 
 ```js
 import { connect } from "@oneosx/print-agent";
@@ -15,14 +17,14 @@ const job = await agent.print({
 await job.done();
 ```
 
-## 基本规则
+## Basic rules
 
-- 长度单位是毫米（`…Mm`），字号是磅（`…Pt`，1 pt ≈ 0.353 mm）。坐标原点在纸张左上角，x 向右、y 向下。
-- 颜色写成 `#rrggbb`。
-- 字段名区分大小写，未知字段报 `invalid_template`。数字必须是有限值并在下面给出的范围内。
-- 出错时错误信息里有元素 ID 和字段名，例如 `element "price": fontSizePt must be 4..=200`。
+- Lengths are in millimetres (`…Mm`), and font sizes are in points (`…Pt`, 1 pt ≈ 0.353 mm). The coordinate origin is at the top-left corner of the paper, with x increasing to the right and y downwards.
+- Colours are written as `#rrggbb`.
+- Field names are case-sensitive; an unknown field reports `invalid_template`. Numbers must be finite and within the ranges given below.
+- Error messages include the element ID and field name, for example `element "price": fontSizePt must be 4..=200`.
 
-最小的模板：
+Minimal template:
 
 ```json
 {
@@ -35,253 +37,253 @@ await job.done();
 }
 ```
 
-## 模板
+## Template
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `version` | `1` | 必填，目前只有 1 |
-| `name` | 文本 | 可选，最多 100 字 |
-| `page` | 对象 | 纸张，见下表 |
-| `elements` | 数组 | 元素，最多 500 个，按数组顺序绘制，后面的盖在前面的上面 |
+| `version` | `1` | Required; currently only 1 |
+| `name` | text | Optional, at most 100 characters |
+| `page` | object | Paper, see the table below |
+| `elements` | array | Elements, at most 500, drawn in array order, with later elements on top of earlier ones |
 
-### 页面 `page`
+### Page `page`
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `widthMm` | 数字 | 10–1000 mm |
-| `heightMm` | 数字或 `null` | 10–2000 mm；`null` 表示连续纸，页面和内容一样长（见[连续纸小票](#连续纸小票)） |
-| `background` | 对象 | 可选，套打底图（见[套打](#套打)） |
+| `widthMm` | number | 10–1000 mm |
+| `heightMm` | number or `null` | 10–2000 mm; `null` means continuous roll, where the page is as long as its content (see [Continuous roll receipts](#continuous-roll-receipts)) |
+| `background` | object | Optional, underlay for pre-printed forms (see [Pre-printed forms](#pre-printed-forms)) |
 
-`background`：
+`background`:
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `image` | 文本 | `data:image/png;base64,…` 或 `data:image/jpeg;base64,…`，解码后不超过 10 MB，拉伸铺满整页 |
-| `opacity` | 数字 | 0–1，默认 0.5，只影响设计器里的显示 |
-| `print` | 布尔 | 是否连底图一起打印，默认 `false` |
+| `image` | text | `data:image/png;base64,…` or `data:image/jpeg;base64,…`, at most 10 MB decoded, stretched to fill the whole page |
+| `opacity` | number | 0–1, default 0.5, affects display in the designer only |
+| `print` | boolean | Whether to print the background too, default `false` |
 
-## 元素
+## Elements
 
-### 通用字段
+### Common fields
 
-每个元素都有：
+Every element has:
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `type` | 文本 | `text`、`barcode`、`line`、`rect`、`image`、`table` |
-| `id` | 文本 | 1–64 个字符，模板内唯一 |
-| `name` | 文本 | 可选，设计器图层名 |
-| `xMm`、`yMm` | 数字 | 元素框左上角，-1000–2000 mm |
-| `widthMm`、`heightMm` | 数字 | 元素框大小，0.1–2000 mm |
-| `rotation` | `0`、`90`、`180`、`270` | 绕元素框中心顺时针旋转，默认 0 |
-| `hidden` | 布尔 | `true` 时不打印 |
-| `visibleIf` | 文本 | 数据路径，例如 `order.cod`；值为“真”时才打印（见[数据绑定](#数据绑定)） |
-| `locked` | 布尔 | 只用于设计器：画布上不能选中，打印不受影响 |
+| `type` | text | `text`, `barcode`, `line`, `rect`, `image`, `table` |
+| `id` | text | 1–64 characters, unique within the template |
+| `name` | text | Optional, layer name in the designer |
+| `xMm`, `yMm` | number | Top-left corner of the element box, -1000–2000 mm |
+| `widthMm`, `heightMm` | number | Size of the element box, 0.1–2000 mm |
+| `rotation` | `0`, `90`, `180`, `270` | Clockwise rotation around the centre of the element box, default 0 |
+| `hidden` | boolean | Not printed when `true` |
+| `visibleIf` | text | Data path, for example `order.cod`; printed only when the value is truthy (see [Data binding](#data-binding)) |
+| `locked` | boolean | Designer only: cannot be selected on the canvas; printing is unaffected |
 
-超出纸张的部分被裁掉，不报错。
+Parts that extend beyond the paper are clipped without an error.
 
-### 文本 `text`
+### Text `text`
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `text` | 文本 | 必填，最多 10 000 字（填入数据之前），可含 `{{字段}}`，`\n` 换行 |
-| `fontFamily` | `sans`、`serif`、`mono` | 黑体类、宋体类、等宽，默认 `sans`（见[字体](#字体)） |
-| `fontSizePt` | 数字 | 4–200，默认 10 |
-| `bold`、`italic`、`underline` | 布尔 | 加粗、斜体、下划线，默认都不用 |
-| `align` | `left`、`center`、`right`、`justify` | 水平对齐，默认 `left` |
-| `verticalAlign` | `top`、`middle`、`bottom` | 在元素框内垂直对齐，默认 `top` |
-| `lineHeight` | 数字 | 行高倍数 0.8–3，默认 1.2 |
-| `letterSpacingMm` | 数字 | 字间距 -2–10 mm，默认 0 |
-| `wrap` | 布尔 | 默认 `true` 自动换行；`false` 时每行不换行 |
-| `fit` | `clip`、`shrink`、`grow` | 文字放不下时：`clip` 裁掉（默认）；`shrink` 每次缩小 0.5 pt，直到放得下，最小 4 pt；`grow` 元素框向下增高，并把下方元素往下推（见[自动增高](#自动增高)） |
-| `color` | 颜色 | 默认 `#000000` |
-| `background` | 颜色 | 元素框底色，默认无 |
+| `text` | text | Required, at most 10 000 characters (before data is filled in), may contain `{{field}}`, `\n` for a line break |
+| `fontFamily` | `sans`, `serif`, `mono` | Sans serif, serif, monospace, default `sans` (see [Fonts](#fonts)) |
+| `fontSizePt` | number | 4–200, default 10 |
+| `bold`, `italic`, `underline` | boolean | Bold, italic, underline, none by default |
+| `align` | `left`, `center`, `right`, `justify` | Horizontal alignment, default `left` |
+| `verticalAlign` | `top`, `middle`, `bottom` | Vertical alignment within the element box, default `top` |
+| `lineHeight` | number | Line-height multiple 0.8–3, default 1.2 |
+| `letterSpacingMm` | number | Letter spacing -2–10 mm, default 0 |
+| `wrap` | boolean | Default `true` wraps automatically; when `false`, each line stays on one line |
+| `fit` | `clip`, `shrink`, `grow` | When the text does not fit: `clip` clips it (default); `shrink` reduces it by 0.5 pt at a time until it fits, down to 4 pt; `grow` grows the element box downwards and pushes the elements below down (see [Auto-grow](#auto-grow)) |
+| `color` | colour | Default `#000000` |
+| `background` | colour | Element box background colour, default none |
 
-### 条码 `barcode`
+### Barcode `barcode`
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `symbology` | 文本 | 码制，见[条码](#条码) |
-| `value` | 文本 | 必填，可含 `{{字段}}`，填入后不能为空 |
-| `showText` | 布尔 | 一维码下方是否印出内容，默认 `true` |
-| `textSizePt` | 数字 | 下方文字字号 4–72，默认 8 |
-| `errorCorrection` | `L`、`M`、`Q`、`H` | 只用于 `qrcode`，纠错等级，默认 `M` |
+| `symbology` | text | Barcode symbology, see [Barcodes](#barcodes) |
+| `value` | text | Required, may contain `{{field}}`, must not be empty after data is filled in |
+| `showText` | boolean | Whether to print the content below a 1D barcode, default `true` |
+| `textSizePt` | number | Font size of the text below, 4–72, default 8 |
+| `errorCorrection` | `L`, `M`, `Q`, `H` | `qrcode` only, error correction level, default `M` |
 
-### 线条 `line`
+### Line `line`
 
-线画在元素框的中线上：横线沿水平中线横穿元素框，竖线沿垂直中线竖穿元素框。
+The line is drawn along the centre line of the element box: a horizontal line crosses the box along its horizontal centre line, and a vertical line crosses it along its vertical centre line.
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `direction` | `horizontal`、`vertical` | 默认 `horizontal` |
-| `thicknessMm` | 数字 | 0.05–10，默认 0.3 |
-| `style` | `solid`、`dashed`、`dotted` | 实线、虚线、点线，默认实线 |
-| `color` | 颜色 | 默认 `#000000` |
+| `direction` | `horizontal`, `vertical` | Default `horizontal` |
+| `thicknessMm` | number | 0.05–10, default 0.3 |
+| `style` | `solid`, `dashed`, `dotted` | Solid, dashed, dotted, default solid |
+| `color` | colour | Default `#000000` |
 
-### 矩形 `rect`
+### Rectangle `rect`
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `borderMm` | 数字 | 边框粗细 0–10，默认 0.3；0 不画边框 |
-| `style` | `solid`、`dashed`、`dotted` | 边框样式，默认实线 |
-| `color` | 颜色 | 边框颜色，默认 `#000000` |
-| `fill` | 颜色 | 填充色，默认不填充 |
-| `radiusMm` | 数字 | 圆角 0–100，默认 0 |
+| `borderMm` | number | Border thickness 0–10, default 0.3; 0 draws no border |
+| `style` | `solid`, `dashed`, `dotted` | Border style, default solid |
+| `color` | colour | Border colour, default `#000000` |
+| `fill` | colour | Fill colour, default none |
+| `radiusMm` | number | Corner radius 0–100, default 0 |
 
-边框画在元素框以内。
+The border is drawn inside the element box.
 
-### 图片 `image`
+### Image `image`
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `src` | 文本 | PNG 或 JPEG 的 data URL（解码后不超过 10 MB），或者一个 `{{字段}}`，其值是这样的 data URL |
-| `fit` | `contain`、`cover`、`fill` | `contain` 完整放进框内、保持比例（默认）；`cover` 铺满框、保持比例、多出的裁掉；`fill` 拉伸铺满 |
+| `src` | text | PNG or JPEG data URL (at most 10 MB decoded), or a `{{field}}` whose value is such a data URL |
+| `fit` | `contain`, `cover`, `fill` | `contain` fits the whole image inside the box, keeping the aspect ratio (default); `cover` fills the box, keeping the aspect ratio, clipping the excess; `fill` stretches to fill the box |
 
-助手不会下载网址，图片必须随模板或数据带过来。`{{字段}}` 填入后为空时不画这张图片；填入的不是 PNG/JPEG 的 data URL 时报 `invalid_template`。标签机和小票机只能打黑白，彩色和灰色按阈值变成黑白，照片效果可能不好。
+The agent does not download URLs; images must be supplied with the template or the data. When a `{{field}}` resolves to an empty value, the image is not drawn; when it resolves to something that is not a PNG/JPEG data URL, the job reports `invalid_template`. Label and receipt printers print black and white only: colours and greys are converted to black and white by thresholding, so photos may not look good.
 
-### 表格 `table`
+### Table `table`
 
-表格按数据里的数组逐行生成，行数不固定，所以表格总会向下增高，并把下方元素往下推（见[自动增高](#自动增高)）。
+The table is generated row by row from an array in the data. The number of rows is not fixed, so a table always grows downwards and pushes the elements below it down (see [Auto-grow](#auto-grow)).
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `rows` | 文本 | 数据里行数组的路径，例如 `items` |
-| `columns` | 数组 | 1–20 列，见下表 |
-| `showHeader` | 布尔 | 是否印表头，默认 `true` |
-| `headerBold` | 布尔 | 表头加粗，默认 `true` |
-| `fontFamily` | `sans`、`serif`、`mono` | 默认 `sans` |
-| `fontSizePt` | 数字 | 4–72，默认 9 |
-| `borders` | `none`、`rows`、`all` | `none` 无线；`rows` 表头和每行下面一条线（默认）；`all` 每个单元格四边都有线。线宽 0.2 mm |
-| `rowHeightMm` | 数字 | 最小行高 2–100 mm；不填时行高随文字 |
+| `rows` | text | Path to the row array in the data, for example `items` |
+| `columns` | array | 1–20 columns, see the table below |
+| `showHeader` | boolean | Whether to print the header, default `true` |
+| `headerBold` | boolean | Bold header, default `true` |
+| `fontFamily` | `sans`, `serif`, `mono` | Default `sans` |
+| `fontSizePt` | number | 4–72, default 9 |
+| `borders` | `none`, `rows`, `all` | `none` no lines; `rows` a line under the header and under each row (default); `all` a line on all four sides of every cell. Line width 0.2 mm |
+| `rowHeightMm` | number | Minimum row height 2–100 mm; when omitted, the row height follows the text |
 
-`columns` 里的每一列：
+Each column in `columns`:
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `header` | 文本 | 表头文字，`{{字段}}` 从整份数据取值 |
-| `value` | 文本 | 单元格文字，`{{字段}}` 从这一行取值；另有 `{{$index}}`（行号，从 1 开始）和 `{{$root.路径}}`（从整份数据取值） |
-| `widthMm` | 数字 | 1–1000 mm |
-| `align` | `left`、`center`、`right` | 默认 `left` |
+| `header` | text | Header text; `{{field}}` resolves against the whole data object |
+| `value` | text | Cell text; `{{field}}` resolves against the current row; also `{{$index}}` (row number, starting at 1) and `{{$root.path}}` (resolves against the whole data object) |
+| `widthMm` | number | 1–1000 mm |
+| `align` | `left`, `center`, `right` | Default `left` |
 
-- 表格宽度等于元素框宽度，各列按 `widthMm` 的比例分配。各列宽度之和最好等于元素宽度，这样列宽就是填写的毫米数。
-- 单元格内边距上下 0.5 mm、左右 1 mm，文字自动换行，顶部对齐。
-- 行数组为空、找不到或不是数组时只印表头，不报错。某一行不是对象时，这一行的 `{{字段}}` 为空，`{{$index}}` 和 `{{$root.路径}}` 照常填入。
+- The table width equals the element box width; columns share it in proportion to `widthMm`. Ideally the column widths add up to the element width, so each column is exactly the millimetres entered.
+- Cell padding is 0.5 mm top and bottom and 1 mm left and right; text wraps automatically and is aligned to the top.
+- When the row array is empty, missing or not an array, only the header is printed, without an error. When a row is not an object, `{{field}}` in that row is empty, while `{{$index}}` and `{{$root.path}}` are filled in as usual.
 
-## 数据绑定
+## Data binding
 
-`data` 是一个对象时打印一页；是数组时每条数据（必须是对象）打印一页，按数组顺序，最多 1000 条，超过报 `too_many_pages`，空数组报 `empty_content`。不传 `data` 时打印一页，所有 `{{字段}}` 都是空的。`data` 既不是对象也不是数组时报 `invalid_template`。`copies` 把整组页面再重复几份（逐份打印）。
+When `data` is an object, one page is printed; when it is an array, each entry (which must be an object) prints one page, in array order, up to 1000 entries; more than that reports `too_many_pages`, and an empty array reports `empty_content`. When `data` is omitted, one page is printed with all `{{field}}` values empty. When `data` is neither an object nor an array, the job reports `invalid_template`. `copies` repeats the whole set of pages that many times (printed copy by copy).
 
-`{{路径}}` 换成数据里的值：
+`{{path}}` is replaced with a value from the data:
 
-- 路径用点分隔，数组下标写数字：`{{receiver.name}}`、`{{items.0.sku}}`。花括号内首尾的空格会忽略，`{{ name }}` 和 `{{name}}` 相同。
-- 文本原样填入；数字按最短的写法填入（`12`、`12.5`，不会出现 `12.0`）；布尔值填 `true` 或 `false`；其他情况（找不到、`null`、对象、数组）填空。
-- 只有 `{{` 没有 `}}` 时，按原文印出。
-- 能用 `{{}}` 的地方：文本的 `text`、条码的 `value`、图片的 `src`、表格列的 `header` 和 `value`。
+- Paths are dot-separated, with array indices written as numbers: `{{receiver.name}}`, `{{items.0.sku}}`. Leading and trailing spaces inside the braces are ignored, so `{{ name }}` is the same as `{{name}}`.
+- Text is inserted as is; numbers use their shortest form (`12`, `12.5`; never `12.0`); booleans become `true` or `false`; anything else (missing, `null`, object, array) becomes empty.
+- A `{{` without a matching `}}` is printed as written.
+- `{{}}` can be used in: a text element's `text`, a barcode's `value`, an image's `src`, and a table column's `header` and `value`.
 
-金额、日期等格式在业务系统里先格式化成文本再传入，例如 `"price": "¥12.50"`。
+Format amounts, dates and similar values as text in the business system before passing them in, for example `"price": "¥12.50"`.
 
-`visibleIf` 写一个路径（不带花括号），值为“真”时元素才打印：非空文本、非空数组、`true`、非 0 的数字、对象都算真；空文本、空数组、`false`、`0`、`null`、找不到都算假。例如只在货到付款时印“代收货款”：`"visibleIf": "cod"`。
+`visibleIf` takes a path without braces; the element is printed only when the value is truthy: non-empty text, a non-empty array, `true`, a non-zero number and an object are truthy; empty text, an empty array, `false`, `0`, `null` and a missing value are falsy. For example, to print “Cash on delivery” only for cash-on-delivery orders: `"visibleIf": "cod"`.
 
-## 自动增高
+## Auto-grow
 
-`fit` 为 `grow` 的文本和所有表格，内容比元素框高时会向下增高。为了不和下方内容重叠，助手按下面的规则移动元素（每页单独计算）：
+Text with `fit` set to `grow`, and all tables, grow downwards when their content is taller than the element box. To avoid overlapping the content below, the agent moves elements according to the following rules (calculated separately for each page):
 
-1. 元素按 `yMm` 从上到下处理。
-2. 一个元素增高了多少，就把所有上沿不高于它原来下沿的元素（`yMm` ≥ 它的 `yMm + heightMm`）一起往下移动这么多；几处增高会累加。
-3. 只有不旋转的元素会增高。和增高元素左右并排、上沿在它下沿以上的元素不会移动。
+1. Elements are processed in order of `yMm`, from top to bottom.
+2. When an element grows by some amount, every element whose top edge is at or below its original bottom edge (`yMm` ≥ its `yMm + heightMm`) is moved down by that amount; multiple growths accumulate.
+3. Only unrotated elements grow. Elements side by side with the growing element whose top edge is above its bottom edge do not move.
 
-固定高度的纸张上，推出纸外的内容被裁掉，不报错，在预览里能看到。连续纸上页面随内容变长。
+On fixed-height paper, content pushed off the page is clipped without an error and is visible in the preview. On continuous roll, the page grows with the content.
 
-设计器画布上显示的是元素的原始大小，增高和移动后的效果在「预览」里看。
+The designer canvas shows elements at their original size; see the result of growing and moving in “Preview”.
 
-## 条码
+## Barcodes
 
-一维码的条纹铺满元素框的宽度，高度是元素框高度减去下方文字的高度（`showText` 时为 `textSizePt` × 1.2）。下方文字是完整内容（含自动算出的校验位），居中印一行。
+For 1D barcodes, the bars fill the width of the element box; their height is the element box height minus the height of the text below (`textSizePt` × 1.2 when `showText` is enabled). The text below is the complete content (including an automatically calculated check digit), printed centred on one line.
 
-标签机和小票机上，每个最窄条纹是整数个打印点，条纹的总宽度可能比元素框略窄，靠左对齐，这样条码边缘清晰、容易扫。元素框宽一些，条纹就粗一些。
+On label and receipt printers, every narrowest bar is an integer number of print dots, so the total bar width may be slightly narrower than the element box and is left-aligned; this keeps barcode edges crisp and easy to scan. A wider element box makes the bars thicker.
 
-二维码（`qrcode`、`datamatrix`、`pdf417`）保持比例，在元素框内尽量放大并居中。
+2D barcodes (`qrcode`, `datamatrix`, `pdf417`) keep their aspect ratio, scaled as large as possible within the element box and centred.
 
-| `symbology` | 名称 | 内容要求 |
+| `symbology` | Name | Content requirements |
 | --- | --- | --- |
-| `code128` | Code 128 | ASCII 字符（编码 0–127），最多 80 个；自动选择编码方式，连续的数字更紧凑。不支持 GS1 |
-| `code39` | Code 39 | `0-9`、大写 `A-Z`、空格和 `- . $ / + %`，最多 80 个；不要写 `*`，起止符自动加上；不加校验位 |
-| `code93` | Code 93 | ASCII 字符（编码 0–127），最多 80 个；两个校验字符自动加上 |
-| `codabar` | Codabar | `0-9` 和 `- $ : / . +`，最多 80 个；起止符 `A`–`D` 要么首尾都写，要么都不写（自动加 `A`…`A`） |
-| `ean13` | EAN-13 | 12 位数字（自动算校验位）或 13 位数字（校验位不对时报错） |
-| `ean8` | EAN-8 | 7 位或 8 位数字，规则同上 |
-| `upca` | UPC-A | 11 位或 12 位数字，规则同上 |
-| `upce` | UPC-E | 6 位数字（数制 0），7 位（数制 0 或 1 加 6 位），或 8 位（再加校验位，会校验） |
-| `itf` | ITF（交叉 25 码） | 偶数位数字，2–80 位；奇数位报错，需要时自己在前面补 0；不加校验位 |
-| `itf14` | ITF-14 | 13 位或 14 位数字，校验位规则同 EAN；不印保护框 |
-| `qrcode` | 二维码 | 任意文字（UTF-8）；内容太长时报错，`errorCorrection` 越高能放的越少 |
-| `datamatrix` | Data Matrix | 任意文字，ECC 200；英文数字约 1500 个以内 |
-| `pdf417` | PDF417 | 任意文字，纠错等级 2，最多 90 行 × 30 列 |
+| `code128` | Code 128 | ASCII characters (codes 0–127), at most 80; the encoding mode is chosen automatically, and runs of digits are more compact. GS1 is not supported |
+| `code39` | Code 39 | `0-9`, uppercase `A-Z`, space and `- . $ / + %`, at most 80; do not write `*`—start/stop characters are added automatically; no check digit |
+| `code93` | Code 93 | ASCII characters (codes 0–127), at most 80; two check characters are added automatically |
+| `codabar` | Codabar | `0-9` and `- $ : / . +`, at most 80; start/stop characters `A`–`D` must either both be given at the start and end or neither (`A`…`A` is added automatically) |
+| `ean13` | EAN-13 | 12 digits (check digit calculated automatically) or 13 digits (an incorrect check digit is an error) |
+| `ean8` | EAN-8 | 7 or 8 digits, same rules as above |
+| `upca` | UPC-A | 11 or 12 digits, same rules as above |
+| `upce` | UPC-E | 6 digits (number system 0), 7 digits (number system 0 or 1 plus 6 digits), or 8 digits (plus a check digit, which is validated) |
+| `itf` | ITF (Interleaved 2 of 5) | An even number of digits, 2–80 digits; an odd number is an error—pad with a leading 0 yourself if needed; no check digit |
+| `itf14` | ITF-14 | 13 or 14 digits, check digit rules as for EAN; no bearer bars |
+| `qrcode` | QR code | Any text (UTF-8); an error is reported when the content is too long, and higher `errorCorrection` leaves less capacity |
+| `datamatrix` | Data Matrix | Any text, ECC 200; up to about 1500 alphanumeric characters |
+| `pdf417` | PDF417 | Any text, error correction level 2, at most 90 rows × 30 columns |
 
-内容不符合要求，或填入数据后为空，报 `invalid_barcode`，信息里有元素 ID。
+Content that does not meet the requirements, or is empty after data is filled in, reports `invalid_barcode`; the message includes the element ID.
 
-**条码不带静区**（两侧的空白）。摆放时自己留出空白，否则可能扫不出来：一维码左右各至少 10 个最窄条纹宽（EAN、UPC 左 11 右 7），二维码四周 4 格，Data Matrix 1 格，PDF417 2 格。一般给一维码左右各留 3–5 mm 就够了。
+**Barcodes do not include a quiet zone** (blank space on either side). Leave space when placing them, or they may fail to scan: at least 10 narrowest bar widths on each side of a 1D barcode (EAN and UPC: 11 on the left, 7 on the right), 4 modules around a QR code, 1 module for Data Matrix and 2 modules for PDF417. In practice, leaving 3–5 mm on each side of a 1D barcode is usually enough.
 
-## 字体
+## Fonts
 
-| `fontFamily` | 字体（按顺序取电脑上有的第一个） |
+| `fontFamily` | Fonts (the first one installed on the computer, in order) |
 | --- | --- |
-| `sans` | 苹方、冬青黑体、微软雅黑、Noto Sans CJK、思源黑体、文泉驿微米黑、Arial |
-| `serif` | 宋体-简、华文宋体、中易宋体、Noto Serif CJK、思源宋体 |
-| `mono` | SF Mono、Menlo、Consolas、DejaVu Sans Mono |
+| `sans` | PingFang SC, Hiragino Sans GB, Microsoft YaHei, Noto Sans CJK, Source Han Sans, WenQuanYi Micro Hei, Arial |
+| `serif` | Songti SC, STSong, SimSun, Noto Serif CJK, Source Han Serif |
+| `mono` | SF Mono, Menlo, Consolas, DejaVu Sans Mono |
 
-文字由运行助手的电脑排版，不依赖打印机的内置字体，中文和任意字号都能打。不同系统上的字体略有差别，Windows 上通常是微软雅黑、宋体，macOS 上是苹方、宋体-简。
+Text is laid out by the computer running the agent and does not rely on the printer's built-in fonts, so Chinese text can be printed at any size. Fonts differ slightly between systems: Windows usually uses Microsoft YaHei and SimSun, and macOS uses PingFang SC and Songti SC.
 
-## 套打
+## Pre-printed forms
 
-套打是在已经印好格式的纸上（快递单、发票、证书）只打印变化的内容。
+Printing on pre-printed forms means printing only the variable content onto paper that already has a printed layout (waybills, invoices, certificates).
 
-1. 把空白的预印纸扫描或拍照，裁成和纸张一样的比例，作为 `page.background.image`。
-2. 在设计器里对着底图摆放元素。底图只用来对位，`print` 保持 `false`，打印时不会印出底图。
-3. 打一张试试。位置整体偏移时，不要改模板，在打印机上做[校准](#校准)。
+1. Scan or photograph a blank pre-printed form, crop it to the same aspect ratio as the paper, and use it as `page.background.image`.
+2. Place elements over the background in the designer. The background is only for alignment; keep `print` set to `false`, and it will not be printed.
+3. Print one to try. If everything is offset, do not change the template; [calibrate](#calibration) the printer instead.
 
-`print` 为 `true` 时连底图一起打印，适合在白纸上印出完整的单据。
+When `print` is `true`, the background is printed too, which is suitable for printing a complete document on blank paper.
 
-## 连续纸小票
+## Continuous roll receipts
 
-`page.heightMm` 为 `null` 时是连续纸模板，适合小票：
+When `page.heightMm` is `null`, the template is a continuous roll template, suitable for receipts:
 
-- 页面有多长由内容决定。表格行多，小票就长；最后一个内容下面的空白自动去掉，只留 2 mm。
-- 每条数据最长 1000 mm，更长的部分被裁掉。
-- 打印机要在「设备 → 编辑」里把纸张设为「连续纸」，宽度填可打印宽度。小票机打完自动切纸（有切刀时）。
-- `widthMm` 用打印机的可打印宽度：80 mm 小票纸一般是 72 mm，58 mm 小票纸一般是 48 mm。
-- 内容从上往下排，下方的元素靠[自动增高](#自动增高)跟在表格后面。
+- The page length is determined by the content. More table rows make a longer receipt; blank space below the last content is removed automatically, leaving 2 mm.
+- Each record is at most 1000 mm long; anything longer is clipped.
+- In “Printers → Edit”, set the printer's media to “Roll” and enter the printable width. Receipt printers cut the paper automatically after printing (when they have a cutter).
+- Set `widthMm` to the printer's printable width: 80 mm receipt paper is usually 72 mm, and 58 mm receipt paper is usually 48 mm.
+- Content flows from top to bottom; elements below follow the table via [Auto-grow](#auto-grow).
 
-## 校准
+## Calibration
 
-同一份模板在不同打印机上可能有几毫米的偏差（进纸位置、标签纸贴的位置不同）。这类偏差不要改模板，改打印机的校准，它只影响这一台打印机的所有任务。
+The same template may be off by a few millimetres on different printers (paper feed position, where the label is stuck). Do not change the template for this; change the printer's calibration, which affects all jobs on that printer only.
 
-操作员在「设备」里点打印机的「校准」：
+In “Printers”, the operator clicks “Calibrate” on the printer:
 
-1. 先打印校准页：上边和左边是从纸边量起的毫米标尺（1 mm、5 mm、10 mm 刻度，每 10 mm 标数字），四角离纸边 10 mm 处有十字线，中间有一个 50 × 30 mm 的方框，校准页本身也按当前校准打印。
-2. 量出标尺和纸边差多少，填写偏移：正数向右、向下。
-3. 方框量出来不是 50 × 30 mm 时，调横向、纵向缩放。
-4. 纸装反了可以选“倒转打印”。标签机印得太淡或太深时调浓度和速度。
+1. First print the calibration page: the top and left edges have millimetre rulers measured from the paper edge (ticks at 1 mm, 5 mm and 10 mm, numbered every 10 mm), there are crosshairs 10 mm from the paper edge at each corner, and a 50 × 30 mm rectangle in the centre. The calibration page itself is printed using the current calibration.
+2. Measure how far the rulers are from the paper edge and enter the offset: positive moves right and down.
+3. If the rectangle does not measure 50 × 30 mm, adjust the horizontal and vertical scale.
+4. If the paper is loaded the other way round, select “Print upside down”. If label printing is too light or too dark, adjust darkness and speed.
 
-| 设置 | 范围 | 标签机、小票机 | 系统打印机、IPP 打印机 |
+| Setting | Range | Label and receipt printers | System and IPP printers |
 | --- | --- | --- | --- |
-| 横向、纵向偏移 | -20–20 mm | 标签、文件、网页、模板、图片 | 文件、网页、模板、图片 |
-| 横向、纵向缩放 | 90–110 % | 文件、网页、模板、图片；简单标签（`label`）不缩放 | 文件、网页、模板、图片 |
-| 倒转打印 | 开、关 | 标签、文件、网页、模板、图片 | 文件、网页、模板、图片 |
-| 浓度 | 0–15 | TSPL、ZPL、CPCL 有效，ESC/POS 小票机不支持 | 不适用 |
-| 速度 | 1–14 英寸/秒 | TSPL、ZPL、CPCL 有效，ESC/POS 小票机不支持 | 不适用 |
+| Horizontal and vertical offset | -20–20 mm | Labels, documents, web pages, templates, images | Documents, web pages, templates, images |
+| Horizontal and vertical scale | 90–110 % | Documents, web pages, templates, images; simple labels (`label`) are not scaled | Documents, web pages, templates, images |
+| Print upside down | On, off | Labels, documents, web pages, templates, images | Documents, web pages, templates, images |
+| Darkness | 0–15 | TSPL, ZPL and CPCL only; not supported by ESC/POS receipt printers | Not applicable |
+| Speed | 1–14 in/s | TSPL, ZPL and CPCL only; not supported by ESC/POS receipt printers | Not applicable |
 
-- 原始指令（`raw`）和文本（`text`）任务原样发给打印机，不做校准。
-- 偏移后推出纸外的内容被裁掉。
-- 浓度、速度留空时用打印机自己的设置。
-- 预览不含校准，看到的是模板本来的位置。
-- 网页可以从 `printer.profile.calibration` 读到校准值，但只有操作员能修改。
+- `raw` and `text` jobs are sent to the printer unchanged, with no calibration.
+- Content pushed off the page by an offset is clipped.
+- When darkness and speed are left blank, the printer's own settings are used.
+- The preview does not include calibration; it shows the template at its original position.
+- A web page can read the calibration values from `printer.profile.calibration`, but only the operator can change them.
 
-## 示例
+## Examples
 
-### 快递面单 100 × 150 mm
+### Waybill 100 × 150 mm
 
-货到付款时才印代收金额，二维码里是运单号。
+The cash-on-delivery amount is printed only for cash-on-delivery orders; the QR code contains the waybill number.
 
 ```json
 {
@@ -312,7 +314,7 @@ await job.done();
 }
 ```
 
-数据：
+Data:
 
 ```json
 {
@@ -329,11 +331,11 @@ await job.done();
 }
 ```
 
-`cod` 为 0 或不传时，代收框和金额都不打印。
+When `cod` is 0 or omitted, neither the cash-on-delivery box nor the amount is printed.
 
-### 商品标签 60 × 40 mm
+### Product label 60 × 40 mm
 
-一次打印多种商品，每条数据一张标签。
+Print several products at once; each record prints one label.
 
 ```json
 {
@@ -351,7 +353,7 @@ await job.done();
 }
 ```
 
-数据：
+Data:
 
 ```json
 [
@@ -360,11 +362,11 @@ await job.done();
 ]
 ```
 
-第一条的 `ean` 是 12 位，助手自动补上校验位；第二条没有会员价，“会员价”一行不打印。条码左右各留了 7 mm 空白作为静区。
+The first `ean` has 12 digits, so the agent adds the check digit automatically; the second has no member price, so the member-price line is not printed. The barcode has 7 mm of blank space on each side as a quiet zone.
 
-### 80 mm 小票
+### 80 mm receipt
 
-连续纸，商品行数不固定，表格下面的合计和二维码跟着表格往下排。80 mm 小票纸的可打印宽度是 72 mm。
+Continuous roll with a variable number of item rows; the total and QR code below the table move down with the table. The printable width of 80 mm receipt paper is 72 mm.
 
 ```json
 {
@@ -395,7 +397,7 @@ await job.done();
 }
 ```
 
-数据：
+Data:
 
 ```json
 {
@@ -415,27 +417,27 @@ await job.done();
 }
 ```
 
-表格原来只有 6 mm 高，三行商品让它增高，`sep2` 及以下的元素一起下移；`note` 为空所以不打印，二维码不会因此上移（只有增高会移动元素）。打印出的小票在“谢谢惠顾”下面留 2 mm 后切纸。
+The table was originally only 6 mm high; three item rows make it grow, moving `sep2` and the elements below it down as well. `note` is empty, so it is not printed, and the QR code does not move up because of that (only growing moves elements). The printed receipt leaves 2 mm below the last line and then cuts the paper.
 
-## 限制和错误
+## Limits and errors
 
-| 情况 | 结果 |
+| Case | Result |
 | --- | --- |
-| 字段缺失、未知字段、超出范围、`id` 重复、元素超过 500 个、表格列超过 20 列、图片不是 PNG/JPEG 或超过 10 MB | `invalid_template` |
-| 条码内容不符合码制，或为空 | `invalid_barcode` |
-| `data` 不是对象或对象数组，或图片字段填入的不是 PNG/JPEG | `invalid_template` |
-| `data` 是空数组 | `empty_content` |
-| 数据超过 1000 条 | `too_many_pages` |
-| 打印机不能打文档 | `documents_not_supported` |
-| 网页传了 `header` / `footer` / `marginsMm` | `bad_request`（只用于 HTML） |
-| 内容超出元素框或纸张 | 裁掉，不报错 |
-| `{{字段}}` 在数据里找不到 | 填空，不报错 |
+| Missing fields, unknown fields, out-of-range values, duplicate `id`, more than 500 elements, more than 20 table columns, image not PNG/JPEG or larger than 10 MB | `invalid_template` |
+| Barcode content does not meet the symbology's requirements, or is empty | `invalid_barcode` |
+| `data` is not an object or an array of objects, or an image field resolves to something that is not PNG/JPEG | `invalid_template` |
+| `data` is an empty array | `empty_content` |
+| More than 1000 records | `too_many_pages` |
+| Printer cannot print documents | `documents_not_supported` |
+| Web page passed `header` / `footer` / `marginsMm` | `bad_request` (HTML only) |
+| Content exceeds the element box or the paper | Clipped, no error |
+| `{{field}}` is missing from the data | Empty, no error |
 
-## 显示规则
+## Rendering rules
 
-模板转成 HTML 后由助手排版成 PDF，再按打印机类型输出：系统打印机和 IPP 打印机收到 PDF，标签机和小票机收到按打印机分辨率生成的黑白点阵。设计器画布、预览和打印用同一套规则，因此看到的就是打出的。主要规则：
+The template is converted to HTML, laid out as a PDF by the agent, and then output according to the printer type: system and IPP printers receive a PDF, while label and receipt printers receive a black-and-white bitmap generated at the printer's resolution. The designer canvas, preview and print use the same rules, so what you see is what prints. Main rules:
 
-- 每页 `position: relative`，大小就是 `page` 的尺寸，超出部分裁掉，背景白色。
-- 元素框绝对定位在 (`xMm`, `yMm`)，大小 `widthMm` × `heightMm`，绕中心旋转 `rotation` 度；`box-sizing: border-box`，边框算在框内。
-- 文本在元素框内上下排列（`verticalAlign`），`wrap` 时 `white-space: pre-wrap`，否则 `pre`；长单词和数字串也会断行。
-- 图片用 `object-fit`；表格 `table-layout: fixed`、`border-collapse: collapse`。
+- Each page has `position: relative` and is the size of `page`; overflow is clipped and the background is white.
+- The element box is absolutely positioned at (`xMm`, `yMm`) with size `widthMm` × `heightMm`, rotated around its centre by `rotation` degrees; `box-sizing: border-box` keeps borders inside the box.
+- Text is aligned vertically inside the element box (`verticalAlign`); with `wrap` enabled, `white-space: pre-wrap`, otherwise `pre`. Long words and runs of digits wrap as well.
+- Images use `object-fit`; tables use `table-layout: fixed` and `border-collapse: collapse`.

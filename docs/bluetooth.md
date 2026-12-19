@@ -1,133 +1,135 @@
-# 蓝牙接入协议
+# Bluetooth Access Protocol
 
-手机 App、小程序和其他设备可以不经网络，通过蓝牙低功耗（BLE）把打印任务推给混沌打印助手。助手作为 BLE 外设（GATT 服务端）广播服务，客户端连接后发送和 HTTP 接口相同的请求，经过同一套授权、校验和任务队列。浏览器里用 Web Bluetooth 的话，直接用 JS SDK 的 `connectBluetooth()`（见 [sdk.md](sdk.md)），不必自己实现本协议。
+[English](bluetooth.md) | [简体中文](bluetooth.zh-CN.md)
 
-蓝牙吞吐量低（通常每秒几 KB 到几十 KB），适合标签、面单这类小任务。大文档请走局域网。
+Phone apps, mini programs, and other devices can push print jobs to oneosx Print Agent over Bluetooth Low Energy (BLE) without a network. The agent acts as a BLE peripheral (GATT server) advertising its service; after connecting, the client sends the same requests as the HTTP API, going through the same authorization, validation, and job queue. In a browser with Web Bluetooth, use the JS SDK's `connectBluetooth()` directly (see [sdk.md](sdk.md)); there is no need to implement this protocol yourself.
 
-## 前提
+Bluetooth throughput is low (typically a few KB/s to tens of KB/s), making it suitable for small jobs such as labels and waybills. Use the LAN for large documents.
 
-- 在助手的设置里开启蓝牙。状态显示正在广播后，客户端才能发现它。
-- 电脑的蓝牙适配器要支持外设模式（BLE peripheral）。Windows 需要 Windows 10 或更新版本；Linux 的要求见下文。
-- macOS 首次开启时系统会询问是否允许助手使用蓝牙，需要允许。
-- 广播名称：macOS 和 Linux 上是助手设置里显示的名称（`oneosx-` 加 4 位十六进制）。广播包空间有限，系统可能截短名称；Windows 不能自定义广播名称，客户端看到的是电脑的蓝牙名称（即计算机名）。**客户端应按服务 UUID 过滤设备，不要按名称匹配。**
+## Prerequisites
+
+- Turn on Bluetooth in the agent's settings. Clients can discover it only after the status shows it is advertising.
+- The computer's Bluetooth adapter must support peripheral mode (BLE peripheral). Windows requires Windows 10 or later; Linux requirements are below.
+- The first time Bluetooth is turned on in macOS, the system asks whether to allow the agent to use Bluetooth; allow it.
+- Advertising name: On macOS and Linux, this is the name shown in the agent's settings (`oneosx-` plus 4 hex digits). Advertising packets have limited space, so the system may shorten the name; Windows cannot customize the advertising name, and clients see the computer's Bluetooth name (that is, the computer name). **Clients should filter devices by service UUID, not match by name.**
 
 ### Linux
 
-- 需要 BlueZ 5.62 或更新版本，`bluetooth` 服务（bluetoothd）在运行。Ubuntu 22.04、Debian 12、Raspberry Pi OS bookworm 及更新的系统自带的版本都满足。
-- 蓝牙要打开（未被 `rfkill` 屏蔽）。有多个适配器时，助手用已打开、支持外设模式的那个，优先 `hci0`；适配器关闭、拔出或 bluetoothd 重启后，助手自动重新注册服务，期间状态显示不可用。
-- 助手通过系统 D-Bus 访问 BlueZ。多数发行版允许所有用户访问；如果状态提示没有权限，把运行助手的用户加入 `bluetooth` 组，重新登录后生效。
-- 配对：桌面版交给系统的蓝牙配对代理，手机第一次发送请求时，系统蓝牙设置会弹出配对确认。服务器版（`oneosx-print-server`）没有桌面环境，由助手自己担任默认配对代理：广播期间适配器保持可配对，正连接在这个适配器上的设备用无需确认码的方式（Just Works）直接配对，要求输入或显示配对码的配对和其他蓝牙服务的授权一律拒绝；关闭蓝牙或退出时注销代理，并恢复适配器原来的可配对设置。这一步只建立加密链路，设备仍要用助手的配对码换取令牌才能提交任务（见[授权](#授权)）。
-- **同一时间只服务一台设备。** BlueZ 会把通知发给所有订阅了响应特征的设备，无法只发给其中一台，所以助手只接受第一台发送请求的设备，直到它断开或取消订阅；其间其他设备写入请求特征返回 ATT 错误 `0x03` Write Not Permitted。为了不把响应发给未配对的设备，订阅响应特征也要求链路加密。
-- 请求特征只有 Write 属性，没有 Write Without Response：BlueZ 对带 Write Without Response 属性的特征会在助手处理之前就确认写入，拒绝的原因无法传回客户端。照样发送不带响应写入的客户端也能工作，只是收不到拒绝。
+- Requires BlueZ 5.62 or later and the `bluetooth` service (bluetoothd) running. The versions shipped with Ubuntu 22.04, Debian 12, Raspberry Pi OS bookworm, and later satisfy this.
+- Bluetooth must be on (not blocked by `rfkill`). With multiple adapters, the agent uses an enabled one that supports peripheral mode, preferring `hci0`; after an adapter is turned off, unplugged, or bluetoothd restarts, the agent automatically registers the service again, and the status shows unavailable in the meantime.
+- The agent accesses BlueZ over the system D-Bus. Most distributions allow all users access; if the status reports a permission error, add the user running the agent to the `bluetooth` group and log in again.
+- Pairing: On desktop, pairing is delegated to the system's Bluetooth pairing agent; when a phone sends its first request, the system Bluetooth settings show a pairing confirmation. The server edition (`oneosx-print-server`) has no desktop environment, so the agent acts as its own default pairing agent: the adapter remains pairable while advertising, devices currently connected to this adapter pair directly using Just Works (no confirmation code), and pairing requests that require entering or displaying a pairing code, as well as authorization for other Bluetooth services, are rejected. When Bluetooth is turned off or the agent exits, it unregisters the agent and restores the adapter's original pairable setting. This step only establishes an encrypted link; the device must still exchange the agent's pairing code for a token to submit jobs (see [Authorization](#authorization)).
+- **Serve only one device at a time.** BlueZ sends notifications to all devices subscribed to the response characteristic and cannot send them to just one. Therefore the agent accepts only the first device that sends a request, until it disconnects or unsubscribes; meanwhile, writes to the request characteristic from other devices return ATT error `0x03` Write Not Permitted. To avoid sending responses to unpaired devices, subscribing to the response characteristic also requires an encrypted link.
+- The request characteristic has only the Write property, not Write Without Response: BlueZ acknowledges writes for characteristics with the Write Without Response property before the agent processes them, so a rejection reason cannot be returned to the client. Clients that send write-without-response still work, but do not receive rejections.
 
-## GATT 服务
+## GATT service
 
-| 名称 | UUID | 属性 | 说明 |
+| Name | UUID | Properties | Description |
 | --- | --- | --- | --- |
-| 服务 | `6f6e656f-7378-4000-8000-7072696e7400` | 主服务 | 广播包中包含此 UUID |
-| 请求 | `6f6e656f-7378-4001-8000-7072696e7400` | Write、Write Without Response（Linux 上只有 Write），要求加密 | 客户端 → 助手 |
-| 响应 | `6f6e656f-7378-4002-8000-7072696e7400` | Notify（Linux 上订阅要求加密） | 助手 → 客户端 |
-| 信息 | `6f6e656f-7378-4003-8000-7072696e7400` | Read，不要求加密 | `{"name":"oneosx-print-agent","version":"…","api":"v1"}`，与 `GET /api/v1/health` 相同 |
+| Service | `6f6e656f-7378-4000-8000-7072696e7400` | Primary service | Advertising packets include this UUID |
+| Request | `6f6e656f-7378-4001-8000-7072696e7400` | Write, Write Without Response (Write only on Linux), requires encryption | Client → agent |
+| Response | `6f6e656f-7378-4002-8000-7072696e7400` | Notify (subscription requires encryption on Linux) | Agent → client |
+| Info | `6f6e656f-7378-4003-8000-7072696e7400` | Read, encryption not required | `{"name":"oneosx-print-agent","version":"…","api":"v1"}`, same as `GET /api/v1/health` |
 
-请求特征要求链路加密：第一次写入时，系统按双方设备的能力发起蓝牙配对。响应只会跟在请求之后发出，所以也走加密链路。
+The request characteristic requires an encrypted link: on the first write, the system initiates Bluetooth pairing according to both devices' capabilities. Responses are sent only after requests, so they also use the encrypted link.
 
-连接后的顺序：
+Sequence after connecting:
 
-1. 发现服务和三个特征。
-2. 订阅响应特征的通知（写 CCCD）。**未订阅时写入请求特征会被拒绝**（带响应的写入返回 ATT 错误 `0x03` Write Not Permitted，不带响应的写入被丢弃），因为助手无法回复。Linux 上另一台设备正在使用时同样被拒绝（见[前提](#linux)）。
-3. 把请求消息分帧写入请求特征，从响应特征的通知里重组响应消息。
+1. Discover the service and the three characteristics.
+2. Subscribe to notifications on the response characteristic (write the CCCD). **Writing to the request characteristic is rejected when not subscribed** (writes with response return ATT error `0x03` Write Not Permitted; writes without response are dropped), because the agent cannot reply. On Linux, writes are also rejected while another device is being served (see [Prerequisites](#linux)).
+3. Write the request message to the request characteristic in frames and reassemble the response message from notifications on the response characteristic.
 
-## 分帧
+## Framing
 
-一条消息（请求或响应）拆成若干帧，每次 GATT 写入或通知正好携带一帧：
+A message (request or response) is split into frames; each GATT write or notification carries exactly one frame:
 
-| 偏移 | 长度 | 内容 |
+| Offset | Length | Content |
 | --- | --- | --- |
-| 0 | 1 | 标志：bit 0 = FIRST（消息的第一帧），bit 1 = LAST（最后一帧），其余位必须为 0 |
-| 1 | 2 | 消息 ID，u16 小端 |
-| 3 | 4 | 仅 FIRST 帧：消息总长度（字节），u32 小端 |
-| 7 | 4 | 仅 FIRST 帧：整条消息的 CRC-32（IEEE 802.3，与 zlib `crc32` 相同），u32 小端 |
-| 3 或 11 | 其余 | 消息数据的下一段 |
+| 0 | 1 | Flags: bit 0 = FIRST (first frame of the message), bit 1 = LAST (last frame), all other bits must be 0 |
+| 1 | 2 | Message ID, u16 little-endian |
+| 3 | 4 | FIRST frame only: total message length (bytes), u32 little-endian |
+| 7 | 4 | FIRST frame only: CRC-32 of the whole message (IEEE 802.3, same as zlib `crc32`), u32 little-endian |
+| 3 or 11 | Remaining | Next segment of message data |
 
-- 只有一帧的消息同时置 FIRST 和 LAST。空消息也有一帧。
-- 帧长度不超过 ATT MTU − 3（默认 MTU 23 时为 20 字节）。客户端应先协商更大的 MTU（Android `requestMtu(517)`）。不支持 ATT 长写（Prepare Write），偏移不为 0 的写入返回 `0x07` Invalid Offset。
-- 助手按每个客户端各自的 MTU 拆分响应，帧长不小于 20 字节。同一条响应的帧连续发出，不与其他响应交错；但客户端仍应按消息 ID 重组。
-- 校验：LAST 帧到达时，收到的长度必须等于声明的总长度，CRC-32 必须一致。
-- CRC-32 校验值：`crc32("123456789") = 0xCBF43926`。
+- A single-frame message sets both FIRST and LAST. An empty message also has one frame.
+- Frame length must not exceed ATT MTU − 3 (20 bytes with the default MTU of 23). Clients should negotiate a larger MTU first (Android `requestMtu(517)`). ATT long writes (Prepare Write) are not supported; writes with a nonzero offset return `0x07` Invalid Offset.
+- The agent splits responses according to each client's MTU; frame length is no less than 20 bytes. Frames of the same response are sent consecutively and are not interleaved with other responses; however, clients should still reassemble by message ID.
+- Validation: when the LAST frame arrives, the received length must equal the declared total length and the CRC-32 must match.
+- CRC-32 check value: `crc32("123456789") = 0xCBF43926`.
 
-示例：消息 ID 为 `0x0102`、内容为 `{}`（2 字节，CRC-32 为 `0xA3A6BF43`）的单帧消息：
+Example: a single-frame message with message ID `0x0102` and content `{}` (2 bytes, CRC-32 `0xA3A6BF43`):
 
 ```text
 03 02 01 02 00 00 00 43 BF A6 A3 7B 7D
 ```
 
-### 限制和错误
+### Limits and errors
 
-| 情况 | 处理 |
+| Condition | Handling |
 | --- | --- |
-| 请求消息超过 2 MiB | 回复 `invalid_frame` |
-| 某条消息超过 30 秒没有收到新帧 | 丢弃，回复 `invalid_frame` |
-| 没有 FIRST 帧就收到后续帧、帧数据超出声明长度、长度不符、CRC 不符、保留标志位非 0、FIRST 帧短于 11 字节 | 回复 `invalid_frame` |
-| 同一 ID 的消息尚未处理完（接收中或等待响应）又收到它的 FIRST 帧 | 回复 `invalid_frame` |
-| 同一连接同时在途的消息超过 4 条（接收中的加等待响应的） | 回复 `invalid_frame` |
-| 帧短于 3 字节（读不出消息 ID） | 丢弃，不回复 |
+| Request message exceeds 2 MiB | Reply with `invalid_frame` |
+| A message receives no new frame for more than 30 seconds | Discard and reply with `invalid_frame` |
+| A continuation frame arrives without a FIRST frame, frame data exceeds the declared length, length mismatch, CRC mismatch, reserved flag bit nonzero, or FIRST frame shorter than 11 bytes | Reply with `invalid_frame` |
+| The FIRST frame for a message ID arrives while a message with the same ID is still being processed (being received or awaiting a response) | Reply with `invalid_frame` |
+| More than 4 messages in flight on the same connection (being received plus awaiting responses) | Reply with `invalid_frame` |
+| Frame shorter than 3 bytes (message ID cannot be read) | Discard without replying |
 
-出错的消息只回复一次 `invalid_frame`，它剩下的帧被静默丢弃，直到它的 LAST 帧或同 ID 的新 FIRST 帧。消息 ID 由客户端分配，在一条连接内不得与在途消息重复；收到响应后可以复用。响应超过 1 MiB 时改为回复 `payload_too_large`（413）。
+A message that errors is answered with `invalid_frame` only once; its remaining frames are silently discarded until its LAST frame or a new FIRST frame with the same ID. Message IDs are assigned by the client and must not duplicate an in-flight message on the same connection; they may be reused after a response is received. If a response exceeds 1 MiB, reply with `payload_too_large` (413) instead.
 
-## 请求和响应
+## Requests and responses
 
-消息内容是 UTF-8 JSON。
+Message content is UTF-8 JSON.
 
-请求：
+Request:
 
 ```json
 {
   "method": "POST",
   "path": "/api/v1/jobs",
-  "token": "<配对得到的令牌，可选>",
+  "token": "<token obtained from pairing, optional>",
   "body": { "printer": "…", "content": { "type": "text", "text": "Hello" } }
 }
 ```
 
-- `method`：`GET`、`POST` 或 `DELETE`（大写）。
-- `path`：接口路径，与 HTTP 接口相同。
-- `token`：访问令牌，相当于 HTTP 的 `Authorization: Bearer <token>`。
-- `body`：请求体 JSON，相当于 HTTP 的请求体。
-- 不认识的字段会导致 `bad_request`。
+- `method`: `GET`, `POST`, or `DELETE` (uppercase).
+- `path`: API path, same as the HTTP API.
+- `token`: Access token, equivalent to HTTP `Authorization: Bearer <token>`.
+- `body`: Request JSON body, equivalent to the HTTP request body.
+- Unrecognized fields result in `bad_request`.
 
-响应：
+Response:
 
 ```json
 { "status": 201, "body": { "id": "…", "state": "queued" } }
 ```
 
-`status` 是 HTTP 状态码，`body` 是对应 HTTP 接口返回的 JSON（错误时为 `{"error":{"code","message"}}`，错误码与 HTTP 接口相同）；接口返回的不是 JSON 时 `body` 为 `null`。
+`status` is the HTTP status code, and `body` is the JSON returned by the corresponding HTTP API (`{"error":{"code","message"}}` on errors, with the same error codes as the HTTP API); when the API returns non-JSON, `body` is `null`.
 
-可用的接口：
+Available endpoints:
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/v1/health` | 探活，无需令牌 |
-| `POST` | `/api/v1/pair` | 用配对码换令牌：`{"code":"…","deviceName":"…"}` → `{"token","device"}`，无需令牌 |
-| `GET` | `/api/v1/printers` | 打印机列表 |
-| `GET` | `/api/v1/printers/{id}/capabilities` | 打印机能力 |
-| `POST` | `/api/v1/jobs` | 提交任务 |
-| `GET` | `/api/v1/jobs` | 本设备的任务 |
-| `GET` | `/api/v1/jobs/{id}` | 一个任务 |
-| `DELETE` | `/api/v1/jobs/{id}` | 取消排队中的任务 |
+| `GET` | `/api/v1/health` | Health check, no token required |
+| `POST` | `/api/v1/pair` | Exchange a pairing code for a token: `{"code":"…","deviceName":"…"}` → `{"token","device"}`, no token required |
+| `GET` | `/api/v1/printers` | Printer list |
+| `GET` | `/api/v1/printers/{id}/capabilities` | Printer capabilities |
+| `POST` | `/api/v1/jobs` | Submit a job |
+| `GET` | `/api/v1/jobs` | This device's jobs |
+| `GET` | `/api/v1/jobs/{id}` | A single job |
+| `DELETE` | `/api/v1/jobs/{id}` | Cancel a queued job |
 
-其他路径和方法一律返回 `404 not_found`；事件推送（`/api/v1/events`）不经过蓝牙，需要时轮询 `GET /api/v1/jobs/{id}`（建议间隔 2 秒）。`POST /api/v1/jobs` 不支持 `"wait": true`（会占住连接），返回 `400 bad_request`。
+All other paths and methods return `404 not_found`; event push (`/api/v1/events`) is not available over Bluetooth; poll `GET /api/v1/jobs/{id}` when needed (recommended interval: 2 seconds). `POST /api/v1/jobs` does not support `"wait": true` (it would hold the connection) and returns `400 bad_request`.
 
-## 授权
+## Authorization
 
-蓝牙设备和局域网设备一样要先配对：
+Bluetooth devices must be paired just like LAN devices:
 
-1. 操作员在助手的“访问 → 配对设备”里生成配对码。只开蓝牙时，二维码内容是 `oneosx-print://pair?code=<配对码>&bt=<蓝牙名称>`。
-2. 客户端通过蓝牙发送 `POST /api/v1/pair`，拿到令牌并保存。
-3. 之后每个请求带上 `token`。令牌等同密码，可以在助手里撤销。
+1. The operator generates a pairing code in the agent's “Access → Pair device”. When only Bluetooth is enabled, the QR code content is `oneosx-print://pair?code=<pairing code>&bt=<Bluetooth name>`.
+2. The client sends `POST /api/v1/pair` over Bluetooth, obtains a token, and saves it.
+3. Every subsequent request includes `token`. The token is equivalent to a password and can be revoked in the agent.
 
-浏览器来源授权（`Origin`）不适用于蓝牙：蓝牙请求一律按无来源处理，必须带令牌。
+Browser origin authorization (`Origin`) does not apply to Bluetooth: Bluetooth requests are always treated as having no origin and must include a token.
 
-## 断开
+## Disconnect
 
-客户端取消订阅或断开连接后，助手丢弃这条连接上未完成的消息，正在处理的请求也随之取消，与 HTTP 连接断开的处理相同。已经进入队列的任务照常打印；用 `idempotencyKey` 重试不会重复出纸。
+When the client unsubscribes or disconnects, the agent discards unfinished messages on that connection, and requests being processed are canceled as well, same as when an HTTP connection is dropped. Jobs already in the queue continue to print normally; retrying with `idempotencyKey` does not print duplicate copies.

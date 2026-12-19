@@ -1,262 +1,264 @@
 # AGENTS.md
 
-给在本仓库工作的 AI 助手和贡献者的约定。产品介绍和路线图见 [README.md](README.md)。
+[English](AGENTS.md) | [简体中文](AGENTS.zh-CN.md)
 
-## 当前状态
+Conventions for AI assistants and contributors working in this repository. For the product introduction and roadmap, see [README.md](README.md).
 
-- M1–M7 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入、BLE GATT 蓝牙打印机，全平台和服务器版，模板、设计器和校准，助手之间转发、云端中转（Rust 服务和 Cloudflare Workers 两种部署）、AirPrint / Mopria 共享、虚拟网络打印机）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机、蓝牙设备和蓝牙打印机、iPhone / 安卓和两台电脑之间验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
-- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧，经 `tunnel` 转进 HTTP 路由）、`bluetooth_printer`（BLE GATT 中心角色：发现、列出 GATT 特征、探测和分包写入）、`tunnel`（蓝牙和中转共用的请求分发：按通道限定可达接口和响应大小）、`relay`（云端中转客户端：WebSocket 连出、端到端加密、中转配对）、`peer`（其他电脑上的助手：配对、转发任务、跟踪对方任务）、`raw_port`（虚拟网络打印机：RAW 端口监听）、`share`（共享为 AirPrint / Mopria 打印机：IPP 服务端、URF 和 PWG 位图解码、mDNS 广播）、`system`（Windows 上是 winspool 和 Windows.Data.Pdf 渲染，macOS、Linux 上通过 IPP 直连本机 CUPS）、`render`（HTML 转 PDF 的接口、`sandbox_html`）、`admin`（桌面 IPC 命令和服务器管理接口共用的命令层）、`logging`（日志初始化和界面用的日志尾巴）、`http`、`server`、`config`、`events`。`crates/server` 是无界面服务器版（`oneosx-print-server`）：管理接口、登录、无头 Chromium 渲染 HTML、内嵌界面资源。`relay/` 是可自行部署的云端中转服务（`oneosx-print-relay`）：无状态转发密文信封、限流、内嵌手机页。`workers/relay/` 是协议相同的 Cloudflare Workers 版本（每个助手一个 Durable Object，WebSocket Hibernation，另有限流和心跳）。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
-- 下面的目录结构是目标形态，表里的模块按里程碑逐个建，没建的模块不要先建空壳。代码和本文件有出入时以代码为准，并在同一个 PR 里更新本文件。
-- 技术选型已确定：桌面外壳用 Tauri 2，界面用 React。要换选型，先改 README 和本文件，再动代码。
-- 项目没有历史包袱。不需要兼容雏形的端口、接口路径或任何旧客户端。
-- 只做当前里程碑（README 路线图里第一个没勾完的功能里程碑）。不要顺手实现后面里程碑的内容。
-- 两项技术验证还没在真实环境做：各浏览器访问本机服务的行为、电脑作为蓝牙外设在真实手机上的连接和配对。结论出来前不要围绕它们做假设性的兼容代码。
+## Current status
 
-## 项目是什么
+- M1–M7 features are implemented (raw command, label, PDF, image, and HTML printing; print parameters, capability queries, system print queue tracking; RAW / IPP network printers, mDNS discovery, Bluetooth access, BLE GATT Bluetooth printers; all platforms and the server build; templates, designer, and calibration; agent-to-agent forwarding, cloud relay (Rust service and Cloudflare Workers deployments), AirPrint / Mopria sharing, and virtual network printers). What remains is acceptance on real Windows, GP-1134T, A4 printers, network printers, Bluetooth devices and Bluetooth printers, iPhone / Android, and between two computers, plus the first release. CI runs on Windows, macOS, and Linux.
+- Modules built so far: `crates/agent` contains `agent` (facade `Agent`), `access` (origin authorization, device pairing, Host validation), `queue`/`job` (jobs, queue, print queue tracking), `printers`/`net` (printer registry, RAW TCP), `discovery` (mDNS), `ipp` (IPP client, IPPS certificate pinning, PWG bitmap), `raster` (`hayro` PDF rendering, image decoding, 1-bit bitmaps at printer resolution), `encode` (text encoding, label templates and bitmaps to TSPL, ZPL, ESC/POS, CPCL), `bluetooth` (BLE peripheral, framing, forwarded into HTTP routes through `tunnel`), `bluetooth_printer` (BLE GATT central role: discovery, listing GATT characteristics, probing and chunked writes), `tunnel` (shared request dispatch for Bluetooth and relay: limits reachable endpoints and response size per channel), `relay` (cloud relay client: outbound WebSocket, end-to-end encryption, relay pairing), `peer` (agents on other computers: pairing, job forwarding, tracking the peer's jobs), `raw_port` (virtual network printer: RAW port listener), `share` (sharing as an AirPrint / Mopria printer: IPP server, URF and PWG bitmap decoding, mDNS advertising), `system` (winspool and Windows.Data.Pdf rendering on Windows; direct IPP connection to local CUPS on macOS and Linux), `render` (HTML-to-PDF interface, `sandbox_html`), `admin` (command layer shared by desktop IPC commands and server management endpoints), `logging` (log initialization and the log tail for the UI), `http`, `server`, `config`, `events`. `crates/server` is the headless server build (`oneosx-print-server`): management endpoints, login, headless Chromium HTML rendering, embedded UI assets. `relay/` is the self-hostable cloud relay service (`oneosx-print-relay`): stateless forwarding of encrypted envelopes, rate limiting, embedded mobile page. `workers/relay/` is the Cloudflare Workers version with the same protocol (one Durable Object per agent, WebSocket Hibernation, plus rate limiting and heartbeats). `src-tauri` is only the shell: IPC commands (`commands.rs`), HTML rendering implementation (`render.rs`), tray, logs, start at boot, embedded assets.
+- The directory structure below is the target shape; the modules in the table are built milestone by milestone, so do not create empty shells for modules that have not been built. If the code and this file differ, the code is authoritative; update this file in the same PR.
+- Technology choices are settled: Tauri 2 for the desktop shell and React for the UI. To change a choice, update README and this file first, then change the code.
+- The project carries no legacy baggage. There is no need to be compatible with the prototype's ports, API paths, or any old client.
+- Work only on the current milestone (the first feature milestone in the README roadmap that is not fully checked off). Do not implement content from later milestones along the way.
+- Two technical validations have not yet been done in a real environment: how each browser accesses the local service, and a computer acting as a Bluetooth peripheral connecting and pairing with a real phone. Do not write speculative compatibility code around them before there are conclusions.
 
-混沌打印助手（oneosx Print Agent）是一个免安装的桌面打印助手。它接收浏览器、手机和其他系统推来的打印任务，静默打到本机能到达的打印机上。
+## What the project is
 
-刚性需求有三条，任何设计取舍都不能牺牲它们：
+oneosx Print Agent is an install-free desktop print agent. It receives print jobs pushed by browsers, phones, and other systems and prints them silently on printers reachable from this machine.
 
-1. **浏览器静默推送打印任务**，覆盖标签、面单和传统文档（如 A4）。典型场景：管理后台 `oneosx.com/admin` 里点击“打印面单”，任务经 JS SDK 静默送到本机助手出纸。这里说的是任务从网页发起，不限定任务内容的格式。
-2. **手机和其他设备可以通过网络或蓝牙连接助手，推送打印任务**。
-3. **打印机不局限于本机**：除了系统里安装的打印机，用户可以在助手里配置网络打印机，本机不需要装驱动。
+There are three hard requirements, and no design trade-off may sacrifice them:
 
-打印机的目标是覆盖常见型号，不追求全覆盖。M1 的验收设备是佳博 GP-1134T（TSPL，203 DPI，USB），也就是雏形用的那台。
+1. **Silent print job submission from browsers**, covering labels, waybills, and traditional documents (such as A4). Typical scenario: in the `oneosx.com/admin` admin backend, clicking “Print waybill” sends the job silently through the JS SDK to the local agent to print. This refers to jobs initiated from a web page and does not restrict the job content format.
+2. **Phones and other devices can connect to the agent over the network or Bluetooth and push print jobs.**
+3. **Printers are not limited to the local machine**: besides printers installed in the system, users can configure network printers in the agent without installing a driver locally.
 
-主要用户是仓库和门店里不懂技术的操作员，以及对接它的业务系统开发者。
+Printer coverage targets common models, not complete coverage. The M1 acceptance device is the Gprinter GP-1134T (TSPL, 203 DPI, USB), the same one used by the prototype.
 
-项目源自一个未开源的 Go 雏形（单文件 HTTP 服务 + 控制台窗口 + 托盘，只支持 TSPL 打到 Windows 系统打印机）。M1 要覆盖雏形的能力，但不沿用它的代码、接口形状和品牌名。雏形里必须避开的问题列在[不要重蹈的问题](#不要重蹈的问题)。
+The main users are non-technical operators in warehouses and stores, and developers of business systems integrating with it.
 
-## 目标结构
+The project originates from a closed-source Go prototype (single-file HTTP service + console window + tray, supporting only TSPL printing to Windows system printers). M1 must match the prototype's capabilities, but does not reuse its code, API shape, or brand name. Issues from the prototype that must be avoided are listed in [Prototype pitfalls to avoid](#prototype-pitfalls-to-avoid).
+
+## Target structure
 
 ```text
 Cargo.toml        workspace
-crates/agent/     核心库：任务、队列、渲染、指令编码、输出通道、HTTP 服务、配置、共用的管理命令
-crates/server/    无界面服务器版：管理 HTTP 接口、登录、HTML 渲染（无头 Chromium）、内嵌界面
-src-tauri/        桌面外壳：窗口、托盘、开机启动、单实例、IPC 命令、HTML 渲染
-packaging/linux/  服务器版和中转服务的 systemd 服务文件
-ui/               前端：桌面界面和手机端页面
-sdk/js/           浏览器接入用的 JS SDK
-relay/            云端中转服务（oneosx-print-relay），可自行部署
-workers/relay/    Cloudflare Workers 版中转（Durable Objects，协议相同）
+crates/agent/     core library: jobs, queue, rendering, command encoding, output channels, HTTP service, config, shared admin commands
+crates/server/    headless server build: management HTTP endpoints, login, HTML rendering (headless Chromium), embedded UI
+src-tauri/        desktop shell: window, tray, start at boot, single instance, IPC commands, HTML rendering
+packaging/linux/  systemd service files for the server build and the relay service
+ui/               frontend: desktop UI and mobile page
+sdk/js/           JS SDK for browser access
+relay/            cloud relay service (oneosx-print-relay), self-hostable
+workers/relay/    Cloudflare Workers relay (Durable Objects, same protocol)
 ```
 
-依赖方向只有一个：`src-tauri` 和 `crates/server` 依赖 `crates/agent`，反过来不行，两者之间也不互相依赖。`relay/` 和 `workers/relay/` 都不依赖任何 crate，只通过协议和助手交互（协议定义在 `crates/agent/src/relay/` 和 `relay/src/protocol.rs`，Workers 版在 `workers/relay/src/protocol.ts`，SDK 的实现在 `sdk/js/src/relay.ts`，改动必须同步）。`crates/agent` 不依赖任何 GUI 库，必须能脱离外壳单独测试。HTML 转 PDF 由 `crates/agent` 定义接口：桌面版用系统 WebView 实现（Windows 是 WebView2，macOS 是 WKWebView，Linux 是 WebKitGTK），服务器版用无头 Chromium 实现；两者都先经过 `render::sandbox_html`。
+The dependency direction is one-way only: `src-tauri` and `crates/server` depend on `crates/agent`, never the reverse, and they do not depend on each other. Neither `relay/` nor `workers/relay/` depends on any crate; they interact with the agent only through the protocol (defined in `crates/agent/src/relay/` and `relay/src/protocol.rs`, with the Workers version in `workers/relay/src/protocol.ts` and the SDK implementation in `sdk/js/src/relay.ts`; changes must stay in sync). `crates/agent` depends on no GUI library and must be testable without the shell. HTML-to-PDF is an interface defined by `crates/agent`: the desktop build implements it with the system WebView (WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux), and the server build implements it with headless Chromium; both go through `render::sandbox_html` first.
 
-`crates/agent` 内部按职责分模块：
+Within `crates/agent`, modules are divided by responsibility:
 
-| 模块 | 职责 |
+| Module | Responsibility |
 | --- | --- |
-| `job` | 任务、内容类型、打印参数、状态机、最近记录 |
-| `queue` | 每台打印机一条串行队列，超时、取消、幂等 |
-| `printer` | 打印机注册表（系统打印机加用户配置的网络和蓝牙打印机）、档案（指令集、分辨率、纸张）、能力查询、状态 |
-| `render` | HTML 转 PDF 的接口和 `sandbox_html`（实现在 `src-tauri/src/render.rs` 和 `crates/server`） |
-| `raster` | PDF 和图片到打印机分辨率的位图（`hayro`），给 RAW 和 IPP 打印机用；系统打印机由 `system` 后端渲染 |
-| `encode` | 标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL 字节 |
-| `transport` | 输出通道：系统打印队列（`system`：winspool 或 CUPS）、RAW TCP（`net`）、IPP（`ipp`）、BLE GATT（`bluetooth_printer`） |
-| `discovery` | 局域网打印机发现（mDNS） |
-| `http` | 网络接入：axum 路由、来源授权、令牌、跨域、事件推送 |
-| `bluetooth` | 蓝牙接入：助手作为外设提供服务，分帧接收请求，经 `tunnel` 转进和 HTTP 相同的路由 |
-| `relay` | 云端中转：助手连出到中转服务，解密请求后经 `tunnel` 转进和 HTTP 相同的路由 |
-| `peer` | 其他电脑上的助手：配对、转发任务、跟踪对方任务 |
-| `share` | 共享为 AirPrint / Mopria 打印机：IPP 服务端、mDNS 广播 |
-| `raw_port` | 虚拟网络打印机：监听 RAW 端口，收到的字节作为原始指令任务 |
-| `config` | 配置的读写和默认值 |
+| `job` | Jobs, content types, print parameters, state machine, recent records |
+| `queue` | One serial queue per printer, timeout, cancellation, idempotency |
+| `printer` | Printer registry (system printers plus user-configured network and Bluetooth printers), profile (command set, resolution, paper), capability queries, status |
+| `render` | HTML-to-PDF interface and `sandbox_html` (implemented in `src-tauri/src/render.rs` and `crates/server`) |
+| `raster` | PDF and images to bitmaps at printer resolution (`hayro`), for RAW and IPP printers; system printers are rendered by the `system` backend |
+| `encode` | Label templates and bitmaps to TSPL, ZPL, ESC/POS, CPCL bytes |
+| `transport` | Output channels: system print queue (`system`: winspool or CUPS), RAW TCP (`net`), IPP (`ipp`), BLE GATT (`bluetooth_printer`) |
+| `discovery` | LAN printer discovery (mDNS) |
+| `http` | Network access: axum routes, origin authorization, tokens, CORS, event push |
+| `bluetooth` | Bluetooth access: the agent provides a service as a peripheral, receives framed requests, and forwards them via `tunnel` into the same routes as HTTP |
+| `relay` | Cloud relay: the agent connects out to the relay service, decrypts requests, and forwards them via `tunnel` into the same routes as HTTP |
+| `peer` | Agents on other computers: pairing, job forwarding, tracking the peer's jobs |
+| `share` | Sharing as an AirPrint / Mopria printer: IPP server, mDNS advertising |
+| `raw_port` | Virtual network printer: listens on a RAW port; received bytes become raw command jobs |
+| `config` | Config read/write and defaults |
 
-任务的处理路径由内容类型和打印机类型决定，只有下面这几种，不要新增旁路：
+The processing path for a job is determined by content type and printer type; there are only the following paths, and no bypasses should be added:
 
-| 内容 | 目标打印机 | 路径 |
+| Content | Target printer | Path |
 | --- | --- | --- |
-| 原始指令 | 任意 | 直接进 `transport` |
-| 文档（PDF、图片、HTML） | 有驱动的系统打印机 | HTML 经 `render` 转成 PDF，后端渲染并输出到驱动，随后跟踪系统打印队列到 `printed` |
-| 文档、标签模板 | RAW TCP 或 BLE GATT 蓝牙打印机，或以原始方式使用的系统打印机 | `render` 出位图（模板跳过），`encode` 成指令，进 `transport` |
-| 文档 | IPP 网络打印机 | 打印机支持该格式时直接进 `transport`，否则先 `render` 成它支持的格式 |
-| 任意 | 其他电脑助手上的打印机 | 原请求原样转发给那台电脑的助手（`peer`，幂等键是本机任务 ID），由它渲染、编码和校准，本机只跟踪对方任务 |
+| Raw commands | Any | Directly to `transport` |
+| Documents (PDF, images, HTML) | System printer with a driver | HTML is converted to PDF by `render`, the backend renders and outputs to the driver, then the system print queue is tracked to `printed` |
+| Documents, label templates | RAW TCP or BLE GATT Bluetooth printer, or a system printer used in raw mode | `render` produces bitmaps (skipped for templates), `encode` turns them into commands, then to `transport` |
+| Documents | IPP network printer | If the printer supports the format, directly to `transport`; otherwise `render` it to a supported format first |
+| Any | Printer on another computer's agent | The original request is forwarded as-is to that computer's agent (`peer`, idempotency key is the local job ID), which renders, encodes, and calibrates; the local agent only tracks the peer's job |
 
-## 硬性约束
+## Hard constraints
 
-改动违反下面任何一条，都需要先在 issue 里讨论。
+Any change that violates any of the following must first be discussed in an issue.
 
-### 免安装
+### No installation
 
-- 发布物是单个可执行文件，界面资源全部内嵌。
-- 不需要管理员权限。不写 `HKLM`，不装系统服务，不装驱动，不改系统证书库。
-- Windows 下静态链接 CRT，不依赖 VC++ 运行库。
-- 第三方原生库优先静态链接。只能用动态库时，把它内嵌进可执行文件，首次使用时释放到用户缓存目录，校验哈希后再加载。除此之外运行时不依赖任何外部文件。
-- 缺少 WebView2 运行时时，用原生对话框说明原因并给出下载地址，不能无声退出。
-- 配置和日志默认放在当前用户的配置目录。可执行文件同级存在 `data/` 目录时，改用该目录。
-- 新增依赖前评估它对体积的影响，并确认许可证与 GPL-3.0-or-later 兼容（JS SDK 仍为 Apache-2.0，方便网页直接引入）。
+- Release artifacts are a single executable with all UI assets embedded.
+- No administrator rights. Do not write `HKLM`, install system services or drivers, or modify the system certificate store.
+- On Windows, statically link the CRT, with no dependency on the VC++ runtime.
+- Prefer static linking for third-party native libraries. When only a dynamic library is available, embed it in the executable, extract it to the user cache directory on first use, and verify its hash before loading. Apart from this, there are no external files at runtime.
+- When the WebView2 runtime is missing, explain why in a native dialog and give a download address; never exit silently.
+- Config and logs go in the current user's config directory by default. When a `data/` directory exists next to the executable, use that directory instead.
+- Before adding a dependency, assess its impact on size and confirm its license is compatible with GPL-3.0-or-later (the JS SDK remains Apache-2.0 so web pages can include it directly).
 
-### 打印正确性
+### Printing correctness
 
-原始指令：
+Raw commands:
 
-- 字节原样送达，任何环节都不做转码或换行归一。
-- 文本转字节必须显式指定编码。TSPL 内置中文字体按 GBK 取码，不能默认按 UTF-8 发送。
-- 指令字符串里的引号和控制字符必须按该指令集的规则转义或剔除，不能把用户输入拼进指令。
-- 模板坐标从毫米和 DPI 计算，不写死点数。
+- Bytes are delivered as-is; no transcoding or newline normalization at any step.
+- Converting text to bytes must specify the encoding explicitly. TSPL built-in Chinese fonts are addressed by GBK; never default to sending UTF-8.
+- Quotes and control characters in command strings must be escaped or stripped according to the command set's rules; never splice user input into commands.
+- Template coordinates are computed from millimeters and DPI; never hard-code dots.
 
-文档：
+Documents:
 
-- 默认按实际大小输出。缩放只在任务明确要求时发生。
-- 纸张、方向、份数、双面、色彩、纸盒由任务参数决定。打印机不支持某项参数时，任务失败并说明原因，不静默忽略。
-- 渲染成位图时使用打印机的原生分辨率，不做二次重采样，否则条码可能扫不出来。
-- 转成黑白位图时默认用阈值法。抖动只在任务明确要求时使用，它会破坏条码和小字。
-- 任何路径都不弹打印对话框。
+- Output at actual size by default. Scaling happens only when the job explicitly requests it.
+- Paper, orientation, copies, duplex, color, and tray are determined by job parameters. When the printer does not support a parameter, the job fails with a reason instead of silently ignoring it.
+- When rendering to a bitmap, use the printer's native resolution with no resampling, otherwise barcodes may become unscannable.
+- When converting to a black-and-white bitmap, use thresholding by default. Dithering is used only when the job explicitly requests it, as it breaks barcodes and small text.
+- No path ever shows a print dialog.
 
-任务：
+Jobs:
 
-- 同一台打印机的任务严格串行，不同打印机互不阻塞。
-- `submitted` 表示输出通道已接收，`printed` 表示已出纸。两者不能混用，界面和接口文案也要区分。拿不到出纸结果的通道（多数 RAW TCP 打印机）停在 `submitted`。
-- 客户端超时或断开后，尚未送出的任务必须取消。不能出现“告诉客户端失败，随后又打印出来”的情况。
-- 带相同幂等键的重复请求返回同一个任务，不重复出纸。
-- 所有接入通道（HTTP、蓝牙、中转、共享打印、虚拟网络打印机）进入同一个任务模型、同一套授权和同一条队列，不能有绕过它们的旁路。
-- 蓝牙接入的分块传输必须校验完整性。传输中断或校验失败的任务不进入队列。
+- Jobs for the same printer are strictly serial; different printers do not block each other.
+- `submitted` means the output channel has accepted the job; `printed` means the paper has come out. The two must not be conflated, and UI and API wording must distinguish them. Channels that cannot report a print outcome (most RAW TCP printers) stop at `submitted`.
+- When the client times out or disconnects, jobs that have not yet been sent must be canceled. Never “tell the client it failed, then print anyway”.
+- Duplicate requests with the same idempotency key return the same job and do not print twice.
+- All access channels (HTTP, Bluetooth, relay, shared printing, virtual network printers) enter the same job model, the same authorization, and the same queue; there must be no bypasses around them.
+- Chunked transfer for Bluetooth access must verify integrity. Jobs with interrupted transfers or failed verification do not enter the queue.
 
-打印机配置：
+Printer configuration:
 
-- 每台打印机有固定的 ID。接口和任务用 ID 指定打印机，不用名称或地址。
-- 系统打印机每次实时读取，不写进配置。用户添加的网络和蓝牙打印机写进配置。
-- 网络连接必须有连接超时和写超时。打印机不可达时当前任务失败并给出原因，不能让队列无限挂起。
+- Every printer has a fixed ID. The API and jobs specify printers by ID, not by name or address.
+- System printers are read live every time and are not written to config. Network and Bluetooth printers added by the user are written to config.
+- Network connections must have connect and write timeouts. When a printer is unreachable, the current job fails with a reason; the queue must never hang indefinitely.
 
-### 安全
+### Security
 
-- 浏览器请求按 `Origin` 判断来源。新来源必须由用户在桌面界面上确认后才进入白名单，授权可以撤销。不使用 `Access-Control-Allow-Origin: *`。探活接口例外：它回显请求的 `Origin`，以便 SDK 在授权前找到助手。
-- 需要授权的接口必须校验 `Host` 头，只接受回环地址和本机地址，防止 DNS 重绑定攻击。
-- 共享打印（AirPrint / Mopria）是例外：`/ipp/print/<打印机 ID>` 不用令牌和来源授权，用户在桌面界面上把某台打印机设为共享就是授权，且只在局域网访问开启时对已共享的打印机应答，其余一律回 IPP `client-error-not-found`。它的 `Host` 头只接受 IP 字面量、`localhost` 和 `*.local`（mDNS 名称），其余回 403。任务以 `shared` 来源进入同一条队列。
-- 蓝牙设备同样需要在桌面界面上确认后才能提交任务。
-- 虚拟网络打印机（RAW 端口）只能由用户在管理界面添加，默认只监听 `127.0.0.1`；允许局域网的端口只在局域网访问开启时监听。收到的字节作为原始指令任务原样进入同一条队列，不能监听助手自己的 HTTP 端口。
-- 经中转的任务内容端到端加密，密钥在配对时由助手和客户端直接约定（ECDH P-256、HKDF-SHA256、AES-256-GCM），之后每台设备一把密钥，请求带时间戳和防重放 ID。中转服务只转发密文，不保存任何状态。
-- 非浏览器客户端使用访问令牌。令牌首次启动时随机生成，比较时用常数时间算法。
-- 管理操作（改设置、管理授权、重置令牌、开机启动、退出）在桌面版只走 Tauri IPC，不提供 HTTP 接口。唯一的例外是服务器版的 `/admin/api`：必须登录（Argon2id 密码、HttpOnly + SameSite=Strict 会话 Cookie），每个请求带 `X-Oneosx-Admin` 头，失败次数限速，永远不经蓝牙暴露。
-- 无需授权的接口只有探活（以及上面已共享打印机的 IPP 接口和它的图标 `/ipp/icon.png`），探活返回内容不包含主机名、网卡地址和打印机名。
-- 助手不替任务抓取远程地址。HTML 内容由任务直接携带。
-- 添加、修改、删除打印机是管理操作，只走 IPC（服务器版走登录后的管理接口）。任务不能携带目标地址，助手只连接配置里已有的打印机，否则网页可以借助手向局域网任意主机发数据。
-- 渲染任务 HTML 的 WebView 与界面的 WebView 隔离，不拥有任何 IPC 权限。
-- 请求体有大小上限，PDF 页数和位图尺寸有上限。
-- 日志和任务记录不保存打印内容，也不打印令牌。任务内容在任务结束后即释放。
+- Browser requests are identified by `Origin`. A new origin must be confirmed by the user in the desktop UI before it enters the allowlist; authorization can be revoked. Do not use `Access-Control-Allow-Origin: *`. The liveness endpoint is an exception: it echoes the request's `Origin` so the SDK can find the agent before authorization.
+- Endpoints that require authorization must validate the `Host` header and accept only loopback and local addresses, preventing DNS rebinding attacks.
+- Shared printing (AirPrint / Mopria) is an exception: `/ipp/print/<printer ID>` needs no token or origin authorization; setting a printer to shared in the desktop UI is itself authorization, and it answers only for shared printers when LAN access is enabled, returning IPP `client-error-not-found` for everything else. Its `Host` header accepts only IP literals, `localhost`, and `*.local` (mDNS names); anything else returns 403. Jobs enter the same queue with the `shared` origin.
+- Bluetooth devices likewise must be confirmed in the desktop UI before they can submit jobs.
+- Virtual network printers (RAW ports) can only be added by the user in the management UI and listen only on `127.0.0.1` by default; ports allowed on the LAN listen only when LAN access is enabled. Received bytes become raw command jobs and enter the same queue as-is; they must not listen on the agent's own HTTP port.
+- Job content sent through the relay is end-to-end encrypted; the key is negotiated directly between the agent and the client during pairing (ECDH P-256, HKDF-SHA256, AES-256-GCM), after which each device has its own key, and requests carry timestamps and anti-replay IDs. The relay service only forwards ciphertext and stores no state.
+- Non-browser clients use access tokens. Tokens are generated randomly on first startup and compared with a constant-time algorithm.
+- Management operations (changing settings, managing authorizations, resetting tokens, start at boot, quitting) use only Tauri IPC in the desktop build and are not exposed over HTTP. The sole exception is the server build's `/admin/api`: login is required (Argon2id password, HttpOnly + SameSite=Strict session cookie), every request carries an `X-Oneosx-Admin` header, failures are rate-limited, and it is never exposed over Bluetooth.
+- The only endpoints that need no authorization are liveness (plus the IPP endpoint of shared printers above and its icon `/ipp/icon.png`); the liveness response contains no host name, network interface addresses, or printer names.
+- The agent does not fetch remote addresses on behalf of jobs. HTML content is carried directly by the job.
+- Adding, modifying, and deleting printers are management operations that use IPC only (or the signed-in admin API in the server build). Jobs cannot carry a target address; the agent connects only to printers already in the config, otherwise a web page could use the agent to send data to any host on the LAN.
+- The WebView that renders job HTML is isolated from the UI's WebView and has no IPC permissions.
+- Request bodies have a size limit; PDF page counts and bitmap dimensions have limits.
+- Logs and job records do not store print content, and tokens are never logged. Job content is released as soon as the job ends.
 
-### 平台代码
+### Platform code
 
-- 平台相关代码只放在 `transport`、`render` 的平台实现和 `src-tauri` 里，用 `cfg` 隔离。
-- `unsafe` 只允许出现在 FFI 封装里。workspace 默认 `deny(unsafe_code)`，FFI 模块在模块顶部显式放开，每一处 `unsafe` 都写 `// SAFETY:` 说明。句柄和设备上下文用 RAII 类型管理，保证出错路径也能释放。
-- 阻塞的系统调用和渲染不能跑在异步运行时的工作线程上，放进 `spawn_blocking` 或专用线程。
-- 整个 workspace 必须能在 Windows、macOS、Linux 上编译并通过测试；测试里系统打印机用 `testing.rs` 的替身，CUPS 和 IPP 用测试内的假服务器。
+- Platform-specific code lives only in `transport`, the platform implementations of `render`, and `src-tauri`, isolated with `cfg`.
+- `unsafe` is allowed only in FFI wrappers. The workspace defaults to `deny(unsafe_code)`; FFI modules explicitly opt out at the top of the module, and every `unsafe` has a `// SAFETY:` comment. Handles and device contexts are managed with RAII types so they are released on error paths too.
+- Blocking system calls and rendering must not run on async runtime worker threads; put them in `spawn_blocking` or a dedicated thread.
+- The entire workspace must compile and pass tests on Windows, macOS, and Linux; tests use the stand-in in `testing.rs` for system printers and in-test fake servers for CUPS and IPP.
 
-### 界面
+### UI
 
-- 所有面向用户的文字走 i18n，12 种语言都要齐全，缺一条就是类型错误。新增文字先加到 `zh-CN`，再补齐其他语言。
-- 启动流程不能有阻塞式的询问。服务必须在进程启动后立即可用。
-- 关闭窗口是最小化到托盘，退出只在托盘菜单里。
-- 界面状态靠事件推送更新，不做“刷新”按钮。
+- All user-facing text goes through i18n, with all 12 languages complete; a missing entry is a type error. Add new text to `zh-CN` first, then fill in the other languages.
+- The startup flow must not contain blocking prompts. The service must be available immediately after the process starts.
+- Closing the window minimizes to the tray; quitting is only in the tray menu.
+- UI state updates through event push; no “Refresh” button.
 
-## 交付标准
+## Delivery standard
 
-一项功能满足下面全部条件才算完成：
+A feature is complete only when all of the following hold:
 
-- 逻辑有自动化测试。涉及硬件的部分有手测记录，并更新兼容性列表。
-- 每条失败路径都有稳定的错误码和中英文可读的错误信息。
-- 接口变更同步更新接口描述文件和 JS SDK 的类型。
-- 格式、静态检查和测试在 Windows、macOS、Linux 的 CI 上全部通过。
-- 没有新增 clippy 警告，没有新增约定之外的 `unsafe`。
-- 用户能感知的变化写进 README 和变更日志。
+- Logic has automated tests. Hardware-related parts have manual test records and an updated compatibility list.
+- Every failure path has a stable error code and readable Chinese and English error messages.
+- API changes update the API description files and JS SDK types in sync.
+- Formatting, static checks, and tests all pass in CI on Windows, macOS, and Linux.
+- No new clippy warnings and no new `unsafe` beyond the documented exceptions.
+- User-visible changes are written into the README and changelog.
 
-发布版本另外要求：
+Releases also require:
 
-- 发布物只由 CI 构建，不接受本地构建的文件。
-- 发布物附 SHA-256 校验和与构建来源证明。
-- 正式版本的可执行文件必须经过代码签名。签名申请通过前只发预发布版本，并在发布说明里写明未签名。
-- 依赖的许可证和安全公告检查通过。
-- 版本号遵循语义化版本。`/api/v1` 定稿后不做破坏性变更，需要时新开 `/api/v2`。
-- 版本发布后，把仓库根目录 `latest.json` 的 `version` 和 `url` 改成新版本并推到 `main`。已安装的助手每天读一次这个文件，发现新版本只在「关于」里提示，不自动下载。
+- Release artifacts are built only by CI; locally built files are not accepted.
+- Release artifacts include SHA-256 checksums and build provenance.
+- Stable release executables must be code-signed. Until signing is approved, publish only pre-release versions and state in the release notes that they are unsigned.
+- Dependency license and security advisory checks pass.
+- Version numbers follow Semantic Versioning. Once `/api/v1` is finalized, make no breaking changes; open a new `/api/v2` when needed.
+- After a version is released, change `version` and `url` in `latest.json` at the repository root to the new version and push to `main`. Installed agents read this file once a day; when a new version is found they only point it out in “About” and do not download it automatically.
 
-## 不要重蹈的问题
+## Prototype pitfalls to avoid
 
-雏形里已经确认的缺陷，新实现必须避开：
+Defects already confirmed in the prototype; the new implementation must avoid them:
 
-- 启动时在控制台询问是否开机启动，并等待 15 秒，这期间服务不可用。
-- 请求超时后任务仍留在队列里，稍后照常打印，客户端重试就会出两张。
-- 所有打印机共用一条队列。
-- 中文按 UTF-8 发给只认 GBK 的字体。
-- 标签文字用 Go 的 `%q` 加引号，转义规则和 TSPL 不一致。
-- 坐标按 203 DPI 写死，尺寸参数只影响 `SIZE` 指令。
-- 省略 `gapMm` 时得到 0 而不是默认值。
-- 默认无鉴权，跨域全放开，探活接口返回主机名和全部网卡地址。
-- 只读 `PRINTER_INFO_2.Status` 判断在线，漏掉了“脱机使用打印机”属性位。
-- HTTP 服务占用 9100 端口，这是 RAW 打印的惯用端口。
-- 端口和令牌只能通过环境变量设置，双击运行的用户改不了。
+- At startup, asking in the console whether to start at boot and waiting 15 seconds, during which the service is unavailable.
+- After a request times out, the job remains in the queue and prints later as usual, so a client retry prints two copies.
+- All printers share one queue.
+- Chinese sent as UTF-8 to a font that only understands GBK.
+- Label text quoted with Go's `%q`, whose escaping rules differ from TSPL.
+- Coordinates hard-coded at 203 DPI, with size parameters only affecting the `SIZE` command.
+- Omitting `gapMm` yields 0 instead of the default value.
+- No authentication by default, CORS wide open, and the liveness endpoint returns the host name and all network interface addresses.
+- Determining online status only from `PRINTER_INFO_2.Status`, missing the “Work Offline” attribute bit.
+- The HTTP service taking port 9100, the customary RAW printing port.
+- Port and token settable only through environment variables, so users who double-click cannot change them.
 
-## 命令
+## Commands
 
-CI（`.github/workflows/ci.yml`）跑的就是下面这些：
+CI (`.github/workflows/ci.yml`) runs the following:
 
 ```bash
 pnpm install
-pnpm --dir ui build              # 编译 src-tauri 前必须先有 ui/dist
+pnpm --dir ui build              # ui/dist must exist before compiling src-tauri
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo deny check                 # 许可证、安全公告、依赖来源，配置在 deny.toml
+cargo deny check                 # licenses, security advisories, dependency sources; configured in deny.toml
 pnpm --dir ui typecheck
 pnpm --dir ui lint
 pnpm --dir sdk/js typecheck
 pnpm --dir sdk/js test
 pnpm --dir sdk/js build
 pnpm --dir workers/relay typecheck
-pnpm --dir workers/relay test       # 启动本地 wrangler dev，依赖 ui/dist
+pnpm --dir workers/relay test       # starts local wrangler dev; requires ui/dist
 pnpm --dir workers/relay build
 ```
 
-运行和构建：
+Run and build:
 
 ```bash
-pnpm tauri dev                   # 开发模式，界面热更新
-pnpm tauri build --no-bundle     # Windows 单文件 exe
-pnpm tauri build --target universal-apple-darwin --bundles app,dmg  # macOS 通用版 .app 和 DMG
+pnpm tauri dev                   # development mode with UI hot reload
+pnpm tauri build --no-bundle     # Windows single-file exe
+pnpm tauri build --target universal-apple-darwin --bundles app,dmg  # macOS universal .app and DMG
 pnpm tauri build --bundles appimage                               # Linux AppImage
-cargo build --release --bin oneosx-print-server                   # 服务器版（先 pnpm --dir ui build）
-cargo build --release --bin oneosx-print-relay                    # 云端中转服务（先 pnpm --dir ui build）
-pnpm --dir workers/relay dev                                      # Workers 中转本地开发
-pnpm --dir workers/relay deploy                                   # 部署到 Cloudflare Workers（先 pnpm --dir ui build）
-ONEOSX_TEST_HTML_RENDER=1 cargo test -p oneosx-print-agent-desktop --test html_render   # 真实 HTML 渲染，Linux 上套 xvfb-run -a
+cargo build --release --bin oneosx-print-server                   # server build (after pnpm --dir ui build)
+cargo build --release --bin oneosx-print-relay                    # cloud relay service (after pnpm --dir ui build)
+pnpm --dir workers/relay dev                                      # local Workers relay development
+pnpm --dir workers/relay deploy                                   # deploy to Cloudflare Workers (after pnpm --dir ui build)
+ONEOSX_TEST_HTML_RENDER=1 cargo test -p oneosx-print-agent-desktop --test html_render   # real HTML rendering; on Linux wrap with xvfb-run -a
 ```
 
-Linux 发布构建固定在 Ubuntu 22.04，保证 glibc 兼容范围。
+Linux release builds are pinned to Ubuntu 22.04 to guarantee glibc compatibility.
 
-提交前跑与改动相关的检查。只改 Rust 就不必跑前端检查，反之亦然。
+Run the checks relevant to your change before committing. If you only changed Rust, you do not need to run frontend checks, and vice versa.
 
-`cfg(windows)` 的代码在 macOS 和 Linux 上不会被编译。改了这部分代码，在 macOS 或 Linux 上用 `scripts/check-windows.sh`（参数传给 `cargo clippy`，如 `-p oneosx-print-agent`）做 Windows 目标的类型检查。它需要 `rustup target add x86_64-pc-windows-msvc` 和 clang，只检查不链接；以 CI 的 Windows 任务为准。
-发布配置是 `panic = "unwind"`：第三方解析库（如 `hayro`）的 panic 由 `raster` 捕获，变成任务失败，不能让整个助手退出。不要改回 `abort`。
+`cfg(windows)` code is not compiled on macOS or Linux. After changing such code, type-check it for the Windows target on macOS or Linux with `scripts/check-windows.sh` (arguments are passed to `cargo clippy`, e.g. `-p oneosx-print-agent`). It needs `rustup target add x86_64-pc-windows-msvc` and clang, and only checks without linking; the Windows job in CI is authoritative.
+The release profile uses `panic = "unwind"`: panics from third-party parsing libraries (such as `hayro`) are caught by `raster` and turn into job failures; they must not take down the whole agent. Do not change it back to `abort`.
 
-发布：版本号在根 `Cargo.toml` 的 `workspace.package.version`，推送同名的 `v*` 标签触发 `.github/workflows/release.yml`；手动运行它（`workflow_dispatch`）只构建不发布，用于预演。签名证书放在 `release` 环境的 secrets 里，步骤见 `docs/release.md`。Windows 和 macOS 都签好名之前，发布一律标为预发布。
+Release: the version is in `workspace.package.version` in the root `Cargo.toml`; pushing a matching `v*` tag triggers `.github/workflows/release.yml`; running it manually (`workflow_dispatch`) builds without publishing and is for dry runs. Signing certificates live in the `release` environment's secrets; steps are in `docs/release.md`. Until both Windows and macOS are signed, releases are always marked pre-release.
 
-## 代码约定
+## Code conventions
 
-- Rust 用 rustfmt 默认风格，clippy 零警告。工具链版本由 `rust-toolchain.toml` 固定。
-- 库代码的错误用 `thiserror` 定义类型。除测试和启动初始化外，不用 `unwrap` 和 `expect`。
-- 日志用 `tracing`，带上任务 ID 和打印机名这类结构化字段。
-- 标识符、代码注释和提交信息用英文；面向用户的文档用中文。
-- 英文品牌名一律小写 `oneosx`，产品英文名 `oneosx Print Agent`。中文品牌名是“混沌”，产品中文名“混沌打印助手”，中文界面和中文文档用中文名。代码标识符、包名和服务名（`oneosx-print-agent`）不变。
-- 前端和 SDK 开启 TypeScript 严格模式。界面和 Rust 之间的类型集中在 `ui/src/api.ts`，每个类型注明对应的 Rust 定义；它也是唯一的传输切换点：在 Tauri 里走 IPC，在浏览器里走服务器版的 `/admin/api`。服务器版的管理页语言存在浏览器里。
-- `ui` 构建里 `index.html` 用相对资源路径（同时服务 Tauri 和 `/admin/`），`mobile.html` 用绝对路径（`/m`）。
-- 界面文字：每种语言一个目录 `ui/src/i18n/locales/<tag>/`，桌面在 `desktop.ts`，手机页在 `mobile.ts`，错误码翻译在 `errors.ts`。`zh-CN` 是源，它的键就是键集；其他语言用 `satisfies` 对应的 `*Messages` 类型，缺键或多键都是类型错误，所以加键要同时加进全部语言。`ui/src/i18n/index.ts` 是唯一决定语言的地方（跟随系统或手动选择；桌面存在配置的 `language` 里，手机页存在 `localStorage`），日期和数字格式都用它的 `lang`。原生文字（托盘、对话框、窗口标题）在 `src-tauri/src/i18n.rs`，同样覆盖全部语言。新增错误码必须同时加进 `crates/agent/src/error.rs`、`sdk/js/src/errors.ts` 和每种语言的 `locales/<tag>/errors.ts`。
-- 主题：`ui/src/theme.ts` 是唯一决定深浅色的地方（跟随系统或手动选择），样式用 class 方式的 `dark` 变体。浅色和深色都要逐页检查。
-- 只在 Rust 和 SDK 两边都出现的常量（服务名、端口范围），两边互相注明出处，改一边必须同时改另一边。
-- JS SDK 不带运行时依赖，不依赖任何前端框架。
-- 不要为了将来的需求预留抽象。新 trait 要么隔离平台或设备差异，要么已经有第二个实现。
+- Rust uses default rustfmt style with zero clippy warnings. The toolchain version is pinned by `rust-toolchain.toml`.
+- Library errors are typed with `thiserror`. Do not use `unwrap` or `expect` outside tests and startup initialization.
+- Logging uses `tracing` with structured fields such as job ID and printer name.
+- Identifiers, code comments, and commit messages are in English. Every Markdown document has an English `.md` file (GitHub's default) and a Simplified Chinese `.zh-CN.md` file; keep the language switcher at the top and update both versions together.
+- The English brand name is always lowercase `oneosx`; the English product name is `oneosx Print Agent`. The Chinese brand name is “混沌” and the Chinese product name is “混沌打印助手”; the Chinese UI and Chinese documentation use the Chinese name. Code identifiers, package names, and service names (`oneosx-print-agent`) stay unchanged.
+- Frontend and SDK enable TypeScript strict mode. Types shared between the UI and Rust are centralized in `ui/src/api.ts`, with each type noting the corresponding Rust definition; it is also the only transport switch point: IPC in Tauri, and the server build's `/admin/api` in the browser. The server build's admin page language is stored in the browser.
+- In the `ui` build, `index.html` uses relative asset paths (serving both Tauri and `/admin/`), and `mobile.html` uses absolute paths (`/m`).
+- UI text: one directory per language `ui/src/i18n/locales/<tag>/`, with `desktop.ts` for the desktop, `mobile.ts` for the mobile page, and `errors.ts` for error code translations. `zh-CN` is the source and its keys are the key set; other languages use `satisfies` with the corresponding `*Messages` type, so a missing or extra key is a type error—adding a key means adding it to every language at the same time. `ui/src/i18n/index.ts` is the only place that decides the language (follow system or manual selection; the desktop stores it in the config's `language`, the mobile page in `localStorage`), and date and number formatting use its `lang`. Native text (tray, dialogs, window titles) is in `src-tauri/src/i18n.rs`, likewise covering all languages. New error codes must be added to `crates/agent/src/error.rs`, `sdk/js/src/errors.ts`, and each language's `locales/<tag>/errors.ts` at the same time.
+- Theme: `ui/src/theme.ts` is the only place that decides light or dark (follow system or manual selection), and styles use the class-based `dark` variant. Check every page in both light and dark.
+- Constants that appear on both the Rust and SDK sides (service name, port range) note each other's source; changing one requires changing the other.
+- The JS SDK has no runtime dependencies and does not depend on any frontend framework.
+- Do not reserve abstractions for future needs. A new trait either isolates platform or device differences, or already has a second implementation.
 
-## 测试
+## Testing
 
-- 纯逻辑（指令生成、队列、状态机、授权）写单元测试，在任何系统上都要能跑。
-- 指令编码用字节级的期望值断言，覆盖中文、引号、空行和超长文本。
-- 渲染用基准图比对，覆盖标签纸和 A4，覆盖条码。
-- 自动化测试只用测试替身和测试内的假服务器（IPP、CUPS、蓝牙对端），不向真实打印机发任务。真实 HTML 渲染测试是 `src-tauri/tests/html_render.rs`，需显式开启（WebKit 必须跑在主线程，所以不用默认测试框架）。
-- 涉及真实设备的改动需要手测，并在 PR 里写明打印机型号、系统版本、连接方式和结果。原始指令和标签模板的改动至少在验收设备上测过。
-- 浏览器接入的改动需要在受支持的浏览器上逐个验证，并在 PR 里写明浏览器和版本。
+- Pure logic (command generation, queue, state machine, authorization) gets unit tests that run on any system.
+- Command encoding uses byte-level expected-value assertions covering Chinese, quotes, empty lines, and very long text.
+- Rendering uses baseline image comparisons covering label paper and A4, and barcodes.
+- Automated tests use only test doubles and in-test fake servers (IPP, CUPS, Bluetooth peers), never sending jobs to real printers. The real HTML rendering test is `src-tauri/tests/html_render.rs` and must be enabled explicitly (WebKit must run on the main thread, so it does not use the default test framework).
+- Changes involving real devices need manual testing, and the PR must state the printer model, OS version, connection method, and results. Changes to raw commands and label templates must be tested at least on the acceptance device.
+- Changes to browser access must be verified one by one in supported browsers, and the PR must state the browser and version.
 
-## 提交和 PR
+## Commits and PRs
 
-- 提交信息用 [Conventional Commits](https://www.conventionalcommits.org/)，例如 `feat(queue): cancel job on client disconnect`。
-- 一个 PR 只做一件事。
-- 不提交构建产物、可执行文件、证书和 `.env`。
+- Commit messages use [Conventional Commits](https://www.conventionalcommits.org/), for example `feat(queue): cancel job on client disconnect`.
+- One PR does one thing.
+- Do not commit build artifacts, executables, certificates, or `.env`.
