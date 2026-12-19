@@ -4,8 +4,8 @@
 
 ## 当前状态
 
-- M1–M7 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入、BLE GATT 蓝牙打印机，全平台和服务器版，模板、设计器和校准，助手之间转发、云端中转、AirPrint / Mopria 共享、虚拟网络打印机）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机、蓝牙设备和蓝牙打印机、iPhone / 安卓和两台电脑之间验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
-- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧，经 `tunnel` 转进 HTTP 路由）、`bluetooth_printer`（BLE GATT 中心角色：发现、列出 GATT 特征、探测和分包写入）、`tunnel`（蓝牙和中转共用的请求分发：按通道限定可达接口和响应大小）、`relay`（云端中转客户端：WebSocket 连出、端到端加密、中转配对）、`peer`（其他电脑上的助手：配对、转发任务、跟踪对方任务）、`raw_port`（虚拟网络打印机：RAW 端口监听）、`share`（共享为 AirPrint / Mopria 打印机：IPP 服务端、URF 和 PWG 位图解码、mDNS 广播）、`system`（Windows 上是 winspool 和 Windows.Data.Pdf 渲染，macOS、Linux 上通过 IPP 直连本机 CUPS）、`render`（HTML 转 PDF 的接口、`sandbox_html`）、`admin`（桌面 IPC 命令和服务器管理接口共用的命令层）、`logging`（日志初始化和界面用的日志尾巴）、`http`、`server`、`config`、`events`。`crates/server` 是无界面服务器版（`oneosx-print-server`）：管理接口、登录、无头 Chromium 渲染 HTML、内嵌界面资源。`relay/` 是可自行部署的云端中转服务（`oneosx-print-relay`）：无状态转发密文信封、限流、内嵌手机页。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
+- M1–M7 的功能已实现（原始指令、标签、PDF、图片、HTML 打印，打印参数、能力查询、系统打印队列跟踪，RAW / IPP 网络打印机、mDNS 发现、蓝牙接入、BLE GATT 蓝牙打印机，全平台和服务器版，模板、设计器和校准，助手之间转发、云端中转（Rust 服务和 Cloudflare Workers 两种部署）、AirPrint / Mopria 共享、虚拟网络打印机）。剩下在真实 Windows、GP-1134T、A4 打印机、网络打印机、蓝牙设备和蓝牙打印机、iPhone / 安卓和两台电脑之间验收，以及第一次发布。CI 在 Windows、macOS、Linux 上运行。
+- 已建的模块：`crates/agent` 里有 `agent`（门面 `Agent`）、`access`（来源授权、设备配对、Host 校验）、`queue`/`job`（任务、队列、打印队列跟踪）、`printers`/`net`（打印机注册表、RAW TCP）、`discovery`（mDNS）、`ipp`（IPP 客户端、IPPS 证书固定、PWG 位图）、`raster`（`hayro` 渲染 PDF、图片解码，按打印机分辨率出 1 位位图）、`encode`（文本编码，标签模板和位图到 TSPL、ZPL、ESC/POS、CPCL）、`bluetooth`（BLE 外设、分帧，经 `tunnel` 转进 HTTP 路由）、`bluetooth_printer`（BLE GATT 中心角色：发现、列出 GATT 特征、探测和分包写入）、`tunnel`（蓝牙和中转共用的请求分发：按通道限定可达接口和响应大小）、`relay`（云端中转客户端：WebSocket 连出、端到端加密、中转配对）、`peer`（其他电脑上的助手：配对、转发任务、跟踪对方任务）、`raw_port`（虚拟网络打印机：RAW 端口监听）、`share`（共享为 AirPrint / Mopria 打印机：IPP 服务端、URF 和 PWG 位图解码、mDNS 广播）、`system`（Windows 上是 winspool 和 Windows.Data.Pdf 渲染，macOS、Linux 上通过 IPP 直连本机 CUPS）、`render`（HTML 转 PDF 的接口、`sandbox_html`）、`admin`（桌面 IPC 命令和服务器管理接口共用的命令层）、`logging`（日志初始化和界面用的日志尾巴）、`http`、`server`、`config`、`events`。`crates/server` 是无界面服务器版（`oneosx-print-server`）：管理接口、登录、无头 Chromium 渲染 HTML、内嵌界面资源。`relay/` 是可自行部署的云端中转服务（`oneosx-print-relay`）：无状态转发密文信封、限流、内嵌手机页。`workers/relay/` 是协议相同的 Cloudflare Workers 版本（每个助手一个 Durable Object，WebSocket Hibernation，另有限流和心跳）。`src-tauri` 只做外壳：IPC 命令（`commands.rs`）、HTML 渲染实现（`render.rs`）、托盘、日志、开机启动、内嵌资源。
 - 下面的目录结构是目标形态，表里的模块按里程碑逐个建，没建的模块不要先建空壳。代码和本文件有出入时以代码为准，并在同一个 PR 里更新本文件。
 - 技术选型已确定：桌面外壳用 Tauri 2，界面用 React。要换选型，先改 README 和本文件，再动代码。
 - 项目没有历史包袱。不需要兼容雏形的端口、接口路径或任何旧客户端。
@@ -39,9 +39,10 @@ packaging/linux/  服务器版和中转服务的 systemd 服务文件
 ui/               前端：桌面界面和手机端页面
 sdk/js/           浏览器接入用的 JS SDK
 relay/            云端中转服务（oneosx-print-relay），可自行部署
+workers/relay/    Cloudflare Workers 版中转（Durable Objects，协议相同）
 ```
 
-依赖方向只有一个：`src-tauri` 和 `crates/server` 依赖 `crates/agent`，反过来不行，两者之间也不互相依赖。`relay/` 不依赖任何 crate，只通过协议和助手交互（协议定义在 `crates/agent/src/relay/`，SDK 的实现在 `sdk/js/src/relay.ts`，两边改动必须同步）。`crates/agent` 不依赖任何 GUI 库，必须能脱离外壳单独测试。HTML 转 PDF 由 `crates/agent` 定义接口：桌面版用系统 WebView 实现（Windows 是 WebView2，macOS 是 WKWebView，Linux 是 WebKitGTK），服务器版用无头 Chromium 实现；两者都先经过 `render::sandbox_html`。
+依赖方向只有一个：`src-tauri` 和 `crates/server` 依赖 `crates/agent`，反过来不行，两者之间也不互相依赖。`relay/` 和 `workers/relay/` 都不依赖任何 crate，只通过协议和助手交互（协议定义在 `crates/agent/src/relay/` 和 `relay/src/protocol.rs`，Workers 版在 `workers/relay/src/protocol.ts`，SDK 的实现在 `sdk/js/src/relay.ts`，改动必须同步）。`crates/agent` 不依赖任何 GUI 库，必须能脱离外壳单独测试。HTML 转 PDF 由 `crates/agent` 定义接口：桌面版用系统 WebView 实现（Windows 是 WebView2，macOS 是 WKWebView，Linux 是 WebKitGTK），服务器版用无头 Chromium 实现；两者都先经过 `render::sandbox_html`。
 
 `crates/agent` 内部按职责分模块：
 
@@ -202,6 +203,9 @@ pnpm --dir ui lint
 pnpm --dir sdk/js typecheck
 pnpm --dir sdk/js test
 pnpm --dir sdk/js build
+pnpm --dir workers/relay typecheck
+pnpm --dir workers/relay test       # 启动本地 wrangler dev，依赖 ui/dist
+pnpm --dir workers/relay build
 ```
 
 运行和构建：
@@ -213,6 +217,8 @@ pnpm tauri build --target universal-apple-darwin --bundles app,dmg  # macOS 通�
 pnpm tauri build --bundles appimage                               # Linux AppImage
 cargo build --release --bin oneosx-print-server                   # 服务器版（先 pnpm --dir ui build）
 cargo build --release --bin oneosx-print-relay                    # 云端中转服务（先 pnpm --dir ui build）
+pnpm --dir workers/relay dev                                      # Workers 中转本地开发
+pnpm --dir workers/relay deploy                                   # 部署到 Cloudflare Workers（先 pnpm --dir ui build）
 ONEOSX_TEST_HTML_RENDER=1 cargo test -p oneosx-print-agent-desktop --test html_render   # 真实 HTML 渲染，Linux 上套 xvfb-run -a
 ```
 

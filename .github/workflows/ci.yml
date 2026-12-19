@@ -121,6 +121,9 @@ jobs:
       - run: pnpm --dir ui typecheck
       - run: pnpm --dir ui lint
       - run: pnpm --dir ui build
+      - run: pnpm --dir workers/relay typecheck
+      - run: pnpm --dir workers/relay test
+      - run: pnpm --dir workers/relay build
 
   dependencies:
     name: Licenses and advisories

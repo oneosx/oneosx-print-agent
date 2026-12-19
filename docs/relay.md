@@ -116,3 +116,49 @@ PrivateUsers=no
 | 助手连接保活 | 每 25 秒 ping，60 秒无任何数据断开 | 助手自动重连 |
 
 同一个助手再次连接时，旧连接被关闭（关闭码 4000）。错误回复的格式和助手相同：`{"error":{"code":"…","message":"…"}}`。
+
+## Cloudflare Workers 部署
+
+除了上面的独立中转服务，仓库还提供一份协议相同的 Workers 实现（`workers/relay/`）。它和 Rust 版可以二选一，也可以同时部署；助手和 SDK 不需要区分，填不同的中转地址即可。Rust 版不依赖 Workers 版，Workers 版也不依赖 Rust 版。
+
+Worker 使用 **每个助手一个 Durable Object**：助手 WebSocket 和等待回复的请求都在该对象里，因此不再有“所有助手必须连同一个进程”的限制。
+
+### 前提
+
+- Node.js 22.12 或更新版本（`workers/relay/package.json` 固定了与项目 Node 版本范围匹配的 Wrangler）。
+- 一个 Cloudflare 账号，以及一个托管在 Cloudflare 的域名。
+- 先构建界面资源，Worker 会把 `ui/dist` 作为静态资源部署，用其中已构建好的手机页和资源文件：
+
+```bash
+pnpm install
+pnpm --dir ui build
+```
+
+### 本地验证
+
+```bash
+pnpm --dir workers/relay dev
+# 另一个终端
+curl http://127.0.0.1:8787/v1/health
+```
+
+`pnpm --dir workers/relay test` 会启动一个本地 `wrangler dev`，覆盖协议、手机页资源、超时、心跳和并发限制。
+
+### 部署
+
+```bash
+pnpm --dir workers/relay exec wrangler login
+pnpm --dir workers/relay deploy
+```
+
+部署后，在 Cloudflare 控制台的 Worker → Settings → Domains & Routes 里添加自定义域名（例如 `relay.example.com`），或者在 Wrangler 配置里加路由。打开 `https://relay.example.com/v1/health`，应看到 `{"name":"oneosx-print-relay","version":"…"}`。
+
+然后把助手“设置 → 云端中转”的地址改成 `https://relay.example.com`，按原来的方式在“授权 → 配对新设备 → 云端中转”生成二维码；手机页由 Worker 的 `/m/` 提供。
+
+### 资源与费用
+
+- Workers Free 每天有 100,000 次请求；Durable Objects 免费计划也可用（SQLite 后端），有每天的请求和时长额度。这个版本使用 WebSocket Hibernation：空闲时对象休眠，只在有请求或心跳时醒来。
+- 为了兼容助手连接后 60 秒没有收到中转帧就重连的逻辑，Worker 用 Durable Object alarm 每 25 秒发送一个应用层心跳帧（`{"type":"ping"}`）。每个常驻助手每天约 3,456 次心跳请求，免费额度适合开发和少量助手；仓库里多台常驻助手建议使用 Workers Paid（每月 $5 起）。
+- 每个 Worker 的 isolate 有 128 MB 内存限制，虽然协议信封上限仍是 24 MiB，但 Worker 版另外把同一助手同时等待的请求总字节数限制为 48 MiB，避免大文件并发把内存打满。
+- Cloudflare 的 Rate Limiting binding 是按 Cloudflare 位置近似计数的，不是严格的全局令牌桶；需要严格限速时再配合 WAF Rate Limiting 规则。若账号里无法使用这两个绑定，删掉 `wrangler.jsonc` 里的 `ratelimits` 即可，代码会自动跳过。
+- `workers/relay/src/protocol.ts` 里的 `VERSION` 和 `HEARTBEAT_INTERVAL_MS` 需要和协议/发布版本保持同步。
